@@ -26,6 +26,7 @@
 #include <sys/kauth.h>
 #include <pexpert/pexpert.h>
 #include "nvrml_policy.h"
+#include "nvrml_abi387.h"
 
 extern "C" {
 #include "nvtypes.h"
@@ -78,6 +79,26 @@ ppnum_t pmap_find_phys(struct pmap *map, addr64_t va);
 
 static_assert(DRF_SHIFTMASK(NVOS04_FLAGS_PRIVILEGED_CHANNEL) == kNvrmlChanPrivileged, "nvrml_policy.h flag bit");
 static_assert(DRF_SHIFTMASK(NVOS04_FLAGS_CHANNEL_DENY_PHYSICAL_MODE_CE) == kNvrmlChanDenyPhysCE, "nvrml_policy.h flag bit");
+// The SDK sizes in nvrml_abi387.h, checked against the headers this is built with.
+static constexpr bool abiNow(NvU32 cmd, size_t size)
+{
+    for (const NvrmlCtrl &c : kNvrmlCtrls) if (c.cmd == cmd) return c.now == size;
+    return false;
+}
+static_assert(abiNow(NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES, sizeof(NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_PARAMS)), "abi387");
+static_assert(abiNow(NV2080_CTRL_CMD_GPU_GET_NAME_STRING, sizeof(NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS)), "abi387");
+static_assert(abiNow(NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING, sizeof(NV2080_CTRL_GPU_GET_SHORT_NAME_STRING_PARAMS)), "abi387");
+static_assert(abiNow(NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST, sizeof(NV2080_CTRL_GPU_GET_ENGINE_PARTNERLIST_PARAMS)), "abi387");
+static_assert(abiNow(NV2080_CTRL_CMD_TIMER_GET_TIME, sizeof(NV2080_CTRL_TIMER_GET_TIME_PARAMS)), "abi387");
+static_assert(abiNow(NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND, sizeof(NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS)), "abi387");
+static_assert(abiNow(NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE, sizeof(NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS)), "abi387");
+static_assert(abiNow(NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND, sizeof(NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS)), "abi387");
+static_assert(__builtin_offsetof(NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS, gfxpPreemptMode) == 88, "abi387");
+static_assert(abiNow(NV2080_CTRL_CMD_MC_GET_ARCH_INFO, sizeof(NV2080_CTRL_MC_GET_ARCH_INFO_PARAMS)), "abi387");
+static_assert(abiNow(NV2080_CTRL_CMD_PERF_BOOST, sizeof(NV2080_CTRL_PERF_BOOST_PARAMS)), "abi387");
+static_assert(abiNow(NV906F_CTRL_CMD_GET_MMU_FAULT_INFO, sizeof(NV906F_CTRL_GET_MMU_FAULT_INFO_PARAMS)), "abi387");
+static_assert(abiNow(NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, sizeof(NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS)), "abi387");
+static_assert(abiNow(NVA06F_CTRL_CMD_BIND, sizeof(NVA06F_CTRL_BIND_PARAMS)), "abi387");
 // boot-arg nvrmlchan: channels for accounts other than root and the window server (nvrml_channel_admit). Read once at start.
 static uint32_t gChanValve = 0;
 
@@ -173,6 +194,17 @@ public:
     bool ownsClient(NvU32 h) const { if (!h) return false; for (NvU32 c : fClients) if (c == h) return true; return false; }
     bool addClient(NvU32 h) { for (NvU32 &c : fClients) if (!c) { c = h; return true; } return false; }
     void dropClient(NvU32 h) { for (NvU32 &c : fClients) if (c == h) c = 0; }
+    // A handle for an object whose caller passed 0 (nvrml_abi387.h). 0 = none free, which hasRoom() rules out.
+    NvU32 fNextHandle = 1;
+    NvU32 newHandle(NvU32 c) {
+        for (unsigned tries = 0; tries <= 1024; tries++) {
+            const NvU32 h = nvrml_handle(fNextHandle++);
+            bool used = false;
+            for (const Obj &o : fObjs) if (o.h == h && o.hClient == c) { used = true; break; }
+            if (!used) return h;
+        }
+        return 0;
+    }
     IOReturn esc(uint32_t cmd, void *data, uint32_t size);
     NV_STATUS control(NVOS54_PARAMETERS *p, void *userParams);
     NV_STATUS alloc(NVOS21_PARAMETERS *p);
@@ -191,6 +223,8 @@ public:
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                            IOUserClient **handler) override;
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
+    bool askRm(bool say);
+    NvU32 fGpuId = 0;            // the RM's id for fPci, once it has the GPU attached
     IOPCIDevice *fPci = nullptr;
     IOLock *fLock = nullptr;
     NVRMLegacyClient *fConns[kConnSlots] = {};
@@ -204,23 +238,97 @@ OSDefineMetaClassAndStructors(NVRMLegacyClient, IOUserClient)
 // ---------------------------------------------------------------------------------------------------------------
 // Service
 
+// Asks the RM about this card the way the userland driver will: finds it among the attached GPUs (fGpuId), then opens
+// device and subdevice and reads the chip, its name and its memory size. True when the chip is reported. With `say` the
+// answers go to the log: "status 0 but all zero" and "GPU not attached" look the same from userland.
+bool NVRMLegacy::askRm(bool say)
+{
+    enum { kDev = 0x4e4c0001, kSub = 0x4e4c0002 };
+    NvU32 c = 0;
+    NV_STATUS st = NvRmAllocRoot(&c);
+    if (st != NV_OK || !c) { if (say) LOG("RM check: no client (status 0x%x, handle 0x%x)", st, c); return false; }
+
+    NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS ids;
+    memset(&ids, 0xff, sizeof ids);
+    st = NvRmControl(c, c, NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS, &ids, sizeof ids);
+    NvU32 found = 0; unsigned attached = 0;
+    for (unsigned i = 0; st == NV_OK && i < NV0000_CTRL_GPU_MAX_ATTACHED_GPUS; i++) {
+        if (ids.gpuIds[i] == NV0000_CTRL_GPU_INVALID_ID) break;
+        attached++;
+        NV0000_CTRL_GPU_GET_PCI_INFO_PARAMS pi = {};
+        pi.gpuId = ids.gpuIds[i];
+        if (NvRmControl(c, c, NV0000_CTRL_CMD_GPU_GET_PCI_INFO, &pi, sizeof pi) == NV_OK
+            && pi.bus == fPci->getBusNumber() && pi.slot == fPci->getDeviceNumber()) found = pi.gpuId;
+    }
+    if (!found) {
+        if (say) LOG("RM check: this GPU is not attached (status 0x%x, %u attached); NVIDIA's display driver has not "
+                     "started it, or could not", st, attached);
+        NvRmFree(c, c, c);
+        return false;
+    }
+    fGpuId = found;
+
+    NV0000_CTRL_GPU_GET_ID_INFO_PARAMS info = {};
+    info.gpuId = found;
+    NV0080_ALLOC_PARAMETERS dev = {};
+    NV2080_ALLOC_PARAMETERS sub = {};
+    NV2080_CTRL_MC_GET_ARCH_INFO_PARAMS arch = {};
+    const NV_STATUS sInfo = NvRmControl(c, c, NV0000_CTRL_CMD_GPU_GET_ID_INFO, &info, sizeof info);
+    dev.deviceId = info.deviceInstance;
+    sub.subDeviceId = info.subDeviceInstance;
+    const NV_STATUS sDev = sInfo == NV_OK ? NvRmAlloc(c, c, kDev, NV01_DEVICE_0, &dev) : sInfo;
+    const NV_STATUS sSub = sDev == NV_OK ? NvRmAlloc(c, kDev, kSub, NV20_SUBDEVICE_0, &sub) : sDev;
+    const NV_STATUS sArch = sSub == NV_OK ? NvRmControl(c, kSub, NV2080_CTRL_CMD_MC_GET_ARCH_INFO, &arch, sizeof arch) : sSub;
+    const bool ok = sArch == NV_OK && arch.architecture != 0;
+    if (say) {
+        LOG("RM check: gpu id 0x%x device %u.%u; status info 0x%x device 0x%x subdevice 0x%x arch 0x%x; chip 0x%x+0x%x rev 0x%x",
+            found, info.deviceInstance, info.subDeviceInstance, sInfo, sDev, sSub, sArch,
+            arch.architecture, arch.implementation, arch.revision);
+        if (sSub == NV_OK) {
+            const NvrmlCtrl *nc = nvrml_ctrl_find(NV2080_CTRL_CMD_GPU_GET_NAME_STRING);
+            char name[132] = {};
+            const NV_STATUS sName = NvRmControl(c, kSub, nc->cmd, name, nc->old);
+            name[4 + 63] = 0;
+            NV2080_CTRL_FB_INFO ram = {};
+            ram.index = NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE;
+            NV2080_CTRL_FB_GET_INFO_PARAMS fb = {};
+            fb.fbInfoListSize = 1; fb.fbInfoList = NV_PTR_TO_NvP64(&ram);
+            const NV_STATUS sFb = NvRmControl(c, kSub, NV2080_CTRL_CMD_FB_GET_INFO, &fb, sizeof fb);
+            NV0080_CTRL_GPU_GET_CLASSLIST_PARAMS cl = {};
+            const NV_STATUS sCl = NvRmControl(c, kDev, NV0080_CTRL_CMD_GPU_GET_CLASSLIST, &cl, sizeof cl);
+            LOG("RM check: name '%s' (0x%x), memory %u KB (0x%x), %u classes (0x%x)",
+                name + 4, sName, ram.data, sFb, cl.numClasses, sCl);
+        }
+    }
+    NvRmFree(c, c, c);
+    return ok;
+}
+
 bool NVRMLegacy::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
-    // The RM brings the GPU up from NVDAStartupWeb's probe; wait for it (bounded) rather than racing it.
-    for (int i = 0; i < 300 && !NvRmIsInitialized(); i++) IOSleep(100);
+    // The RM starts, and then attaches the GPU, when macOS opens NVIDIA's framebuffer (NVDA::enableController).
+    // NvRmIsInitialized turns true before the attach and stays true if that fails, so wait (bounded) for an answer
+    // about the card as well.
+    bool answers = false;
+    for (int i = 0; i < 60 && !(answers = NvRmIsInitialized() && askRm(false)); i++) IOSleep(500);
     if (!NvRmIsInitialized()) { LOG("NVIDIA's RM did not come up in 30 s; not starting"); return false; }
     fLock = IOLockAlloc();
     if (!fLock) return false;
     if (!PE_parse_boot_argn("nvrmlchan", &gChanValve, sizeof gChanValve)) gChanValve = 0;
     if (gChanValve) LOG("nvrmlchan=%u: GPU channels for every account (%s)", gChanValve,
                         gChanValve == 1 ? "physical-mode copies denied" : "the RM's own channel privilege");
+    askRm(true);
+    if (!answers) LOG("NVIDIA's RM runs but does not report this GPU; Vulkan and Metal will find nothing until it does");
+    setProperty("RMAnswers", answers ? kOSBooleanTrue : kOSBooleanFalse);
     setName("NVRMLegacy");
     registerService();
     // NVAccel waits for this before it starts on the card (the same handshake NVRM.kext gives it).
     fPci->setProperty("nvrm-claimed", kOSBooleanTrue);
+    // NVAccel stops waiting after 30 s; offer it the card again now that it is claimed.
+    fPci->registerService();
     LOG("ready on %04x:%04x", fPci->configRead16(kIOPCIConfigVendorID), fPci->configRead16(kIOPCIConfigDeviceID));
     return true;
 }
@@ -428,28 +536,8 @@ IOReturn NVRMLegacyClient::sEsc(OSObject *target, void *, IOExternalMethodArgume
 // ---------------------------------------------------------------------------------------------------------------
 // Controls
 
-// Pointer-free controls passed through as they are. Every other control is answered NV_ERR_NOT_SUPPORTED, which the
-// userland driver treats as "feature absent".
-static bool passThroughControl(NvU32 cmd)
-{
-    switch (cmd) {
-    case NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES:
-    case NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST:
-    case NV2080_CTRL_CMD_GPU_GET_NAME_STRING:
-    case NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING:
-    case NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND:
-    case NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND:
-    case NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE:
-    case NV2080_CTRL_CMD_MC_GET_ARCH_INFO:
-    case NV2080_CTRL_CMD_PERF_BOOST:
-    case NV2080_CTRL_CMD_TIMER_GET_TIME:
-    case NV906F_CTRL_CMD_GET_MMU_FAULT_INFO:
-    case NVA06F_CTRL_CMD_BIND:
-    case NVA06F_CTRL_CMD_GPFIFO_SCHEDULE:
-        return true;
-    }
-    return false;
-}
+// Pointer-free controls pass through, in the old RM's layout (nvrml_abi387.h lists them). Every other control is
+// answered NV_ERR_NOT_SUPPORTED, which the userland driver treats as "feature absent".
 
 // Largest parameter block a pass-through control may carry (the V2 list controls are the biggest, ~1 KB).
 enum { kMaxCtrlParams = 4096 };
@@ -500,8 +588,13 @@ NV_STATUS NVRMLegacyClient::control(NVOS54_PARAMETERS *p, void *kparams)
         return st;
     }
     }
-    if (!passThroughControl(p->cmd)) return NV_ERR_NOT_SUPPORTED;
-    return NvRmControl(p->hClient, p->hObject, p->cmd, kparams, p->paramsSize);
+    const NvrmlCtrl *c = nvrml_ctrl_find(p->cmd);
+    if (!c) return NV_ERR_NOT_SUPPORTED;
+    if (p->paramsSize != c->now) return NV_ERR_INVALID_PARAM_STRUCT;
+    if (!nvrml_ctrl_to_old(c, (uint8_t *)kparams)) return NV_ERR_NOT_SUPPORTED;
+    NV_STATUS st = NvRmControl(p->hClient, p->hObject, p->cmd, kparams, c->old);
+    nvrml_ctrl_from_old(c, (uint8_t *)kparams);
+    return st;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -536,6 +629,7 @@ NV_STATUS NVRMLegacyClient::alloc(NVOS21_PARAMETERS *p)
         NvU32 h = 0;
         NV_STATUS st = NvRmAllocRoot(&h);
         if (st != NV_OK) return st;
+        if (!h) return NV_ERR_INVALID_CLIENT;   // 0 marks a free slot in fClients
         if (!addClient(h)) { NvRmFree(h, h, h); return NV_ERR_INSUFFICIENT_RESOURCES; }
         p->hObjectNew = h;
         return NV_OK;
@@ -557,9 +651,11 @@ NV_STATUS NVRMLegacyClient::alloc(NVOS21_PARAMETERS *p)
     // Room is checked before the RM call and the record is written only after it succeeds, so a failed or
     // duplicate allocation never touches the table.
     if (!hasRoom()) return NV_ERR_INSUFFICIENT_RESOURCES;
+    const NvU32 hNew = p->hObjectNew ? p->hObjectNew : newHandle(p->hRoot);
+    if (!hNew) return NV_ERR_INSUFFICIENT_RESOURCES;
     if (sz == 0 || NvP64_VALUE(p->pAllocParms) == NULL) {
-        NV_STATUS st0 = NvRmAlloc(p->hRoot, p->hObjectParent, p->hObjectNew, p->hClass, NULL);
-        if (st0 == NV_OK) recordObj(p->hRoot, p->hObjectNew, p->hObjectParent, p->hClass);
+        NV_STATUS st0 = NvRmAlloc(p->hRoot, p->hObjectParent, hNew, p->hClass, NULL);
+        if (st0 == NV_OK) { p->hObjectNew = hNew; recordObj(p->hRoot, hNew, p->hObjectParent, p->hClass); }
         return st0;
     }
     void *k = IOMallocZero(sz);
@@ -580,8 +676,8 @@ NV_STATUS NVRMLegacyClient::alloc(NVOS21_PARAMETERS *p)
         NV_MEMORY_ALLOCATION_PARAMS *m = (NV_MEMORY_ALLOCATION_PARAMS *)k;
         m->address = NvP64_NULL;
     }
-    NV_STATUS st = NvRmAlloc(p->hRoot, p->hObjectParent, p->hObjectNew, p->hClass, k);
-    if (st == NV_OK) { recordObj(p->hRoot, p->hObjectNew, p->hObjectParent, p->hClass); copyout(k, (user_addr_t)NvP64_VALUE(p->pAllocParms), sz); }
+    NV_STATUS st = NvRmAlloc(p->hRoot, p->hObjectParent, hNew, p->hClass, k);
+    if (st == NV_OK) { p->hObjectNew = hNew; recordObj(p->hRoot, hNew, p->hObjectParent, p->hClass); copyout(k, (user_addr_t)NvP64_VALUE(p->pAllocParms), sz); }
     IOFree(k, sz);
     return st;
 }
@@ -710,7 +806,9 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
         ci->pci_info.slot = d->getDeviceNumber(); ci->pci_info.function = d->getFunctionNumber();
         ci->pci_info.vendor_id = d->configRead16(kIOPCIConfigVendorID);
         ci->pci_info.device_id = d->configRead16(kIOPCIConfigDeviceID);
-        ci->gpu_id = (NvU32)((ci->pci_info.bus << 8) | (ci->pci_info.slot << 3) | ci->pci_info.function);
+        // The RM's own id; it may have attached the GPU after start gave up waiting. Without one, the id it would use.
+        if (!fOwner->fGpuId) fOwner->askRm(false);
+        ci->gpu_id = fOwner->fGpuId ? fOwner->fGpuId : (NvU32)((ci->pci_info.bus << 8) | ci->pci_info.slot);
         break;
     }
     case NV_ESC_REGISTER_FD:
@@ -800,6 +898,7 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
         NVOS55_PARAMETERS *p = (NVOS55_PARAMETERS *)data;
         if (!ownsClient(p->hClient) || !ownsClient(p->hClientSrc)) { p->status = NV_ERR_INVALID_CLIENT; break; }
         if (!hasRoom()) { p->status = NV_ERR_INSUFFICIENT_RESOURCES; break; }
+        if (!p->hObject && !(p->hObject = newHandle(p->hClient))) { p->status = NV_ERR_INSUFFICIENT_RESOURCES; break; }
         p->status = NvRmDupObject(p->hClient, p->hParent, p->hObject, p->hClientSrc, p->hObjectSrc, p->flags);
         // A duplicate carries its source's class; an unknown source is recorded as a device so its free stays wide.
         if (p->status == NV_OK) {

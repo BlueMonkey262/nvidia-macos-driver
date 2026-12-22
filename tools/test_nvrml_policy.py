@@ -4,8 +4,9 @@ The header is pure, so it is compiled and run here. Arms: root and the window se
 a privileged one; an ordinary account is refused by default, allowed with the physical-mode deny bit at nvrmlchan=1,
 allowed as asked (minus the privileged bit) at nvrmlchan=2; non-channel classes are not channels. A mutant header
 with the default refusal removed must fail the ordinary-account arm, so the arm is shown to detect what it guards."""
-import os, subprocess, tempfile, unittest
+import os, shutil, subprocess, tempfile, unittest
 
+CC = ["xcrun", "clang"] if shutil.which("xcrun") else ["cc"]
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 HDR = os.path.join(ROOT, "kexts/NVRMLegacy/nvrml_policy.h")
 SRC = r'''
@@ -41,7 +42,7 @@ def run(hdr_text):
         s, e = os.path.join(t, "p.c"), os.path.join(t, "p")
         with open(s, "w") as f:
             f.write(SRC)
-        subprocess.run(["xcrun", "clang", "-w", "-I", t, "-o", e, s], check=True)
+        subprocess.run([*CC, "-w", "-I", t, "-o", e, s], check=True)
         return subprocess.run([e], capture_output=True, text=True, check=True).stdout
 
 
