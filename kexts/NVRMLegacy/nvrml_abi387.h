@@ -79,3 +79,36 @@ static inline void nvrml_ctrl_from_old(const NvrmlCtrl *c, uint8_t *b)
 // newer RMs pass 0 and read the handle back. The bridge names those objects from this range.
 enum { kNvrmlHandleBase = 0x4e4d0000u, kNvrmlHandleCount = 0x10000u };
 static inline uint32_t nvrml_handle(uint32_t n) { return (uint32_t)kNvrmlHandleBase + n % (uint32_t)kNvrmlHandleCount; }
+
+// Graphics facts (GR_GET_INFO). Newer RMs have one list for device and subdevice. This one has two: the device's own
+// first three, and the subdevice's, which starts at what is now number 3. Read on a Tesla P100: 9 is the SM version
+// (0x600), 6 the TPC count (28), 17 the GPC count (6), 26 the core count (3584). Returns the subdevice's number, or -1.
+static inline int nvrml_gr_index(uint32_t now)
+{
+    return now >= 3 && now <= 0x20 ? (int)now - 3 : -1;
+}
+
+// System memory. This RM answers NvRmAlloc(NV01_MEMORY_SYSTEM) with "invalid argument" whatever the attributes;
+// NVIDIA's own GeForceWeb.kext uses NvRmAllocMemory64, whose flags (NVOS02) are made here from the attributes (NVOS32).
+// The coherency numbers are the same in both. GeForceWeb passes 0x1010 (cached) and 0x2010 (write-combined).
+static inline uint32_t nvrml_sysmem_flags(uint32_t attr, uint32_t attr2)
+{
+    const uint32_t coherency = attr >> 29, contiguous = ((attr >> 27) & 3) == 2, gpuCached = ((attr2 >> 2) & 3) == 1;
+    return (contiguous ? 0u : 1u << 4) | coherency << 12 | gpuCached << 18 | 1u << 30 /* no kernel mapping yet */;
+}
+
+// Memory allocation blocks (NV_MEMORY_ALLOCATION_PARAMS, classes 0x40 and 0x50a0). The old block has one more word before
+// `attr`, taken from the padding before `rangeLo`: attr, attr2, format, comprCovg and zcullCovg sit one word later, all
+// else is in place. Without this the RM ignores the attributes without a word: the page kind, for one, stays 0 (linear).
+// Read on a Tesla P100, whose page tables show the kind asked for only in this layout. Which of the words 3..6 is the
+// extra one is not known; callers here leave width, height and pitch at 0.
+static inline void nvrml_memparams_to_old(uint32_t *w)
+{
+    for (int i = 11; i > 6; i--) w[i] = w[i - 1];
+    w[6] = 0;
+}
+static inline void nvrml_memparams_from_old(uint32_t *w)
+{
+    for (int i = 6; i < 11; i++) w[i] = w[i + 1];
+    w[11] = 0;
+}

@@ -32,6 +32,12 @@ int main(void) {
   c = nvrml_ctrl_find(0x906f0106u);
   memset(b, 0xee, sizeof b); nvrml_ctrl_from_old(c, b); printf("fault %#x %#x %#x\n", u(40), u(44), u(100));
   printf("unknown %d\n", nvrml_ctrl_find(0x2080122au) != 0);
+  printf("gr %d %d %d %d\n", nvrml_gr_index(0), nvrml_gr_index(12), nvrml_gr_index(0x20), nvrml_gr_index(0x21));
+  printf("sysmem %#x %#x %#x %#x\n", nvrml_sysmem_flags(1u << 29, 0), nvrml_sysmem_flags(2u << 29, 0),
+         nvrml_sysmem_flags(1u << 29 | 2u << 27, 0), nvrml_sysmem_flags(1u << 29, 1u << 2));
+  uint32_t w[16]; for (uint32_t n = 0; n < 16; n++) w[n] = n;
+  nvrml_memparams_to_old(w); printf("mem %u %u %u %u %u", w[5], w[6], w[7], w[11], w[12]);
+  nvrml_memparams_from_old(w); printf(" back %u %u %u %u %u\n", w[5], w[6], w[10], w[11], w[12]);
   int zero = 0; for (uint32_t n = 0; n < 0x20001; n++) zero += nvrml_handle(n) == 0;
   printf("handles %d %d\n", zero, nvrml_handle(1) != nvrml_handle(2));
   return 0; }
@@ -62,6 +68,9 @@ class NvrmlAbi387(unittest.TestCase):
         self.assertIn("fault 0xeeeeeeee 0 0\n", out)
         self.assertIn("unknown 0\n", out)
         self.assertIn("handles 0 1\n", out)
+        self.assertIn("mem 5 0 6 10 12 back 5 6 10 0 12\n", out)
+        self.assertIn("gr -1 9 29 -1\n", out)
+        self.assertIn("sysmem 0x40001010 0x40002010 0x40001000 0x40041010\n", out)
 
     def test_layouts(self):
         self.check(run(self.text))

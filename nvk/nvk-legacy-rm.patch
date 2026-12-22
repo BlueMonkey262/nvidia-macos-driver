@@ -69,7 +69,15 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h b/src/nouveau/vulkan/nvkm
  
  #include "nvtypes.h"
  #include "ctrl/ctrl2080/ctrl2080fb.h" // NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_LAYOUT
-@@ -169,6 +172,8 @@
+@@ -41,6 +44,7 @@
+    NvHandle hUsermode;
+    struct NvRmApiMapping usermodeMap;
+    NvHandle hVaSpace;
++   NvHandle hWholeVa, hWholeVaDma;   /* legacy RM: the default VA space and the context DMA every channel names */
+    struct NV2080_CTRL_FB_GET_SEMAPHORE_SURFACE_LAYOUT_PARAMS semSurfLayout;
+    uint32_t channelClass;
+ 
+@@ -169,6 +173,8 @@
     struct nvkmd_ctx base;
     struct nvkmd_mem *notifier;
     struct nvkmd_mem *userD;
@@ -81,7 +89,15 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h b/src/nouveau/vulkan/nvkm
 diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
-@@ -44,6 +44,12 @@
+@@ -18,6 +18,7 @@
+ #include "vk_log.h"
+ 
+ #include "util/u_memory.h"
++#include "nv_push_clc06f.h" // the 32-bit host semaphores of Kepler, Maxwell and Pascal
+ #include "nv_push_clc36f.h"
+ #include "nv_push_clc86f.h" // nvk69: host MEM_OP (same methods C86F..CA6F, NVK pushes them on Hopper+)
+ 
+@@ -44,6 +45,12 @@
   * /Library/GPUBundles/nvmtl/nvrm610.conf. Purpose: bisect the r3 sync/submit switches that hang WindowServer's fence. */
  #include <stdio.h>
  #include <string.h>
@@ -94,7 +110,15 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/
  static const char *nvmtl_conf_getenv(const char *name)
  {
     const char *e = getenv(name);
-@@ -137,7 +143,7 @@
+@@ -66,6 +73,7 @@
+ 
+ 
+ #define SUBC_NVC36F 0
++#define SUBC_NVC06F 0
+ 
+ 
+ #define NV_CHECK(nvRes) {NV_STATUS _nvRes = nvRes; if (_nvRes != NV_OK) {vkRes = vk_error(log_obj, VK_ERROR_UNKNOWN); goto error;}}
+@@ -137,7 +145,7 @@
        const struct nvkmd_nvrm_slot *sl = &nvkmd_nvrm_slots[i];
        if (sl->ctx == NULL) continue;
        const struct nvkmd_nvrm_exec_ctx *c = sl->ctx;
@@ -103,7 +127,7 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/
        const NvNotification *err = &((NvNotification *)c->notifier->map)[NV_CHANNELGPFIFO_NOTIFICATION_TYPE_ERROR];
        int acqOwner = -1;
        for (unsigned j = 0; j < NVRM_CTX_MAX; j++)
-@@ -346,7 +352,7 @@
+@@ -346,7 +354,7 @@
     if (ctx == NULL)
        return VK_SUCCESS;   // it was unregistered, so it was idle: the caller looks again
     NvNotification *err = &((NvNotification *)ctx->notifier->map)[NV_CHANNELGPFIFO_NOTIFICATION_TYPE_ERROR];
@@ -112,7 +136,85 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/
     fprintf(stderr, "nvrm: wait TIMEOUT - no progress in %ld ms: sem %llu want %llu (flushed %llu)  GPGet %u GPPut %u  error notifier status 0x%x info32 0x%x info16 0x%x\n",
             ms, (unsigned long long)__atomic_load_n((uint64_t *)ctx->sem->map, __ATOMIC_ACQUIRE),
             (unsigned long long)want, (unsigned long long)ctx->wSeq, userD->GPGet, userD->GPPut,
-@@ -773,6 +779,14 @@
+@@ -592,7 +600,7 @@
+  * on Hopper+ (nvk_cmd_buffer.c, INVALIDATE_MME_DATA).
+  * NVK_L2_TAIL=0 skips it - the stale-read control the coherence oracle must catch. */
+ static void
+-write_l2_sysmem_tail(struct nv_push *push)
++write_l2_sysmem_tail(struct nv_push *push, uint32_t chanClass)
+ {
+    static int tail = -1;
+    if (tail < 0) {
+@@ -616,17 +624,53 @@
+          continue;   // discrete: MEMBAR SYS already drains sysmem writes (uvm_ampere_host.c:457)
+       if (tail == 3 && ops[i] == NVC86F_MEM_OP_D_OPERATION_MEMBAR)
+          continue;   // control only: the drain removed, the invalidate kept
++      if (chanClass < 0xb06f) {   /* Kepler: two methods, the operation (same numbers) at the top of the second */
++         P_MTHD(push, NVC86F, MEM_OP_A);
++         P_NVC86F_MEM_OP_A(push, {});
++         P_NVC86F_MEM_OP_B(push, ops[i] << 27);
++         continue;
++      }
++      if (chanClass < 0xc06f) {   /* Maxwell has no MEM_OP_A and B */
++         P_MTHD(push, NVC86F, MEM_OP_C);
++      } else {
+       P_MTHD(push, NVC86F, MEM_OP_A);
+       P_NVC86F_MEM_OP_A(push, {});
+       P_NVC86F_MEM_OP_B(push, 0);
++      }
+       P_NVC86F_MEM_OP_C(push, { .membar_type = MEMBAR_TYPE_SYS_MEMBAR });
+       P_NVC86F_MEM_OP_D(push, { .operation = ops[i] });
+    }
+ }
+ 
++/* Channels before Volta have 32-bit semaphores only. */
+ static void
+-write_semaphore_release(struct nv_push *push, uint64_t adrGpu, uint64_t value, bool waitForIdle)
++write_semaphore32(struct nv_push *push, uint64_t adrGpu, uint32_t value, uint32_t op, bool waitForIdle)
+ {
++   P_MTHD(push, NVC06F, SEMAPHOREA);
++   P_NVC06F_SEMAPHOREA(push, (uint32_t)(adrGpu >> 32));
++   P_NVC06F_SEMAPHOREB(push, (uint32_t)adrGpu >> 2);
++   P_NVC06F_SEMAPHOREC(push, value);
++   P_NVC06F_SEMAPHORED(push, {
++      .operation = op,
++      .acquire_switch = ACQUIRE_SWITCH_ENABLED,
++      .release_wfi = waitForIdle ? RELEASE_WFI_EN : RELEASE_WFI_DIS,
++      .release_size = RELEASE_SIZE_4BYTE,
++   });
++}
++
++static void
++write_semaphore_release(struct nv_push *push, uint32_t chanClass, uint64_t adrGpu, uint64_t value, bool waitForIdle)
++{
++   if (chanClass < 0xc36f) {
++      write_semaphore32(push, adrGpu, (uint32_t)value, NVC06F_SEMAPHORED_OPERATION_RELEASE, waitForIdle);
++      /* The CPU reads 64 bits: the upper half follows when the lower one wraps. Between the two the value is too
++       * small, never too large, so nobody sees unfinished work as finished. */
++      if ((uint32_t)value == 0 && value != 0)
++         write_semaphore32(push, adrGpu + 4, (uint32_t)(value >> 32), NVC06F_SEMAPHORED_OPERATION_RELEASE, false);
++      P_MTHD(push, NVC06F, NON_STALL_INTERRUPT);
++      P_NVC06F_NON_STALL_INTERRUPT(push, 0);
++      return;
++   }
+    P_MTHD(push, NVC36F, SEM_ADDR_LO);
+    P_NVC36F_SEM_ADDR_LO(push, (uint32_t)adrGpu >> 2);
+    P_NVC36F_SEM_ADDR_HI(push, (uint32_t)(adrGpu >> 32));
+@@ -643,8 +687,12 @@
+ }
+ 
+ static void
+-write_semaphore_acquire(struct nv_push *push, uint64_t adrGpu, uint64_t value)
++write_semaphore_acquire(struct nv_push *push, uint32_t chanClass, uint64_t adrGpu, uint64_t value)
+ {
++   if (chanClass < 0xc36f) {   /* compares circularly, so the wrap of the lower half does no harm */
++      write_semaphore32(push, adrGpu, (uint32_t)value, NVC06F_SEMAPHORED_OPERATION_ACQ_GEQ, false);
++      return;
++   }
+    P_MTHD(push, NVC36F, SEM_ADDR_LO);
+    P_NVC36F_SEM_ADDR_LO(push, (uint32_t)adrGpu >> 2);
+    P_NVC36F_SEM_ADDR_HI(push, (uint32_t)(adrGpu >> 32));
+@@ -773,6 +821,15 @@
  		.userdOffset   = {0},
  		.engineType    = engineType,
  	};
@@ -120,6 +222,7 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/
 +      /* The legacy RM reads the block NVIDIA's own driver fills: error notifier, buffer, GPFIFO offset and entries,
 +       * flags. Everything after them is cleared, so no newer field lands on an older one. USERD is the RM's. */
 +      NV_CHANNEL_ALLOC_PARAMS lp = { .hObjectError = createChannelParams.hObjectError,
++                                     .hObjectBuffer = pdev->hWholeVaDma,
 +                                     .gpFifoOffset = createChannelParams.gpFifoOffset,
 +                                     .gpFifoEntries = createChannelParams.gpFifoEntries };
 +      createChannelParams = lp;
@@ -127,7 +230,7 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/
     {
        NV_STATUS chs = nvRmApiAlloc(&rm, chanParent, &ctx->hChannel, pdev->channelClass, &createChannelParams);
        if (chs != NV_OK && createChannelParams.flags) {   /* PRIVILEGED refused: 610's flag, retried plain */
-@@ -798,6 +812,12 @@
+@@ -798,6 +855,12 @@
  	NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS scheduleParams = {.bEnable = NV_TRUE};
  	NV_CHECK(nvRmApiControl(&rm, ctx->hChannel, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &scheduleParams, sizeof(scheduleParams)));
  
@@ -140,7 +243,7 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/
  	NVC36F_CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX_PARAMS notifParams = {
  		.index = NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN
  	};
-@@ -815,6 +835,7 @@
+@@ -815,6 +878,7 @@
  		&tokenParams,
  		sizeof(tokenParams)
  	));
@@ -148,7 +251,16 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/
  
     /* GTX 1650 (TU117),: the copy object on a GRAPHICS channel failed here (VK_ERROR_UNKNOWN) and no queue came up.
      * Ampere+ RM pairs a CE object on a GR channel with the GR engine's partner CE itself (channel_descendant.c, "GRCE
-@@ -1035,7 +1056,7 @@
+@@ -830,6 +894,8 @@
+    if (cs != NV_OK && !ctx->ceOnly) {
+       NV2080_CTRL_GPU_GET_ENGINE_PARTNERLIST_PARAMS pl = { .engineType = NV2080_ENGINE_TYPE_GRAPHICS,
+                                                            .partnershipClassId = pdev->base.dev_info.cls_copy, .runqueue = 0 };
++      /* The legacy RM looks partners up by channel class, and answers "not supported" for a copy class. */
++      if (nvrm_xnu_is_legacy()) pl.partnershipClassId = pdev->channelClass;
+       const NV_STATUS first = cs;
+       NV_STATUS ps = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST, &pl, sizeof(pl));
+       const NvU32 ceEngine = (ps == NV_OK && pl.numPartners >= 1) ? pl.partnerList[0] : 0;
+@@ -1035,15 +1101,15 @@
     struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->base.pdev);
     NvNotification *notifiers = ctx->notifier->map;
     NvNotification *submitTokenNotifier = &notifiers[NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN];
@@ -157,7 +269,17 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/
  
     VkResult r = nvrm_gsub_gpfifo_reserve(ctx, log_obj);
     if (r != VK_SUCCESS)
-@@ -1058,8 +1079,11 @@
+       return r;
+ 
+    ctx->wSeq++;
+-   write_l2_sysmem_tail(&ctx->push);
+-   write_semaphore_release(&ctx->push, ctx->sem->va->addr, ctx->wSeq, true);
++   write_l2_sysmem_tail(&ctx->push, nvkmd_nvrm_pdev(ctx->base.dev->pdev)->channelClass);
++   write_semaphore_release(&ctx->push, nvkmd_nvrm_pdev(ctx->base.dev->pdev)->channelClass, ctx->sem->va->addr, ctx->wSeq, true);
+    const struct nvkmd_ctx_exec seg = {
+       .addr = ctx->cmdBuf->va->addr + 4 * (uint64_t)(ctx->segStart - (uint32_t *)ctx->cmdBuf->map),
+       .size_B = 4 * (uint32_t)(ctx->push.end - ctx->segStart),
+@@ -1058,8 +1124,11 @@
     // channel one semaphore short, CPU readback correct, ringing again recovered it). A read through BAR1 cannot
     // complete before the earlier writes on that path have landed.
     (void)*(volatile NvU32 *)&userD->GPPut;
@@ -171,7 +293,16 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/
  
     const unsigned cur = ctx->curSlot, next = (cur + 1) % NVRM_CMD_SLOTS;
     ctx->slotSeq[cur] = ctx->wSeq;
-@@ -1162,6 +1186,8 @@
+@@ -1099,7 +1168,7 @@
+       if (k == 0)
+          continue;
+       if (k > 0 && ctx->push.limit - ctx->push.end >= 6 + 32) {   // the acquire + the tail (<= 30 dw) still fit
+-         write_semaphore_acquire(&ctx->push, semVA, seq);
++         write_semaphore_acquire(&ctx->push, nvkmd_nvrm_pdev(ctx->base.dev->pdev)->channelClass, semVA, seq);
+          nvkmd_nvrm_gsub_count(NVRM_GS_ACQUIRE);
+          pthread_mutex_lock(&nvkmd_nvrm_gsub_mtx);   /* r3-diag */
+          nvkmd_nvrm_slots[ctx->slot1 - 1].acqVA = semVA; nvkmd_nvrm_slots[ctx->slot1 - 1].acqSeq = seq;
+@@ -1162,6 +1231,8 @@
     nvRmApiFree(&rm, ctx->subchannels.hEng3d);
     nvRmApiFree(&rm, ctx->subchannels.hM2mf);
     nvRmApiFree(&rm, ctx->subchannels.hCompute);
@@ -180,7 +311,7 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/
     nvRmApiFree(&rm, ctx->hChannel);
     nvRmApiFree(&rm, ctx->hCtxShare);   /* b81: 0 = never made, nvRmApiFree ignores it */
     nvRmApiFree(&rm, ctx->hTsg);
-@@ -1212,7 +1238,7 @@
+@@ -1212,7 +1283,7 @@
  
     NvNotification *notifiers = ctx->notifier->map;
     NvNotification *submitTokenNotifier = &notifiers[NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN];
@@ -189,7 +320,18 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/
     uint64_t *semAdr = (uint64_t*)ctx->sem->map;
     uint64_t semAdrGpu = ctx->sem->va->addr;
  
-@@ -1242,8 +1268,11 @@
+@@ -1221,8 +1292,8 @@
+ 
+    ctx->wSeq++;
+ 
+-   write_l2_sysmem_tail(&ctx->push);
+-   write_semaphore_release(&ctx->push, semAdrGpu, ctx->wSeq, true);
++   write_l2_sysmem_tail(&ctx->push, nvkmd_nvrm_pdev(ctx->base.dev->pdev)->channelClass);
++   write_semaphore_release(&ctx->push, nvkmd_nvrm_pdev(ctx->base.dev->pdev)->channelClass, semAdrGpu, ctx->wSeq, true);
+ 
+    struct nvkmd_ctx_exec semExec = {
+    	.addr = ctx->cmdBuf->va->addr,
+@@ -1242,8 +1313,11 @@
     // channel one semaphore short, CPU readback correct, ringing again recovered it). A read through BAR1 cannot
     // complete before the earlier writes on that path have landed.
     (void)*(volatile NvU32 *)&userD->GPPut;
@@ -206,7 +348,16 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/
 diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
-@@ -485,7 +485,9 @@
+@@ -17,6 +17,8 @@
+ 
+ #include <string.h>
+ 
++#include "class/cl0002.h" // NV01_CONTEXT_DMA
++#include "class/cl0070.h" // NV01_MEMORY_VIRTUAL
+ #include "class/cl0080.h" // NV01_DEVICE_0
+ #include "class/cl2080.h" // NV20_SUBDEVICE_0
+ #include "class/cl90f1.h" // FERMI_VASPACE_A
+@@ -485,7 +487,9 @@
  
     NV_CHECK(nvRmApiAlloc(&rm, pdev->hClient, &pdev->hDevice, NV01_DEVICE_0, &ap0080));
     NV_CHECK(nvRmApiAlloc(&rm, pdev->hDevice, &pdev->hSubdevice, NV20_SUBDEVICE_0, &ap2080));
@@ -217,7 +368,7 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan
  
  
     NV2080_CTRL_MC_GET_ARCH_INFO_PARAMS archInfoParams = {};
-@@ -518,6 +520,17 @@
+@@ -518,6 +522,17 @@
  			{.index = NV0080_CTRL_GR_INFO_INDEX_LITTER_NUM_SM_PER_TPC},
  		},
  	};
@@ -235,7 +386,7 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan
     NV_CHECK(nvRmApiControl(&rm, pdev->hDevice, NV0080_CTRL_CMD_GR_GET_INFO_V2, &grGetInfoParams, sizeof(grGetInfoParams)));
     uint32_t smVersion = grGetInfoParams.grInfoList[0].data;
     if (nvmtl_cfg_getenv("NVRM_XNU_TRACE")) fprintf(stderr, "nvrm: GR_GET_INFO SM_VERSION %#x chipset %#x -> nak sm %u\n", smVersion, archInfoParams.architecture | archInfoParams.implementation, nvkmd_nvrm_sm_for_chipset(archInfoParams.architecture | archInfoParams.implementation, smVersion));
-@@ -527,7 +540,20 @@
+@@ -527,7 +542,20 @@
     uint32_t gpcCount = 0;
     uint32_t tpcCount = 0;
     NV2080_CTRL_GR_GET_GPC_MASK_PARAMS gpcMaskParams = {};
@@ -257,7 +408,7 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan
  	for (uint32_t gpcId = 0; gpcId < 32; gpcId++) {
  		if ((1U << gpcId) & gpcMaskParams.gpcMask) {
  			gpcCount++;
-@@ -601,12 +627,15 @@
+@@ -601,12 +629,15 @@
     	.has_alloc_tiled = true,
     	/* 26.3: upstream gates ALL compression on this (nvk_image_can_compress); nvk-compress proved RM's
     	 * compressed kinds on GB206 (kind 0x8, COMPR_REQUIRED, PREFER_ZBC), so the NVRM backend has it. */
@@ -274,7 +425,7 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan
  
     /* b81 trace 112/117: HOPPER_USERMODE_A with its params (bBar1Mapping 0 = the BAR0 doorbell page, bPriv 0),
      * mapped 64 KB, as 610 does.  WAS TURING_USERMODE_A with NULL params mapped 4 KB. Refusal -> the old class. */
-@@ -637,7 +666,11 @@
+@@ -637,7 +668,20 @@
        .flags = NV_VASPACE_ALLOCATION_FLAGS_RETRY_PTE_ALLOC_IN_SYS,
        .vaBase = 0x200000000ull,
     };
@@ -282,7 +433,16 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan
 +   /* On the legacy RM a channel runs in its device's default VA space (NVIDIA's own driver never names one), so
 +    * reservations go there too: hVaSpace 0. They are placed from 8 GiB up (nvkmd_nvrm_va.c), clear of the shader
 +    * shared and local windows. */
-+   if (nvrm_xnu_is_legacy()) pdev->hVaSpace = 0;
++   if (nvrm_xnu_is_legacy()) {
++      pdev->hVaSpace = 0;
++      /* A channel must name a context DMA over that whole space (NVIDIA's nvVirtualAddressSpace::
++       * AllocSystemMemoryObjects); without one the RM answers "object not found". */
++      NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS whole = {0};
++      NV_CHECK(nvRmApiAlloc(&rm, pdev->hDevice, &pdev->hWholeVa, NV01_MEMORY_VIRTUAL, &whole));
++      NV_CONTEXT_DMA_ALLOCATION_PARAMS dma = { .flags = DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE),
++                                               .hMemory = pdev->hWholeVa, .offset = 0, .limit = whole.limit };
++      NV_CHECK(nvRmApiAlloc(&rm, pdev->hDevice, &pdev->hWholeVaDma, NV01_CONTEXT_DMA, &dma));
++   }
 +   else NV_CHECK(nvRmApiAlloc(&rm, pdev->hDevice, &pdev->hVaSpace, FERMI_VASPACE_A, &vaSpaceParams));
  
  
@@ -290,7 +450,7 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan
 diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
-@@ -59,6 +59,11 @@
+@@ -59,6 +59,33 @@
  		.alignment = align_B,
  		.hVASpace = pdev->hVaSpace,
  	};
@@ -299,6 +459,28 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c b/src/nouveau/vulkan/n
 +		params.rangeLo = 0x200000000ull;
 +		params.rangeHi = 0xffffffffffull;
 +	}
++	if (nvrm_xnu_is_legacy()) {
++		/* Kepler to Pascal number their page kinds differently (gp100 dev_mmu.h; nil's nvc0_choose_pte_kind). The RM
++		 * derives them from these attributes, and the check below sees that it gave the one asked for. */
++		static const struct { uint8_t kind; NvU32 type, attr; } kinds[] = {
++			{ 0xfe, NVOS32_TYPE_IMAGE, 0 },   /* GENERIC_16BX2: every tiled colour image */
++			{ 0x01, NVOS32_TYPE_DEPTH, DRF_DEF(OS32, _ATTR, _DEPTH, _16) | DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z16) },
++			{ 0x46, NVOS32_TYPE_DEPTH, DRF_DEF(OS32, _ATTR, _DEPTH, _32) | DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z24S8) },
++			{ 0x11, NVOS32_TYPE_DEPTH, DRF_DEF(OS32, _ATTR, _DEPTH, _32) | DRF_DEF(OS32, _ATTR, _ZS_PACKING, _S8Z24) },
++			{ 0x7b, NVOS32_TYPE_DEPTH, DRF_DEF(OS32, _ATTR, _DEPTH, _32) | DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z32) |
++			                           DRF_DEF(OS32, _ATTR, _Z_TYPE, _FLOAT) },
++			{ 0xc3, NVOS32_TYPE_DEPTH, DRF_DEF(OS32, _ATTR, _DEPTH, _64) | DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z32_X24S8) |
++			                           DRF_DEF(OS32, _ATTR, _Z_TYPE, _FLOAT) },
++		};
++		unsigned i = 0;
++		while (i < ARRAY_SIZE(kinds) && kinds[i].kind != pte_kind) i++;
++		if (pte_kind != 0) {
++			if (i == ARRAY_SIZE(kinds))
++				return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "NV50_MEMORY_VIRTUAL: unsupported legacy pte_kind %#x", pte_kind);
++			params.type = kinds[i].type;
++			params.attr |= kinds[i].attr | DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR) | DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
++		}
++	} else
  	switch (pte_kind) {
  		case 0x1:
  			params.type = NVOS32_TYPE_DEPTH;
