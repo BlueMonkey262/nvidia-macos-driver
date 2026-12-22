@@ -11381,14 +11381,23 @@ static int private_pool_buffer_create(size_t size, nvk_buffer *out)
     g_buf_made++;
     return 0;
 }
-/* NVMTL_IMAGE_POOL=1: ordinary optimal colour images of up to NVMTL_POOL_MAX bytes share VRAM blocks of their own, the
+/* 1 where NVIDIA's old driver runs the card behind NVRMLegacy (Maxwell, Pascal). */
+static int image_pool_legacy_rm(void)
+{
+    io_service_t s = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVRMLegacy"));
+    if (!s) return 0;
+    IOObjectRelease(s);
+    return 1;
+}
+/* NVMTL_IMAGE_POOL=1 (0 turns it off; unset, on behind NVRMLegacy only, where every allocation is several slow calls and an
+   app launch stalls the window server with them): ordinary optimal colour images of up to NVMTL_POOL_MAX bytes share VRAM blocks of their own, the
    same way. External, linear, placed and dedicated images keep their paths. Returns -1 when the image is to be bound the
    usual way. */
 static int image_pool_bind(nvk_image *out)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_IMAGE_POOL"); on = e && e[0] == '1';
-        if (on) nvlog("vk: optimal images of up to %u KB share %u MiB VRAM blocks (NVMTL_IMAGE_POOL=1)", NVMTL_POOL_MAX >> 10, NVMTL_POOL_BLOCK >> 20); }
+    if (on < 0) { const char *e = getenv("NVMTL_IMAGE_POOL"); on = e && *e ? e[0] == '1' : image_pool_legacy_rm();
+        if (on) nvlog("vk: optimal images of up to %u KB share %u MiB VRAM blocks (NVMTL_IMAGE_POOL)", NVMTL_POOL_MAX >> 10, NVMTL_POOL_BLOCK >> 20); }
     if (!on) return -1;
     VkMemoryDedicatedRequirements dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
     VkMemoryRequirements2 requirements = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated };
