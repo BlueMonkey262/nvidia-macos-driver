@@ -23,9 +23,11 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     if (!count || count > NSUIntegerMax / stride) return nil;
     return [NSMutableData dataWithLength:count * stride];
 }
+#include "nvmtl_host_alias.h"
 @class NVMTLHeap;
 @interface NVMTLBuffer : NSObject <MTLBuffer> { @public nvk_buffer _b; MTLStorageMode _storage; NVMTLHeap *_heap; NSUInteger _heapOffset;
     void *_hostPtr; size_t _hostLen; id _hostDealloc;
+    nvmtl_host_alias _hostKeep;   /* our own mapping of the caller's pages: submissions copy through it (nvmtl_host_alias.h) */
     NVMTLHeap *_subHeap; NSUInteger _subCharge; BOOL _aliased;
     nvk_buffer _shadow; int _syncOut; int _zshadow;
     void *_swc;   /* nvmtl_swc*: this Shared buffer has a VRAM working copy (_b) and its system-memory side in _shadow */
