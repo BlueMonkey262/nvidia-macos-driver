@@ -682,6 +682,21 @@ public:
         }
         return added;
     }
+    // debug.nvaccelfb=5: Metal for apps on a card with no display, where the desktop is on a framebuffer without Metal (a
+    // virtual machine's). headlessCheck keeps the name withheld there because WindowServer aborts when it starts with it, so
+    // this is a switch for after login and lasts until the next restart. WindowServer must not be restarted meanwhile.
+    void offerToAppsOnly() {
+        if (fRegLock) IOLockLock(fRegLock);
+        const bool can = !fFB && fMetalPlugin && !getProperty("MetalPluginName");
+        if (can) {
+            setProperty("MetalPluginName", fMetalPlugin);
+            setProperty("NVAccelHeadless", kOSBooleanTrue);
+            gNvHeadless = 1;
+        }
+        if (fRegLock) IOLockUnlock(fRegLock);
+        ALOG("sysctl debug.nvaccelfb=5: %s", can ? "MetalPluginName restored WITHOUT arming, for apps started from now on"
+             : fFB ? "this card has a display head; use 1 or 3" : "nothing to restore");
+    }
     void onCountGrewLocked() {
         deliverModeChange();
         gNvAccelArmed = 1;
@@ -793,6 +808,7 @@ public:
     }
     static void triggerFromSysctl(int how) {
         if (!gAccel) { ALOG("sysctl debug.nvaccelfb=%d but no NVAccel is running", how); return; }
+        if (how == 5) { gAccel->offerToAppsOnly(); return; }
         if (how >= 4) gNvAperture = 1;
         if (how >= 3) {
             gNvScanout = 1;
@@ -1672,7 +1688,7 @@ static int nvaccelfb_sysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvaccelfb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             NULL, 0, nvaccelfb_sysctl, "I",
-            "register the NVIDIA framebuffer with the accelerator display machine (1 = found_framebuffer, 2 = family sweep)");
+            "register the NVIDIA framebuffer with the accelerator display machine (1 = found_framebuffer, 2 = family sweep, 5 = no display: Metal for apps only)");
 #define NVACCEL_CNT(nm, var, desc) SYSCTL_QUAD(_debug, OID_AUTO, nm, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&var, desc)
 NVACCEL_CNT(nvaccel_vm_alloc,         gCntVmAlloc,        "NVVidMemory::allocPhysical successes");
 NVACCEL_CNT(nvaccel_vm_alloc_bytes,   gCntVmAllocBytes,   "bytes of VRAM granted to NVVidMemory");
