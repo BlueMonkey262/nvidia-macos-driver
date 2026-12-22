@@ -1,16 +1,20 @@
 // nvenc_h264_roundtrip FILE.264 [WIDTH HEIGHT FRAMES KBITS]: encodes a moving test picture with vendor/nvenc and writes the
 // stream and the original frames (FILE.264.nv12), so a decoder on any machine can say how close they are.
 // KBITS 0 = constant QP. Prints one line per failed frame and a summary.
+// ENC_SPEED=N: afterwards N pictures without a pause (the last two in turn), for the engine's own speed.
+// ENC_QUALITY=1: NVIDIA's p4 controls.
 #include "enc.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 int main(int argc, char **argv)
 {
     if (argc < 2) { fprintf(stderr, "usage: %s FILE.264 [WIDTH HEIGHT FRAMES KBITS]\n", argv[0]); return 2; }
     const int W = argc > 3 ? atoi(argv[2]) : 640, H = argc > 3 ? atoi(argv[3]) : 368, N = argc > 4 ? atoi(argv[4]) : 30, K = argc > 5 ? atoi(argv[5]) : 0;
     EncConfig cfg = { .codec = ENC_H264, .width = W, .height = H, .qp_i = 24, .qp_p = 26, .num_refs = 1, .depth = 1, .fps = 60, .cabac = true,
-                      .h264_profile = 100, .verbose = getenv("ENC_VERBOSE") != NULL };
+                      .h264_profile = 100, .verbose = getenv("ENC_VERBOSE") != NULL,
+                      .quality = getenv("ENC_QUALITY") != NULL };
     if (K) { cfg.rc_mode = 2; cfg.bitrate = K * 1000; cfg.vbv_bits = K * 1000 / 4; }
     static Enc e;
     if (enc_open(&e, &cfg)) { fprintf(stderr, "the encoder did not open\n"); return 1; }
@@ -34,5 +38,12 @@ int main(int argc, char **argv)
     }
     fclose(f); fclose(r);
     printf("%dx%d: %d frames, %d failed, %zu bytes, %.2f ms per frame, longest %.2f ms\n", W, H, N, bad, bytes, ms / N, worst);
+    if (getenv("ENC_SPEED")) {
+        const int M = atoi(getenv("ENC_SPEED")); int lost = 0; struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+        for (int n = 0; n < M; n++) { EncFrame o; if (enc_encode(&e, false, &o)) lost++; }
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        const double s = (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+        printf("without a pause: %d pictures in %.2f s, %.0f per second, %d failed\n", M, s, M / s, lost);
+    }
     enc_close(&e); return bad != 0;
 }
