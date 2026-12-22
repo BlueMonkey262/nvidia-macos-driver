@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include "nm_gopfb.h"
+#include "../NVRMAGDC/nvrm-agdc-k5.h"
 
 static int fails;
 #define ARM(name, cond) do { if (cond) printf("ok   %s\n", name); else { printf("FAIL %s\n", name); fails++; } } while (0)
@@ -69,6 +70,13 @@ int main(void)
     ARM("a row pitch large enough to wrap the byte count is refused as a size, not accepted",
         nmgop_geometry(0x490000000ull, 1920, 1080, 0x100000000ull, 32, BARS, 3, &g) == NMGOP_E_SIZE &&
         nmgop_geometry(0x490000000ull, 20000, 1080, 80000, 32, BARS, 3, &g) == NMGOP_E_SIZE);
+    {   uint32_t t[13]; int ok = 1;
+        const uint32_t sizes[][2] = { {640, 480}, {1280, 800}, {1920, 1080}, {3840, 2160} };
+        for (unsigned i = 0; i < 4; i++)
+            ok &= nmgop_vm_timing(sizes[i][0], sizes[i][1], t) == 0 && nvk5_timing_bad(t, sizeof t) == 0 && t[2] == sizes[i][0] && t[6] == sizes[i][1]
+                  && t[1] == (uint64_t)t[5] * t[9] * 60;
+        ARM("a virtual machine display's timing is one NVRMAGDC accepts, at 60 Hz", ok);
+        ARM("a size with no timing is refused", nmgop_vm_timing(0, 800, t) && nmgop_vm_timing(16384, 16384, t)); }
     printf("%d failed\n", fails);
     return fails ? 1 : 0;
 }

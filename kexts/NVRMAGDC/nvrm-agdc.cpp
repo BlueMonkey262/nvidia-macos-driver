@@ -116,6 +116,22 @@ static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in,
     return r == NVK5_R_BADARG ? kIOReturnBadArgument : kIOReturnNotFound;
 }
 
+// A card without outputs (NVRMLegacy) whose one screen is another device's framebuffer that takes copied frames (NMGopFB).
+// gAgdcOnScreen: 0 = the control object sits on the NVIDIA card, 1 = on the screen's own PCI device.
+static int gAgdcOnScreen = 0;
+static IOService *copyOne(const char *cls)
+{
+    OSDictionary *m = IOService::serviceMatching(cls); if (!m) return nullptr;
+    IOService *f = IOService::copyMatchingService(m); m->release(); return f;
+}
+static IOService *pciOf(IOService *p)
+{
+    for (int hops = 0; p && !p->metaCast("IOPCIDevice") && hops < 8; hops++) p = p->getProvider();
+    return p && p->metaCast("IOPCIDevice") ? p : nullptr;
+}
+static bool gAgdcCopyScreen = false;   // set when the targets are chosen
+static IOService *gAgdcCard = nullptr; // the NVIDIA card's PCI device in that case (kept alive by its NVRMLegacy driver)
+
 static void nvdaAgdcScan(IOService *pci);
 // WindowServer reads AGDC command 0x980 when it (re)starts and builds one display pipe per entry in the reply. The
 // slot table used to be scanned only once, when AGDC came up, so a framebuffer that started later -- a monitor
@@ -164,6 +180,7 @@ IOReturn NVDADeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned 
             c->countA = c->countB = c->countC = c->countD = n;
             c->maxFramebuffers = n; c->pciDevice = fPci;
         }
+        if (gAgdcCopyScreen) c->pciDevice = gAgdcCard;   // the GPU that draws, wherever this object sits
         // Boot-arg nvagdcheads=1: report the framebuffer slots that CAN exist (nvfbheads) as the maximum, not only the ones
         // started now. With one display at boot the reply said 1, and macOS then refused the framebuffer a later hot-plug
         // starts (1401 issue 146, "AGDC maxfb=1"). The framebuffer[] list and port mask still name only the started ones.
@@ -211,6 +228,16 @@ static void nvdaAgdcDropFB(void)
 static void nvdaAgdcTargets(IOService **pci, IOService **fb)
 {
     *pci = nullptr; *fb = nullptr;
+    gAgdcCopyScreen = false;
+    if (IOService *rm = copyOne("NVRMLegacy")) {
+        IOService *f = copyOne("NMGopFB"), *card = pciOf(rm), *own = pciOf(f);
+        rm->release();
+        if (f && card && own) {
+            gAgdcCopyScreen = true; gAgdcCard = card; gAgdcFBRef = f; *fb = f; *pci = gAgdcOnScreen ? own : card;
+            return;
+        }
+        if (f) f->release();
+    }
     OSDictionary *m = IOService::serviceMatching("NVRMNVDAFramebuffer"); if (!m) return;
     IOService *f = IOService::copyMatchingService(m); m->release(); if (!f) return;
     IOService *p = f->getProvider(); int hops = 0;
@@ -224,6 +251,11 @@ static int gAgdcScanLogged = 0;
 static void nvdaAgdcScan(IOService *pci)
 {
     nvdaAgdcDropTable(); gAgdcScanLogged = 0;
+    if (gAgdcCopyScreen) {
+        if (gAgdcFBRef) { gAgdcFBRef->retain(); gAgdcFB[0] = gAgdcFBRef; gAgdcNFB = 1; }
+        snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=%u copied-to screen, object on the %s", gAgdcNFB, gAgdcOnScreen ? "screen" : "card");
+        return;
+    }
     IOService *tab[kAgdcMaxFB] = {}; unsigned seen = 0, noidx = 0, range = 0, dup = 0, other = 0, hole = 0;
     OSDictionary *m = IOService::serviceMatching("NVRMNVDAFramebuffer");
     OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr; OSSafeReleaseNULL(m);
@@ -297,6 +329,7 @@ static int nvrmfb_agdc_sysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_agdc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, nvrmfb_agdc_sysctl, "I",
             "write 1 = create our AppleGraphicsDeviceControl object, 0 = terminate it; reads the state (1 UP, <0 failed step)");
+SYSCTL_INT (_debug, OID_AUTO, nvrmfb_agdc_on_screen, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gAgdcOnScreen, 0, "a card without outputs: 1 = put the control object on the screen's PCI device, 0 = on the card (set before nvrmfb_agdc=1)");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_agdc_cmds,    CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcCmds,        "AGDC vendor calls received");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_agdc_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcUnsupported, "AGDC vendor calls answered Unsupported");
 SYSCTL_INT (_debug, OID_AUTO, nvrmfb_agdc_last_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcLastRefused, 0, "last AGDC command refused");
@@ -313,7 +346,7 @@ SYSCTL_INT (_debug, OID_AUTO, nvrmfb_agdc_k5_caps_mask, CTLFLAG_RD | CTLFLAG_LOC
 SYSCTL_INT (_debug, OID_AUTO, nvrmfb_agdc_k5_last_refused_idx, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcK5LastRefusedIdx, 0, "the index the last BADARG/NOTFOUND refusal named (-1 none); an Unsupported 0x711 type shows in k5_asked only");
 static void nvdaAgdcRemoveSysctl(void)
 {
-    sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc); sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_cmds);
+    sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_on_screen); sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc); sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_cmds);
     sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_refused); sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_last_refused);
     sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_k5); sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_k5_link);
     sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_k5_caps); sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_k5_why);
@@ -324,7 +357,7 @@ static void nvdaAgdcRemoveSysctl(void)
 }
 static void nvdaAgdcInstallSysctl(void)
 {
-    sysctl_register_oid(&sysctl__debug_nvrmfb_agdc); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_cmds);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_on_screen); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_cmds);
     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_refused); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_last_refused);
     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_k5); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_k5_link);
     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_k5_caps); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_k5_why);

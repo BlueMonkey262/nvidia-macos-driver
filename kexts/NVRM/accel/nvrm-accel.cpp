@@ -1216,6 +1216,18 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
     for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
     r.version = NVRM_VRAM_ABI_VERSION;
     IOReturn ret = a->askFramebufferForScanout(&r, fb);
+    if (ret == kIOReturnSuccess && r.kva && !r.phys && fb == a->copyScreen()) {
+        // A card without outputs whose only screen takes copied frames. The family marks a pipe active only when this
+        // function gives it memory, and refuses every transaction of an inactive pipe before performTransaction (macOS 26:
+        // IOAccelDisplayPipeUserClient2::transactionEnd), so the pipe gets a buffer of the card's own memory that stands
+        // for the screen. Nobody sees it: frames reach the screen through performTransaction's copy into kva.
+        OSObject *o = a->createVidMemory(nullptr, res, (unsigned long long)r.pitch * r.height, nullptr);
+        NVVidMemory *m = OSDynamicCast(NVVidMemory, o);
+        if (!m && o) o->release();
+        ALOG("NVDisplayPipe::initFramebufferResource(head %u, index %u): copied-to screen %u x %u pitch %u -- %s",
+             head, index, r.width, r.height, r.pitch, m ? "stand-in buffer in the card's memory" : "NO stand-in buffer, the pipe stays inactive");
+        return (IOAccelMemory *)m;
+    }
     if (ret == kIOReturnSuccess && r.kva && !r.phys) {
         // Another GPU's panel (NMIntelFB on a laptop without a MUX): its scanout is Intel memory with a CPU mapping and
         // no NVIDIA VRAM address. No vidmem may stand for it (addToAperture/getApertureMemoryDescriptor would hand

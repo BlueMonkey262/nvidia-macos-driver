@@ -243,6 +243,10 @@ bool NMGopFB::start(IOService *provider)
         // virtual machine's display is screen 0 of its own group; NVAccel knows it by its class and keeps it as head 4.
         setProperty("IOFBDependentID", 0x4E56524D00000005ull, 64);
         setProperty("IOFBDependentIndex", 0ull, 32);
+        uint32_t t[13];
+        OSData *d = nmgop_vm_timing(fWidth, fHeight, t) == 0 ? OSData::withBytes(t, sizeof t) : nullptr;
+        if (d) { setProperty("NVRMTiming", d); d->release(); }
+        else GFBLOG("no timing published for %ux%u: macOS will find no display pipe", fWidth, fHeight);
     } else {
         setProperty("IOFBDependentID", 0x4E56524D00000001ull, 64);
         setProperty("IOFBDependentIndex", 4ull, 32);
