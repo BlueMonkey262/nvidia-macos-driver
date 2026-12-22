@@ -17,11 +17,11 @@ case $1 in
 esac'''
 
 
-def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', cmd='run', logout=False):
+def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', blank='1', cmd='run', logout=False):
     with tempfile.TemporaryDirectory() as d:
         t = pathlib.Path(d); (t / 'bin').mkdir(); (t / 'sys').mkdir()
         keep = t / 'root/Library/NullMoth/legacyrm'; keep.mkdir(parents=True); (t / 'root/Library/LaunchDaemons').mkdir()
-        base = {'nmhybrid': '1', 'nvaccelfb': '0', 'nvrmfb_agdc_k5': '0', 'nvrmfb_agdc': '0', 'nvaccel_iop': '0', 'nvaccel_iop_ok_h4': frames}
+        base = {'nmhybrid': '1', 'nvaccelfb': '0', 'nvrmfb_agdc_k5': '0', 'nvrmfb_agdc': '0', 'nvaccel_iop': '0', 'nvaccel_iop_ok': frames, 'nvaccel_iop_blank': blank}
         base.update(sysctls or {})
         for k, v in base.items():
             if v is not None: (t / 'sys' / f'debug.{k}').write_text(v + '\n')
@@ -51,6 +51,7 @@ def arm(name, ok, r):
 
 
 r = run(); arm('a good start restarts the login window once and clears the count', r['kills'] == 1 and r['tries'] == '0' and 'draws the desktop' in r['out'], r)
+r = run(blank='5'); arm('frames that are all one colour do not count as a working desktop', r['tries'] == '1' and 'did not settle' in r['out'], r)
 want = ['debug.nvaccelfb=1', 'debug.nvaccelfb=4', 'debug.nvrmfb_agdc_k5=1', 'debug.nvrmfb_agdc=1', 'debug.nvaccel_iop=1']
 arm('the switches are written in order', r['writes'] == want, r)
 for how in (dict(user='someone'), dict(dock=True)):

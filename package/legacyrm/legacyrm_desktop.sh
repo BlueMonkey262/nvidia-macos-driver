@@ -23,15 +23,16 @@ logged_in() { [ "$(stat -f %Su "$R/dev/console" 2>/dev/null)" != root ] || pgrep
 
 release() { [ "$(rd nvrml_hold)" = 1 ] && wr nvrml_hold=0; }
 
-# waits for a login window that keeps its process and shows frames; then this start counts as good
+# waits for a login window that keeps its process and shows a picture; then this start counts as good. Frames alone do not
+# count: nvaccel_iop_blank has the ones that were a single colour, and a black screen consists of those
 settle() {
-  local ws frames i
+  local ws frames blank i
   sleep 8; ws=$(pgrep -x WindowServer)
-  sleep 15; frames=$(rd nvaccel_iop_ok_h4)
-  if [ -n "$ws" ] && [ "$(pgrep -x WindowServer)" = "$ws" ] && [ "${frames:-0}" -gt 0 ]; then
-    echo 0 > "$TRIES"; say "the card draws the desktop ($frames frames so far)"
+  sleep 15; frames=$(rd nvaccel_iop_ok); blank=$(rd nvaccel_iop_blank); frames=$((${frames:-0} - ${blank:-0}))
+  if [ -n "$ws" ] && [ "$(pgrep -x WindowServer)" = "$ws" ] && [ "$frames" -gt 0 ]; then
+    echo 0 > "$TRIES"; say "the card draws the desktop ($frames frames with a picture so far)"
   elif [ "$1" = restarted ] && logged_in; then echo 0 > "$TRIES"; say "somebody logged in while this was checking; counted as working"
-  else say "the login window did not settle (process ${ws:-none}, frames ${frames:-0}); attempt $((tries + 1)) of 2"; fi
+  else say "the login window did not settle (process ${ws:-none}, frames with a picture $frames of $((frames + ${blank:-0}))); attempt $((tries + 1)) of 2"; fi
 }
 
 run() {
@@ -72,7 +73,7 @@ case ${1:-} in
   run) run;;
   retry) echo 0 > "$TRIES" && say "will try again at the next start";;
   status) [ -e "$PLIST" ] && echo "installed" || echo "not installed"
-    echo "screen $(rd nvaccelfb) control $(rd nvrmfb_agdc) path $(rd nvaccel_iop) frames $(rd nvaccel_iop_ok_h4)";;
+    echo "screen $(rd nvaccelfb) control $(rd nvrmfb_agdc) path $(rd nvaccel_iop) frames $(rd nvaccel_iop_ok) blank $(rd nvaccel_iop_blank)";;
   install)
     mkdir -p "$DIR" && cp "$0" "$DIR/.desktop.new" && chmod 755 "$DIR/.desktop.new" && mv -f "$DIR/.desktop.new" "$DIR/legacyrm_desktop.sh" || exit 1
     [ -n "$R" ] || chown root:wheel "$DIR" "$DIR/legacyrm_desktop.sh" || exit 1

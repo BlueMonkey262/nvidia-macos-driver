@@ -139,7 +139,15 @@ static NV_STATUS allocMem(NvU32 hClient, NvU32 hParent, NvU32 h, NvU32 cls, NV_M
 struct HostMem { NvU32 hClient, hMemory; IOMemoryDescriptor *md; IOMemoryMap *map; };
 // One CPU mapping the RM made: the user sees only `cookie`.
 struct MapRec { NvU64 cookie; NvU32 hClient, hDevice, hMemory; void *kva; NvU64 len;
-                IOMemoryDescriptor *md; IOMemoryMap *umap; };
+                IOMemoryDescriptor *md; IOMemoryMap *umap;
+                bool wired;              // md describes the kernel's own mapping (prepared), not a list of pages
+    void letGo() {
+        if (umap) umap->unmap();
+        if (md && !wired) md->redirect(nullptr, true);
+        if (umap) umap->release();
+        if (md) { if (wired) md->complete(); md->release(); }
+    }
+};
 
 // Video memory granted to NVAccel: allocated by the bridge's own RM client, mapped through BAR1. NVAccel holds the
 // address of this record as an opaque handle; every use looks it up in the list first.
@@ -396,6 +404,33 @@ static int holdSysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug, OID_AUTO, nvrml_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, holdSysctl, "I",
             "1 while the window server waits for the card; write 0 to let it start");
 
+// What the RM calls cost: kind, count, average and longest time in us since the last write to debug.nvrml_calls.
+struct CallStat { NvU32 kind; volatile SInt32 n; volatile SInt64 ns; volatile SInt64 max; };
+static CallStat gCalls[24];
+static void countCall(NvU32 kind, uint64_t t0)
+{
+    uint64_t t1 = 0, ns = 0;
+    clock_get_uptime(&t1);
+    absolutetime_to_nanoseconds(t1 - t0, &ns);
+    for (CallStat &c : gCalls) {
+        if (c.kind != kind && (c.kind || !OSCompareAndSwap(0, kind, &c.kind)) && c.kind != kind) continue;
+        OSIncrementAtomic(&c.n);
+        OSAddAtomic64((SInt64)ns, &c.ns);
+        if ((SInt64)ns > c.max) c.max = (SInt64)ns;
+        return;
+    }
+}
+static int callsSysctl SYSCTL_HANDLER_ARGS
+{
+    if (req->newptr) { for (CallStat &c : gCalls) { c.n = 0; c.ns = 0; c.max = 0; } return 0; }
+    char b[1024]; size_t at = 0; b[0] = 0;
+    for (const CallStat &c : gCalls)
+        if (c.n && at < sizeof b - 48) at += (size_t)snprintf(b + at, sizeof b - at, "%x:%d/%lld/%lld ", c.kind, (int)c.n, c.ns / c.n / 1000, c.max / 1000);
+    return SYSCTL_OUT(req, b, at + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrml_calls, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, callsSysctl, "A",
+            "RM calls by kind (escape number, or the class for an allocation): count/average us/longest us; write to clear");
+
 // All drivers for a card are probed before the first one starts, so NVAccel knows not to wait for NVRM.kext.
 IOService *NVRMLegacy::probe(IOService *provider, SInt32 *score)
 {
@@ -468,6 +503,7 @@ bool NVRMLegacy::start(IOService *provider)
     PE_parse_boot_argn("nvaccel", &accel, sizeof accel);
     PE_parse_boot_argn("nvrmlearly", &early, sizeof early);
     sysctl_register_oid(&sysctl__debug_nvrml_hold);
+    sysctl_register_oid(&sysctl__debug_nvrml_calls);
     fSysctl = true;
     if (hybrid && accel && early && OSCompareAndSwap(0, 1, &gHold)) { fHolding = true; getResourceService()->adjustBusy(1); }
     thread_t t;
@@ -475,7 +511,7 @@ bool NVRMLegacy::start(IOService *provider)
     retain();
     if (kernel_thread_start(waitThread, this, &t) != KERN_SUCCESS) {
         if (fHolding) { gHold = 0; getResourceService()->adjustBusy(-1); }
-        sysctl_unregister_oid(&sysctl__debug_nvrml_hold); fSysctl = false;
+        { sysctl_unregister_oid(&sysctl__debug_nvrml_hold); sysctl_unregister_oid(&sysctl__debug_nvrml_calls); fSysctl = false; }
         fWaiting = false; release(); return false;
     }
     thread_deallocate(t);
@@ -534,7 +570,7 @@ void NVRMLegacy::stop(IOService *provider)
         IOLockWakeup(fLock, &fStopping, false);
         while (fWaiting) IOLockSleep(fLock, &fWaiting, THREAD_UNINT);
         IOLockUnlock(fLock);
-        if (fSysctl) sysctl_unregister_oid(&sysctl__debug_nvrml_hold);
+        if (fSysctl) { sysctl_unregister_oid(&sysctl__debug_nvrml_hold); sysctl_unregister_oid(&sysctl__debug_nvrml_calls); }
         fSysctl = false;
     }
     fCeUp = false;
@@ -878,6 +914,10 @@ IOReturn NVRMLegacy::vramAlloc(struct NVRMVramRequest *r)
                         g->next = fGrants; fGrants = g;
                         fGranted += len;
                         r->handle = g; r->kva = g->kva; r->phys = g->phys; r->actualSize = len; r->mappedTotal = fGranted;
+                        // NVAccel tells "the plugin drew into this memory" by this number: 0 means nobody ever did, and
+                        // the display then shows the surface's empty system-memory copy (a black screen).
+                        static unsigned long long cookies;     // under fKLock
+                        r->allocationCookie = ++cookies;
                     } else {
                         if (g->ceVa) { NvRmUnmapMemoryDma(fKClient, kKDevice, g->hCeVirt, h, 0, g->ceVa); NvRmFree(fKClient, kKDevice, g->hCeVirt); }
                         NvRmUnmapMemory(fKClient, kKDevice, h, g->kva, 0);
@@ -1107,9 +1147,7 @@ void NVRMLegacyClient::releaseMaps(NvU32 hClient, NvU32 hMemory)
 {
     for (MapRec &m : fOwner->fT->fMaps) {
         if (!m.cookie || m.hClient != hClient || (hMemory && m.hMemory != hMemory)) continue;
-        if (m.md) m.md->redirect(nullptr, true);
-        if (m.umap) { m.umap->unmap(); m.umap->release(); }
-        if (m.md) m.md->release();
+        m.letGo();
         NvRmUnmapMemory(m.hClient, m.hDevice, m.hMemory, m.kva, 0);
         m = MapRec{};
     }
@@ -1461,17 +1499,30 @@ NV_STATUS NVRMLegacyClient::mapMemory(nv_ioctl_nvos33_parameters_with_fd *w)
         r = (IOAddressRange *)IOMallocZero(room * sizeof *r);
         if (!r) { n = 0; break; }
     }
-    IOMemoryDescriptor *md = n ? IOMemoryDescriptor::withAddressRanges(r, n, kIODirectionInOut | kIOMemoryMapperNone, nullptr)
-                               : nullptr;   // keeps its own copy of the list
+    // IOKit walks the whole list again for every page it maps, so 32 MB in 2000 pieces took 0.2 s with every other app
+    // waiting for fLock. Cached memory in many pieces is mapped from the kernel's own mapping of it instead, which
+    // shares the pages in one step.
+    IOMemoryDescriptor *md = nullptr;
+    IOMemoryMap *umap = nullptr;
+    bool wired = false;
+    if (n > 16 && cachingOf(p->flags) == kIOMapDefaultCache) {
+        md = IOMemoryDescriptor::withAddressRange(base, len, kIODirectionInOut, kernel_task);
+        wired = md && md->prepare() == kIOReturnSuccess;
+        umap = wired ? md->createMappingInTask(fTask, 0, kIOMapAnywhere) : nullptr;
+        if (!umap && md) { if (wired) md->complete(); md->release(); md = nullptr; wired = false; }
+    }
+    if (n && !md) {
+        md = IOMemoryDescriptor::withAddressRanges(r, n, kIODirectionInOut | kIOMemoryMapperNone, nullptr);   // copies the list
+        umap = md ? md->createMappingInTask(fTask, 0, kIOMapAnywhere | cachingOf(p->flags)) : nullptr;
+    }
     if (r) IOFree(r, room * sizeof *r);
-    IOMemoryMap *umap = md ? md->createMappingInTask(fTask, 0, kIOMapAnywhere | cachingOf(p->flags)) : nullptr;
     if (!umap) {
         if (md) md->release();
         NvRmUnmapMemory(p->hClient, p->hDevice, p->hMemory, kva, 0);
         return n ? NV_ERR_NO_MEMORY : NV_ERR_INVALID_ADDRESS;
     }
     const NvU64 uva = umap->getVirtualAddress() + off;
-    *slot = MapRec{ uva, p->hClient, p->hDevice, p->hMemory, kva, p->length, md, umap };
+    *slot = MapRec{ uva, p->hClient, p->hDevice, p->hMemory, kva, p->length, md, umap, wired };
     p->pLinearAddress = (NvP64)uva;
     return NV_OK;
 }
@@ -1481,9 +1532,7 @@ NV_STATUS NVRMLegacyClient::unmapMemory(NVOS34_PARAMETERS *p)
     if (!ownsClient(p->hClient)) return NV_ERR_INVALID_CLIENT;
     for (MapRec &m : fOwner->fT->fMaps) {
         if (!m.cookie || m.cookie != (NvU64)p->pLinearAddress || m.hClient != p->hClient) continue;
-        if (m.md) m.md->redirect(nullptr, true);
-        if (m.umap) { m.umap->unmap(); m.umap->release(); }
-        if (m.md) m.md->release();
+        m.letGo();
         NV_STATUS st = NvRmUnmapMemory(m.hClient, m.hDevice, m.hMemory, m.kva, p->flags);
         m = MapRec{};
         return st;
@@ -1525,7 +1574,12 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
 {
     if (cmd == NVRM_ESC_SURF_VRAM || cmd == NVRM_ESC_SURF_DIRTY)
         return size == sizeof(struct NVRMSurfShareEsc) ? surface(cmd, (struct NVRMSurfShareEsc *)data) : kIOReturnBadArgument;
+    uint64_t t0 = 0, t1 = 0;
+    clock_get_uptime(&t0);
     IOLockLock(fOwner->fLock);
+    clock_get_uptime(&t1);
+    countCall(1 /* the wait for the others */, t0);
+    const NvU32 kind = cmd == NV_ESC_RM_ALLOC && size == sizeof(NVOS21_PARAMETERS) ? ((NVOS21_PARAMETERS *)data)->hClass : cmd;
     IOReturn r = kIOReturnSuccess;
     switch (cmd) {
     case NV_ESC_CHECK_VERSION_STR: {
@@ -1651,5 +1705,6 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
         r = kIOReturnUnsupported;
     }
     IOLockUnlock(fOwner->fLock);
+    if (kind) countCall(kind, t1);
     return r;
 }
