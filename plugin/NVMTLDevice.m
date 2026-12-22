@@ -1596,7 +1596,7 @@ static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
     }
 }
 // Shared family-VRAM imports (nvmtl_import_cache.h). NVMTL_SURF_IMPORT_CACHE=1 or 0 decides; unset, it is on where NVRMLegacy
-// runs the card (P100: a redraw costs WindowServer 28% less, pointer lag in a stream 67 -> 52 ms) and off elsewhere, where
+// runs the card (P100: a redraw costs WindowServer 28% less, pointer lag in a stream 67 -> about 56 ms) and off elsewhere, where
 // its effect on screen capture has not been measured. tools/test_import_cache.c proves the rules.
 // NVMTL_SURF_IMPORT_CACHE_IDLE_MS (default 2000) is how long an import outlives its last wrapper; surfaces larger than
 // NVMTL_SURF_IMPORT_CACHE_MAX_MB (default 64, 16 below 8 GB of VRAM) are imported per wrapper as without the cache.
