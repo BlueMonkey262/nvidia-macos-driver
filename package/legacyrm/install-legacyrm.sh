@@ -153,7 +153,7 @@ if [ -n "$DRV$NVK" ]; then
   [ -z "$(LC_ALL=C comm -13 <(printf '%s\n' "$listed") <(printf '%s\n' "$present"))" ] \
     || fail "--driver holds files its SHA256SUMS does not list; nothing changed"
   [ -d "$DRV/Library/NullMoth/kexts/$MAJ/NVAccel.kext" ] || fail "the driver package has no NVAccel for macOS $MAJ"
-  for b in NVMTLDriver.bundle NVIDIAShared.bundle nvmtl; do [ -e "$DRV/Library/GPUBundles/$b" ] || fail "the driver package has no $b"; done
+  for b in NVMTLDriver.bundle nvmtl; do [ -e "$DRV/Library/GPUBundles/$b" ] || fail "the driver package has no $b"; done
 fi
 
 step "1. this Mac"
@@ -236,13 +236,13 @@ ACCEL=""; mf=""
 if [ -n "$DRV" ]; then
   step "5b. Metal for apps: NVAccel, the plugin, the legacy NVK"
   place "$DRV/Library/NullMoth/kexts/$MAJ/NVAccel.kext" "$LE/NVAccel.kext"; mf="$LE/NVAccel.kext"
-  for b in NVMTLDriver.bundle NVIDIAShared.bundle nvmtl nvmtl-allow.txt; do
+  for b in NVMTLDriver.bundle nvmtl nvmtl-allow.txt; do
     [ -e "$DRV/Library/GPUBundles/$b" ] || continue
     place "$DRV/Library/GPUBundles/$b" "$GB/$b"; mf="$mf $GB/$b"
   done
   ditto "$NVK" "$GB/nvmtl/libvulkan_nouveau.dylib" || undo_place "place the legacy NVK"
   codesign -s - -f "$GB/nvmtl/libvulkan_nouveau.dylib" >/dev/null 2>&1 || undo_place "sign the legacy NVK"
-  chown -R root:wheel "$LE/NVAccel.kext" "$GB/NVMTLDriver.bundle" "$GB/NVIDIAShared.bundle" "$GB/nvmtl"
+  chown -R root:wheel "$LE/NVAccel.kext" "$GB/NVMTLDriver.bundle" "$GB/nvmtl"
   chmod -R go-w "$LE/NVAccel.kext" "$GB/nvmtl"
   ACCEL="-p $LE/NVAccel.kext"
   nvram boot-args 2>/dev/null | grep -q "nvaccel=1" || echo "   NOTE: add nvaccel=1 to boot-args in the OpenCore config, or NVAccel stays off"

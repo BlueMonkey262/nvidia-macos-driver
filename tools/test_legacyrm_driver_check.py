@@ -40,7 +40,6 @@ def tree(t):
     drv = t / "drv"
     files = {"Library/NullMoth/kexts/26/NVAccel.kext/Contents/MacOS/NVAccel": b"accel",
              "Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver": b"plugin",
-             "Library/GPUBundles/NVIDIAShared.bundle/Contents/Info.plist": b"shared",
              "Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib": b"nvk-turing"}
     for rel, data in files.items():
         (drv / rel).parent.mkdir(parents=True, exist_ok=True)
