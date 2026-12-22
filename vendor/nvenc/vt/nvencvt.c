@@ -473,7 +473,10 @@ static OSStatus open_encoder(State *s)
     // reference frames (every codec): ReferenceBufferCount if the client set it, else NVENCVT_REFS, else 3. Pictures that come back
     // (window switching, blinking content) cost far less with more references: 1080p, three pictures cycling, HEVC:
     // 27.8 Mbit/s with one, 1.7 with three (T6.11); steady motion about -2 %, +0.1 ms per frame. No reordering, no added latency.
-    int refs = s->refs > 0 ? s->refs : getenv("NVENCVT_REFS") ? atoi(getenv("NVENCVT_REFS")) : 3;
+    // Live H.264 (real time, speed first): one. Moonlight rewrites the SPS to one reference frame for many decoders, and a P
+    // picture that names more is then undecodable: it asks for an IDR every few pictures, or shows nothing.
+    const int live = !s->hevc && !s->av1 && s->realTime && s->speed;
+    int refs = s->refs > 0 ? s->refs : getenv("NVENCVT_REFS") ? atoi(getenv("NVENCVT_REFS")) : live ? 1 : 3;
     { FILE *rf = nvencvt_flag_open("/tmp/nvencvt.refs"); int v = 0;   // diagnostics: overrides everything, read at each session start
       if (rf) { if (fscanf(rf, "%d", &v) == 1 && v > 0) refs = v; fclose(rf); } }
     refs = refs < 1 ? 1 : refs > ENC_MAX_REFS ? ENC_MAX_REFS : refs;
