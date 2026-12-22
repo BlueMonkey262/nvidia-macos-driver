@@ -450,7 +450,7 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan
 diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
-@@ -59,6 +59,34 @@
+@@ -59,6 +59,38 @@
  		.alignment = align_B,
  		.hVASpace = pdev->hVaSpace,
  	};
@@ -458,6 +458,10 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c b/src/nouveau/vulkan/n
 +		params.flags |= NVOS32_ALLOC_FLAGS_USE_BEGIN_END;
 +		params.rangeLo = 0x200000000ull;
 +		params.rangeHi = 0xffffffffffull;
++		/* This RM fills every page table of a reservation at once, holding its lock: 0.7 s for the 4 GiB shader heap,
++		 * and the window server waits meanwhile. Large ones get their tables as memory is bound. */
++		if (size_B >= (16ull << 20))
++			params.flags |= NVOS32_ALLOC_FLAGS_LAZY;
 +	}
 +	if (nvrm_xnu_is_legacy()) {
 +		/* Kepler to Pascal number their page kinds differently (gp100 dev_mmu.h; nil's nvc0_choose_pte_kind). The RM
