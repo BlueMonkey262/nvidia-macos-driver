@@ -304,6 +304,17 @@ static bool nvmtl_gpu_profile_string(CFStringRef key, char *out, size_t n)
     IOObjectRelease(it);
     return ok;
 }
+// NVIDIA's old driver runs the card (Maxwell, Pascal) and NVRMLegacy speaks for it: no profile, and the built-in codecs do not
+// know its engines.
+static bool nvmtl_on_legacy_rm(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        io_service_t s = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVRMLegacy"));
+        on = s != IO_OBJECT_NULL; if (s) IOObjectRelease(s);
+    }
+    return on == 1;
+}
 // True when the generation the driver published is this one, whatever family follows it. The TU11x cards publish
 // "Turing GTX 16" where the TU10x ones publish plain "Turing", so an exact compare left every GTX 16 card without a
 // hardware encoder. Both GTX 16 chips encode on the Turing libraries: measured on a GTX 1650 (TU117), H.264 and HEVC
@@ -474,7 +485,7 @@ static bool nvmtl_loadable_root_only(const char *path)
 static bool nvmtl_nvencvt_selected(const char *sel, const char *me, const char *gen)
 {
     if (sel && !strcmp(sel, "0")) return false;
-    if (!sel || !*sel) return gen && (nvmtl_gen_is(gen, "Ada") || nvmtl_gen_is(gen, "Ampere"));
+    if (!sel || !*sel) return gen && (nvmtl_gen_is(gen, "Ada") || nvmtl_gen_is(gen, "Ampere") || nvmtl_gen_is(gen, "Pascal"));
     if (!strcmp(sel, "1")) return true;
     char list[512]; strlcpy(list, sel, sizeof list);   // a process list, so one app can be moved over at a time
     for (char *t = strtok(list, ", :"); t; t = strtok(NULL, ", :")) if (!strcmp(t, me)) return true;
@@ -521,6 +532,7 @@ static void nvmtl_nvencvt_register(bool decodersOnly)
         const char *me = getprogname();
         char gen[32] = "";
         bool haveGen = nvmtl_gpu_profile_string(CFSTR("generation"), gen, sizeof gen);
+        if (!haveGen && nvmtl_on_legacy_rm()) { strlcpy(gen, "Pascal", sizeof gen); haveGen = true; }   // the library checks for an encoder itself
         if (!nvmtl_nvencvt_selected(getenv("NVMTL_NVENCVT"), me, haveGen ? gen : NULL)) return;
         if (!strcmp(me, "WindowServer")) return;     // the codec registrars all stay out of it
         Dl_info di;
@@ -588,7 +600,7 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
     const char *me = getprogname();
     if (!nvmtl_is_decode_service(me)) return;
     nvmtl_conf_settle();   // nvrm610.conf's NVMTL_NO_NVDEC and NVMTL_NVENCVT apply here as in every other process
-    if (getenv("NVMTL_NO_NVDEC")) return;
+    if (getenv("NVMTL_NO_NVDEC") || nvmtl_on_legacy_rm()) return;
     // Off the loader's thread: the registration dlopens the decoder library. Not a utility queue: a client that opens its
     // first decode session while the machine is busy would find no hardware decoder and keep Apple's software one.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1049,7 +1061,8 @@ static id nvmtl_refuse_before_init(id obj)
     }
     nvmtl_gl_caps_enable();
     if (nvmtl_vk_vendor() == 0x1002 || nvmtl_vk_vendor() == 0x8086) nvmtl_nmxvt_register();
-    if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */
+    if (nvmtl_vk_vendor() == 0x10de && nvmtl_on_legacy_rm()) nvmtl_nvencvt_register(false);
+    else if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */
         nvmtl_nvdec_register();
         nvmtl_nvenc_register();
         nvmtl_nvdec_hevc_register();

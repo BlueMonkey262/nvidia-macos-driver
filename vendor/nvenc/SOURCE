@@ -34,6 +34,12 @@ Changes made here, in this order of importance:
                  Blackwell AV1 and VP9 decode, opt-in with NVENCVT_BLACKWELL_AV1DEC=1 (src/nvdec_class.h, tools/test_nvdec_class.py):
                  class 0xcfb0 accepted by the AV1 gate, and the AV1 and VP9 planes read in Blackwell's block layout. Not run on a card.
 
+  Pascal (GP100 to GP107), H.264 encoding only, measured on a Tesla P100 (tools/nvenc_h264_roundtrip.c):
+                 - src/rm.c, src/channel.c: NVIDIA's 387 driver through NVRMLegacy (default address space, no doorbell, engines
+                   found by class list, polling instead of events);
+                 - src/enc.c: the GTX 1650's ME and MD controls for classes 0xc1b7 and 0xc2b7, full clocks while encoding, NVENC2;
+                 - vt/: the card kind by PCI device ID, registered after the class list confirms an encoder.
+
 Where upstream's own facts come from (read before calling this library clean of NVIDIA's closed driver): the decoders'
 picture setups are open-gpu-doc's nvdec_drv.h. The ENCODERS' per-picture control blocks (src/h264enctmpl.h,
 hevcenctmpl.h, av1enctmpl.h) are byte tables that upstream generated from traces of NVIDIA's Linux driver encoding on
