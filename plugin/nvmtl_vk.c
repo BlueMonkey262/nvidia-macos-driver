@@ -2599,6 +2599,7 @@ static void nvmtl_failed_image(nvk_image *image)
     memset(image, 0, sizeof *image);
 }
 static VkImageViewType nvmtl_vk_view_type_of(const nvk_image *img);
+static void nvmtl_register_image(nvk_image *image);
 static void nvmtl_commit_image(nvk_image *image)
 {
     if (image->pool) { if (image->sysmem) g_sys_bytes += image->alloc; else g_vram_bytes += image->alloc; }
@@ -2608,6 +2609,10 @@ static void nvmtl_commit_image(nvk_image *image)
         if (image->sysmem) { g_sys_bytes += image->alloc; g_sys_align += aligned; }
         else { g_vram_bytes += image->alloc; g_img_align += aligned; }
     }
+    nvmtl_register_image(image);
+}
+static void nvmtl_register_image(nvk_image *image)
+{
     g_img_made++;
     pthread_mutex_lock(&g_sl_lock);
     {   const void *bmem = image->mem; uint64_t boff = image->placed ? image->hz_off : image->pool ? image->poff : 0;
@@ -2770,12 +2775,71 @@ int nvmtl_vk_image_create_ms_storage(uint32_t w, uint32_t h, uint32_t vkfmt, uin
     return r;
 }
 static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
+// Dropped textures kept for the next one of the same kind (nvmtl_image_park.h). NVMTL_IMAGE_PARK=1 or 0 decides; unset, on
+// in the window server behind NVRMLegacy. An image is parked still counted, view and memory in place, and comes back in
+// the undefined layout, so nothing carries over but its bytes, as with any reused memory.
+#define NVMTL_IP_CAP (192ull << 20)
+#define NVMTL_IP_AGE (2ull * 1000000000ull)
+static pthread_mutex_t g_ip_lock = PTHREAD_MUTEX_INITIALIZER;
+static nvmtl_ip g_ip; static nvk_image g_ip_img[NVMTL_IP_SLOTS]; static uint64_t g_ip_hits, g_ip_made;
+static int image_pool_legacy_rm(void);
+static int image_park_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_IMAGE_PARK"), *me = getprogname();
+        on = e && *e ? e[0] == '1' : me && !strcmp(me, "WindowServer") && image_pool_legacy_rm();
+        if (on) nvlog("vk: dropped textures are kept for reuse (NVMTL_IMAGE_PARK)"); }
+    return on;
+}
+static void image_really_destroy(nvk_image *i);
+static void image_park_expire(void)
+{
+    for (;;) {
+        nvk_image old;
+        pthread_mutex_lock(&g_ip_lock);
+        const int k = nvmtl_ip_expire(&g_ip, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), NVMTL_IP_AGE);
+        if (k >= 0) { old = g_ip_img[k]; memset(&g_ip_img[k], 0, sizeof old); }
+        pthread_mutex_unlock(&g_ip_lock);
+        if (k < 0) return;
+        image_really_destroy(&old);
+    }
+}
+// 1 = parked, the caller's image is empty now.
+static int image_park(nvk_image *i)
+{
+    if (!i->rkey.w || !image_park_on() || g_state != 1 || i->sparse || i->sysmem || !i->img || !i->view || !i->mem) return 0;
+    nvmtl_vk_image_upload_barrier(i);
+    image_park_expire();
+    pthread_mutex_lock(&g_grace_lock); const uint64_t seq = nvmtl_grace_seq_locked(); pthread_mutex_unlock(&g_grace_lock);
+    pthread_mutex_lock(&g_ip_lock);
+    const int k = nvmtl_ip_put(&g_ip, &i->rkey, i->alloc, seq, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), NVMTL_IP_CAP);
+    if (k >= 0) g_ip_img[k] = *i;
+    pthread_mutex_unlock(&g_ip_lock);
+    if (k < 0) return 0;
+    memset(i, 0, sizeof *i);
+    return 1;
+}
+static int image_unpark(const nvmtl_ip_key *key, nvk_image *out)
+{
+    pthread_mutex_lock(&g_ip_lock);
+    const int k = nvmtl_ip_take(&g_ip, key, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE));
+    if (k >= 0) { *out = g_ip_img[k]; memset(&g_ip_img[k], 0, sizeof *out); g_ip_hits++; } else g_ip_made++;
+    const uint64_t hits = g_ip_hits, made = g_ip_made, held = g_ip.bytes;
+    pthread_mutex_unlock(&g_ip_lock);
+    if (!((hits + made) & 0x3fff)) nvlog("vk: textures: %llu reused, %llu made, %llu MB kept", (unsigned long long)hits, (unsigned long long)made, (unsigned long long)(held >> 20));
+    if (k < 0) return 0;
+    out->layout = VK_IMAGE_LAYOUT_UNDEFINED; out->hz_ut = 0; out->up_token = 0;
+    return 1;
+}
 int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
 {
     nvk_image pending = {0};
+    const nvmtl_ip_key key = { w, h, vkfmt, bpp, (uint32_t)a8, mips, (uint32_t)storage, mtl_type, layers };
+    const int parks = image_park_on();
+    if (parks) { image_park_expire(); if (image_unpark(&key, &pending)) { nvmtl_register_image(&pending); *out = pending; return 0; } }
     int result = nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, &pending);
     if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
-    else { nvmtl_commit_image(&pending); *out = pending; }
+    else { if (parks) pending.rkey = key; nvmtl_commit_image(&pending); *out = pending; }
     return result;
 }
 // The a8 flag of a pixel format selects a fixed swizzle of its view: 1 = A8Unorm (alpha in the red lane), 2 = Apple's private
@@ -8761,6 +8825,10 @@ void nvmtl_vk_image_destroy(nvk_image *i)
 }
 static void nvmtl_vk_image_destroy_now(nvk_image *i)
 {
+    if (!image_park(i)) image_really_destroy(i);
+}
+static void image_really_destroy(nvk_image *i)
+{
     if (i->sparse) { free(i->sparse); i->sparse = NULL; }
     if (!i->img) { if (i->view) { nvmtl_vw_note_died(i->view); pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL); i->view = NULL; } return; }   // a view held by the grace (texel entries: nvmtl_image_grace_reap)
     nvmtl_vk_image_upload_barrier(i);   // an async upload must finish before we free this image's memory (#96)
@@ -8815,6 +8883,7 @@ int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
     g_alloc_bytes += mr.size;
     if (to_sysmem) { g_sys_bytes += mr.size; g_sys_align += aligned; g_res1_off++; g_res1_off_b += i->alloc; }
     else { g_vram_bytes += mr.size; g_img_align += aligned; nvmtl_vk_budget_charge(mr.size); g_res1_on++; g_res1_on_b += mr.size; }
+    memset(&i->rkey, 0, sizeof i->rkey);   // other memory now: not one to park
     i->img = img; i->mem = mem; i->view = view; i->alloc = mr.size; i->sysmem = to_sysmem ? 1 : 0; i->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     pthread_mutex_lock(&g_sl_lock);
     nvmtl_im_add(&g_im, img, mem, 0, mr.size, view, i->w, i->h, i->fmt, i->storage, 0, 0, g_cmd_submitted); nvmtl_vw_add(&g_vw, view, img); nvmtl_vw_tic_note(view);
@@ -8929,6 +8998,7 @@ int nvmtl_vk_image_migrate(nvk_image *i, int to_sysmem, int a8, nvk_image *old_o
       g_alloc_bytes += mr.size;
       if (to_sysmem) { g_sys_bytes += mr.size; g_sys_align += aligned; g_res2_off++; g_res2_off_b += i->alloc; }
       else { g_vram_bytes += mr.size; g_img_align += aligned; nvmtl_vk_budget_charge(mr.size); g_res2_on++; g_res2_on_b += mr.size; } }
+    memset(&i->rkey, 0, sizeof i->rkey);   // other memory now: not one to park
     i->img = img; i->mem = mem; i->view = view; i->alloc = mr.size; i->sysmem = to_sysmem ? 1 : 0; i->layout = (uint32_t)was;
     return 0;
 fail:
