@@ -27,6 +27,11 @@
 #include <pexpert/pexpert.h>
 #include "nvrml_policy.h"
 #include "nvrml_abi387.h"
+#include "nvrml_vram.h"
+#include "nvrm_vram_abi.h"
+#include "nvrm_gpuva_abi.h"
+#define NVRM_SS_KERNEL_ABI 1
+#include "nvrm_surfshare_abi.h"
 
 extern "C" {
 #include "nvtypes.h"
@@ -119,6 +124,11 @@ struct HostMem { NvU32 hClient, hMemory; IOMemoryDescriptor *md; IOMemoryMap *ma
 // One CPU mapping the RM made: the user sees only `cookie`.
 struct MapRec { NvU64 cookie; NvU32 hClient, hDevice, hMemory; void *kva; NvU64 len;
                 IOMemoryDescriptor *md; IOMemoryMap *umap; };
+
+// Video memory granted to NVAccel: allocated by the bridge's own RM client, mapped through BAR1. NVAccel holds the
+// address of this record as an opaque handle; every use looks it up in the list first.
+struct Grant { Grant *next; NvU32 hMemory; void *kva; NvU64 len, phys;
+               NvU32 sharedWith[8]; unsigned nextShare; };   // RM clients that may duplicate it
 
 class NVRMLegacyClient : public IOUserClient {
     OSDeclareDefaultStructors(NVRMLegacyClient)
@@ -230,6 +240,21 @@ public:
     NVRMLegacyClient *fConns[kConnSlots] = {};
     MapRec fMaps[kMaxMaps] = {};
     HostMem fHost[kMaxHostMem] = {};
+
+    // The accelerator's side: one RM client, device and address space of the bridge's own. fKLock may be taken with
+    // fLock held (NV_ESC_RM_DUP_OBJECT), never the other way round.
+    IOLock *fKLock = nullptr;
+    NvU32 fKClient = 0, fKSpace = 0, fKNext = 0;
+    Grant *fGrants = nullptr;
+    NvU64 fGranted = 0, fBudget = 0;
+    bool kernelSideLocked();
+    Grant *grantLocked(const void *handle) const;
+    bool sharedWith(NvU32 hSrcClient, NvU32 hSrcObject, NvU32 hClient);
+    IOReturn vramAlloc(struct NVRMVramRequest *r);
+    IOReturn vramFree(struct NVRMVramRequest *r);
+    IOReturn gpuVa(const OSSymbol *fn, struct NVRMGpuVaRequest *g);
+    IOReturn surfShare(struct NVRMSurfShareRm *r);
+    IOReturn surfPageoff(struct NVRMSurfPageoff *p);
 };
 
 OSDefineMetaClassAndStructors(NVRMLegacy, IOService)
@@ -316,7 +341,8 @@ bool NVRMLegacy::start(IOService *provider)
     for (int i = 0; i < 60 && !(answers = NvRmIsInitialized() && askRm(false)); i++) IOSleep(500);
     if (!NvRmIsInitialized()) { LOG("NVIDIA's RM did not come up in 30 s; not starting"); return false; }
     fLock = IOLockAlloc();
-    if (!fLock) return false;
+    fKLock = IOLockAlloc();
+    if (!fLock || !fKLock) return false;
     if (!PE_parse_boot_argn("nvrmlchan", &gChanValve, sizeof gChanValve)) gChanValve = 0;
     if (gChanValve) LOG("nvrmlchan=%u: GPU channels for every account (%s)", gChanValve,
                         gChanValve == 1 ? "physical-mode copies denied" : "the RM's own channel privilege");
@@ -335,6 +361,10 @@ bool NVRMLegacy::start(IOService *provider)
 
 void NVRMLegacy::stop(IOService *provider)
 {
+    if (fKClient) NvRmFree(fKClient, fKClient, fKClient);   // everything under it goes with it
+    fKClient = fKSpace = 0;
+    while (Grant *g = fGrants) { fGrants = g->next; IOFree(g, sizeof *g); }
+    if (fKLock) { IOLockFree(fKLock); fKLock = nullptr; }
     if (fLock) { IOLockFree(fLock); fLock = nullptr; }
     IOService::stop(provider);
 }
@@ -360,7 +390,8 @@ IOReturn NVRMLegacy::newUserClient(task_t owningTask, void *securityID, UInt32 t
 }
 
 // NVAccel's requests. nvNewAccelClient vends the same connection newUserClient does; NVAccel attaches it to a carrier.
-// The GPU-VA and surface-sharing calls NVRM.kext also serves are not offered.
+// The memory requests are the ones NVRMFB and NVRM.kext answer on newer cards (nvrm_vram_abi.h, nvrm_gpuva_abi.h,
+// nvrm_surfshare_abi.h). There is no display here, so nothing answers the scanout and flip requests.
 IOReturn NVRMLegacy::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
     if (fn && fn->isEqualTo("nvNewAccelClient")) {
@@ -375,8 +406,262 @@ IOReturn NVRMLegacy::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
         *out = c;
         return kIOReturnSuccess;
     }
-    // Anything else (nvGpuVaAlloc/Map/Free, nvSurfShareRm, nvSurfPageoff, ...) gets IOService's answer: unsupported.
+    if (fn && p1) {
+        if (fn->isEqualTo(NVRM_VRAM_FN_ALLOC)) return vramAlloc((struct NVRMVramRequest *)p1);
+        if (fn->isEqualTo(NVRM_VRAM_FN_FREE)) return vramFree((struct NVRMVramRequest *)p1);
+        if (fn->isEqualTo(NVRM_GPUVA_FN_HANDLES)) {
+            struct NVRMRmHandles *h = (struct NVRMRmHandles *)p1;
+            if (h->version != NVRM_GPUVA_ABI_VERSION) return kIOReturnBadArgument;
+            IOLockLock(fKLock);
+            const bool up = kernelSideLocked();
+            IOLockUnlock(fKLock);
+            if (!up) return kIOReturnNotReady;
+            h->kapiDevice = this;                         // opaque to NVAccel; checked when it comes back
+            h->hClient = h->hDevice = h->hSubDevice = 0;
+            return kIOReturnSuccess;
+        }
+        if (fn->isEqualTo(NVRM_GPUVA_FN_ALLOC) || fn->isEqualTo(NVRM_GPUVA_FN_MAP) || fn->isEqualTo(NVRM_GPUVA_FN_FREE))
+            return gpuVa(fn, (struct NVRMGpuVaRequest *)p1);
+        if (fn->isEqualTo(NVRM_SS_FN_RM)) return surfShare((struct NVRMSurfShareRm *)p1);
+        if (fn->isEqualTo(NVRM_SS_FN_PAGEOFF)) return surfPageoff((struct NVRMSurfPageoff *)p1);
+    }
+    // Anything else (nvScanoutInfo, nvFlipToSurface, ...) gets IOService's answer: unsupported.
     return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Video memory for NVAccel
+
+enum { kKDevice = 0x4e4c0011, kKSubdevice = 0x4e4c0012, kKSpace = 0x4e4c0013, kKObjects = 0x4e4c1000 };
+
+// Opens the bridge's own client, device and subdevice the first time NVAccel asks for memory.
+bool NVRMLegacy::kernelSideLocked()
+{
+    if (fKClient) return true;
+    if (!fGpuId && !askRm(false)) return false;
+    NvU32 c = 0;
+    NV_STATUS st = NvRmAllocRoot(&c);
+    if (st != NV_OK || !c) return false;
+    NV0000_CTRL_GPU_GET_ID_INFO_PARAMS info = {};
+    info.gpuId = fGpuId;
+    st = NvRmControl(c, c, NV0000_CTRL_CMD_GPU_GET_ID_INFO, &info, sizeof info);
+    NV0080_ALLOC_PARAMETERS dev = {};
+    NV2080_ALLOC_PARAMETERS sub = {};
+    dev.deviceId = info.deviceInstance;
+    sub.subDeviceId = info.subDeviceInstance;
+    if (st == NV_OK) st = NvRmAlloc(c, c, kKDevice, NV01_DEVICE_0, &dev);
+    if (st == NV_OK) st = NvRmAlloc(c, kKDevice, kKSubdevice, NV20_SUBDEVICE_0, &sub);
+    if (st != NV_OK) {
+        static int said; if (said < 4) { said++; LOG("accelerator memory: no RM device (status 0x%x)", st); }
+        NvRmFree(c, c, c);
+        return false;
+    }
+    NvU64 bar1 = 0;
+    if (IODeviceMemory *m = fPci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1)) bar1 = m->getLength();
+    fBudget = nvrml_vram_budget(bar1);
+    fKClient = c;
+    LOG("accelerator memory: ready, BAR1 %llu MB, at most %llu MB of grants", bar1 >> 20, fBudget >> 20);
+    return true;
+}
+
+Grant *NVRMLegacy::grantLocked(const void *handle) const
+{
+    for (Grant *g = fGrants; g; g = g->next) if (g == handle) return g;
+    return nullptr;
+}
+
+IOReturn NVRMLegacy::vramAlloc(struct NVRMVramRequest *r)
+{
+    if (r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnUnsupported;
+    r->phys = r->actualSize = r->mappedTotal = r->allocationCookie = 0;
+    r->kva = r->handle = nullptr;
+    Grant *g = (Grant *)IOMallocZero(sizeof *g);
+    if (!g) return kIOReturnNoMemory;
+    IOLockLock(fKLock);
+    const char *why = "the RM is not ready";
+    NV_STATUS st = NV_OK;
+    if (kernelSideLocked()) {
+        const NvU64 len = nvrml_vram_admit(r->size, fGranted, fBudget);
+        why = "the BAR1 budget is spent";
+        if (len) {
+            NV_MEMORY_ALLOCATION_PARAMS m = {};
+            m.owner = fKClient;
+            m.type = NVOS32_TYPE_IMAGE;
+            m.size = len;
+            m.alignment = NVRML_VRAM_GRAIN;
+            m.flags = NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
+            // One physical run: NVAccel gives the family a single base address for the block.
+            m.attr = DRF_DEF(OS32, _ATTR, _LOCATION, _VIDMEM) | DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS)
+                   | DRF_DEF(OS32, _ATTR, _FORMAT, _PITCH) | DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
+            const NvU32 h = kKObjects + fKNext++ % 0x100000u;
+            why = "NvRmAlloc";
+            st = NvRmAlloc(fKClient, kKDevice, h, 0x0040 /* NV01_MEMORY_LOCAL_USER */, &m);
+            if (st == NV_OK) {
+                why = "NvRmMapMemory";
+                st = NvRmMapMemory(fKClient, kKDevice, h, 0, len, &g->kva, 0);
+                if (st == NV_OK && g->kva) {
+                    why = "the mapping is not one physical run";
+                    const ppnum_t first = pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)g->kva);
+                    bool run = first != 0;
+                    for (NvU64 o = PAGE_SIZE; run && o < len; o += PAGE_SIZE)
+                        run = pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)g->kva + o) == first + (ppnum_t)(o / PAGE_SIZE);
+                    if (run) {
+                        // Old contents belong to someone else, and a dead aperture must not be handed out.
+                        volatile NvU64 *q = (volatile NvU64 *)g->kva;
+                        for (NvU64 i = 0; i < len / 8; i++) q[i] = 0;
+                        q[0] = 0x5A5AA5A5C0FFEE01ull;
+                        why = "a written value did not read back";
+                        run = q[0] == 0x5A5AA5A5C0FFEE01ull;
+                        q[0] = 0;
+                    }
+                    if (run) {
+                        g->hMemory = h; g->len = len;
+                        g->phys = ptoa_64(first) + ((uintptr_t)g->kva & PAGE_MASK);
+                        g->next = fGrants; fGrants = g;
+                        fGranted += len;
+                        r->handle = g; r->kva = g->kva; r->phys = g->phys; r->actualSize = len; r->mappedTotal = fGranted;
+                    } else NvRmUnmapMemory(fKClient, kKDevice, h, g->kva, 0);
+                }
+                if (!r->handle) NvRmFree(fKClient, kKDevice, h);
+            }
+        }
+    }
+    IOLockUnlock(fKLock);
+    if (r->handle) return kIOReturnSuccess;
+    static unsigned refused;
+    if (refused++ < 8 || (refused & 255) == 0)
+        LOG("accelerator memory: %llu bytes refused: %s (status 0x%x, #%u)", r->size, why, st, refused);
+    IOFree(g, sizeof *g);
+    return kIOReturnNoMemory;
+}
+
+IOReturn NVRMLegacy::vramFree(struct NVRMVramRequest *r)
+{
+    if (r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnUnsupported;
+    IOLockLock(fKLock);
+    Grant *g = grantLocked(r->handle);
+    if (g) {
+        for (Grant **p = &fGrants; *p; p = &(*p)->next) if (*p == g) { *p = g->next; break; }
+        fGranted -= g->len;
+        NvRmUnmapMemory(fKClient, kKDevice, g->hMemory, g->kva, 0);
+        NvRmFree(fKClient, kKDevice, g->hMemory);          // a duplicate keeps the memory itself alive
+        IOFree(g, sizeof *g);
+    }
+    IOLockUnlock(fKLock);
+    if (!g) return kIOReturnBadArgument;
+    r->handle = r->kva = nullptr; r->phys = r->actualSize = 0;
+    return kIOReturnSuccess;
+}
+
+IOReturn NVRMLegacy::gpuVa(const OSSymbol *fn, struct NVRMGpuVaRequest *g)
+{
+    if (g->version != NVRM_GPUVA_ABI_VERSION || g->kapiDevice != this) return kIOReturnBadArgument;
+    NV_STATUS st = NV_ERR_INVALID_ARGUMENT;
+    IOLockLock(fKLock);
+    if (!kernelSideLocked()) st = NV_ERR_INVALID_STATE;
+    else if (fn->isEqualTo(NVRM_GPUVA_FN_ALLOC)) {
+        g->gpuva = 0; g->hVirt = 0;
+        st = NV_OK;
+        if (!fKSpace) {
+            NV_VASPACE_ALLOCATION_PARAMETERS v = {};
+            st = NvRmAlloc(fKClient, kKDevice, kKSpace, 0x90f1 /* FERMI_VASPACE_A */, &v);
+            if (st == NV_OK) fKSpace = kKSpace;
+        }
+        if (st == NV_OK && !g->size) st = NV_ERR_INVALID_ARGUMENT;
+        if (st == NV_OK) {
+            NV_MEMORY_ALLOCATION_PARAMS m = {};
+            m.owner = fKClient;
+            m.type = NVOS32_TYPE_IMAGE;
+            m.flags = NVOS32_ALLOC_FLAGS_VIRTUAL;
+            m.size = g->size;
+            m.hVASpace = fKSpace;
+            if (g->align && !(g->align & (g->align - 1)) && g->align <= (1ull << 30)) {
+                m.alignment = g->align;
+                m.flags |= NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
+            }
+            const NvU32 h = kKObjects + fKNext++ % 0x100000u;
+            st = NvRmAlloc(fKClient, kKDevice, h, 0x50a0 /* NV50_MEMORY_VIRTUAL */, &m);
+            if (st == NV_OK) { g->hVirt = h; g->gpuva = m.offset; }
+        }
+    } else if (fn->isEqualTo(NVRM_GPUVA_FN_MAP)) {
+        Grant *mem = grantLocked(g->kapiMemory);
+        if (mem && g->hVirt && g->size && g->size <= mem->len) {
+            NvU64 at = 0;
+            st = NvRmMapMemoryDma(fKClient, kKDevice, g->hVirt, mem->hMemory, 0, g->size,
+                                  DRF_DEF(OS46, _FLAGS, _PAGE_KIND, _VIRTUAL) | DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _DISABLE), &at);
+            if (st == NV_OK) { g->hMemory = mem->hMemory; g->gpuva = at; }
+        }
+    } else if (g->hVirt) {
+        st = NV_OK;
+        // Freed memory has already lost its mappings, so a failure here is not an error.
+        if (g->hMemory) NvRmUnmapMemoryDma(fKClient, kKDevice, g->hVirt, g->hMemory, 0, g->gpuva);
+        if (!(g->flags & NVRM_GPUVA_FLAG_UNMAP_ONLY)) st = NvRmFree(fKClient, kKDevice, g->hVirt);
+    }
+    IOLockUnlock(fKLock);
+    g->status = (int)st;
+    return st == NV_OK ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+// The Metal plugin draws into a surface's memory through a duplicate in its own RM client. The 387 RM has no
+// per-object share policy, so the permission is kept here and checked by NV_ESC_RM_DUP_OBJECT.
+IOReturn NVRMLegacy::surfShare(struct NVRMSurfShareRm *r)
+{
+    if (r->version != NVRM_SS_RM_VERSION || r->op != NVRM_SS_RM_SHARE_KAPI) { r->status = NVRM_SS_BAD_VERSION; return kIOReturnSuccess; }
+    if (r->kapiDevice != this || !r->target) { r->status = NVRM_SS_OFF; return kIOReturnSuccess; }
+    IOLockLock(fKLock);
+    Grant *g = grantLocked(r->kapiMemory);
+    if (!g) r->status = NVRM_SS_NO_VRAM;
+    else {
+        bool have = false;
+        for (NvU32 c : g->sharedWith) have |= c == r->target;
+        if (!have) g->sharedWith[g->nextShare++ % 8] = r->target;
+        r->hClient = fKClient; r->hObject = g->hMemory; r->status = 0;
+    }
+    IOLockUnlock(fKLock);
+    return kIOReturnSuccess;
+}
+
+bool NVRMLegacy::sharedWith(NvU32 hSrcClient, NvU32 hSrcObject, NvU32 hClient)
+{
+    bool ok = false;
+    IOLockLock(fKLock);
+    if (fKClient && hSrcClient == fKClient && hClient)
+        for (Grant *g = fGrants; g && !ok; g = g->next)
+            if (g->hMemory == hSrcObject) for (NvU32 c : g->sharedWith) ok |= c == hClient;
+    IOLockUnlock(fKLock);
+    return ok;
+}
+
+// Copies a surface's video memory into its system pages, after the GPU is done with it (the caller waits). NVRM.kext
+// uses the copy engine; here the CPU reads through BAR1, which is slow (uncached reads) but needs no channel.
+IOReturn NVRMLegacy::surfPageoff(struct NVRMSurfPageoff *p)
+{
+    if (p->version != NVRM_SS_RM_VERSION) { p->status = NVRM_SS_BAD_VERSION; return kIOReturnSuccess; }
+    p->status = NVRM_SS_OFF; p->usec = 0;
+    if (p->kapiDevice != this || !p->pages || !p->length || p->pageCount < (p->length + 4095) / 4096) return kIOReturnSuccess;
+    uint64_t t0 = 0, t1 = 0; clock_get_uptime(&t0);
+    IOLockLock(fKLock);
+    Grant *g = grantLocked(p->kapiMemory);
+    if (!g) p->status = NVRM_SS_NO_VRAM;
+    else if (p->length > g->len) p->status = NVRM_SS_TOO_SMALL;
+    else {
+        bool ok = true;
+        for (NvU64 i = 0, off = 0; ok && off < p->length; ) {
+            const NvU64 n = nvrml_page_run(p->pages, p->pageCount, i);
+            NvU64 bytes = n * 4096;
+            if (bytes > p->length - off) bytes = p->length - off;
+            IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(p->pages[i], bytes, kIODirectionInOut | kIOMemoryMapperNone, nullptr);
+            ok = md && md->writeBytes(0, (const char *)g->kva + off, bytes) == bytes;
+            if (md) md->release();
+            i += n; off += bytes;
+        }
+        p->status = ok ? 0 : NVRM_SS_OFF;
+    }
+    IOLockUnlock(fKLock);
+    clock_get_uptime(&t1);
+    uint64_t ns = 0; absolutetime_to_nanoseconds(t1 - t0, &ns);
+    p->usec = ns / 1000;
+    return kIOReturnSuccess;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -896,13 +1181,14 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
     case NV_ESC_RM_DUP_OBJECT: {
         if (size != sizeof(NVOS55_PARAMETERS)) { r = kIOReturnBadArgument; break; }
         NVOS55_PARAMETERS *p = (NVOS55_PARAMETERS *)data;
-        if (!ownsClient(p->hClient) || !ownsClient(p->hClientSrc)) { p->status = NV_ERR_INVALID_CLIENT; break; }
+        const bool granted = fOwner->sharedWith(p->hClientSrc, p->hObjectSrc, p->hClient);   // a surface's memory
+        if (!ownsClient(p->hClient) || (!granted && !ownsClient(p->hClientSrc))) { p->status = NV_ERR_INVALID_CLIENT; break; }
         if (!hasRoom()) { p->status = NV_ERR_INSUFFICIENT_RESOURCES; break; }
         if (!p->hObject && !(p->hObject = newHandle(p->hClient))) { p->status = NV_ERR_INSUFFICIENT_RESOURCES; break; }
         p->status = NvRmDupObject(p->hClient, p->hParent, p->hObject, p->hClientSrc, p->hObjectSrc, p->flags);
         // A duplicate carries its source's class; an unknown source is recorded as a device so its free stays wide.
         if (p->status == NV_OK) {
-            NvU32 cls = 0x0080;
+            NvU32 cls = granted ? 0x0040 : 0x0080;
             for (const Obj &o : fObjs) if (o.h && o.hClient == p->hClientSrc && o.h == p->hObjectSrc) cls = o.cls;
             recordObj(p->hClient, p->hObject, p->hParent, cls);
         }

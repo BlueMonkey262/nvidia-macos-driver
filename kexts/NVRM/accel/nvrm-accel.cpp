@@ -719,13 +719,20 @@ public:
         return false;
     }
     const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
+    // Who hands out video memory: the NVIDIA framebuffer, or NVRMLegacy on cards whose framebuffer is NVIDIA's own.
+    IOService *vramSource() {
+        if (fFB) return fFB;
+        IOService *rm = locateNVRM();
+        return rm && !strcmp(rm->getMetaClass()->getClassName(), "NVRMLegacy") ? rm : nullptr;
+    }
     IOReturn askFramebufferForVram(struct NVRMVramRequest *r, bool alloc) {
-        if (!fFB) return kIOReturnNotAttached;
+        IOService *src = vramSource();
+        if (!src) return kIOReturnNotAttached;
         if (!fSymAlloc) fSymAlloc = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_ALLOC);
         if (!fSymFree)  fSymFree  = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_FREE);
         const OSSymbol *fn = alloc ? fSymAlloc : fSymFree;
         if (!fn) return kIOReturnNoMemory;
-        return fFB->callPlatformFunction(fn, false, r, nullptr, nullptr, nullptr);
+        return src->callPlatformFunction(fn, false, r, nullptr, nullptr, nullptr);
     }
     IOReturn askFramebufferForScanout(struct NVRMVramRequest *r, IOService *fb = nullptr) {
         if (!fb) fb = fFB;
@@ -1935,7 +1942,8 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
             ALOG("nvAccelRmHandles: no NVAccel instance yet -- too early"); }
         return false;
     }
-    if (!a->fFB) {
+    IOService *src = a->vramSource();
+    if (!src) {
         if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
             ALOG("nvAccelRmHandles: no framebuffer has published yet -- will retry"); }
         return false;
@@ -1949,7 +1957,7 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
     struct NVRMRmHandles h;
     nvAccelZero(&h, sizeof h);
     h.version = NVRM_GPUVA_ABI_VERSION;
-    IOReturn r = a->fFB->callPlatformFunction(sym, false, &h, nullptr, nullptr, nullptr);
+    IOReturn r = src->callPlatformFunction(sym, false, &h, nullptr, nullptr, nullptr);
     sym->release();
     if (r != kIOReturnSuccess || !h.kapiDevice) {
         if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;

@@ -6,7 +6,8 @@ SRC=$1; OUT=$2; mkdir -p "$OUT/NVRMLegacy.kext/Contents/MacOS"
 OGKM=${OGKM:-$HOME/ogkm610}
 SDK=$(xcrun --show-sdk-path); KHDR="$SDK/System/Library/Frameworks/Kernel.framework/Headers"
 INC=( -I"$OGKM/src/common/sdk/nvidia/inc" -I"$OGKM/src/common/sdk/nvidia/inc/hw" -I"$OGKM/src/nvidia/arch/nvalloc/unix/include"
-      -I"$OGKM/src/common/inc" -I"$OGKM/src/nvidia/inc" -I"$OGKM/src/nvidia/interface" )
+      -I"$OGKM/src/common/inc" -I"$OGKM/src/nvidia/inc" -I"$OGKM/src/nvidia/interface"
+      -I"$SRC/NVRM" )
 CFLAGS=( -arch x86_64 -fapple-kext -mkernel -nostdinc -I"$KHDR" "${INC[@]}" -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE
          -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common -Wall -Wno-unused-parameter
          -Wno-inconsistent-missing-override -O2 -mmacosx-version-min=10.15 )
