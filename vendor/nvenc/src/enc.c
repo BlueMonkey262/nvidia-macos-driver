@@ -16,6 +16,7 @@
 #include <time.h>
 #include "class/clc56f.h"
 #include "class/cl2080_notification.h"
+#include "ctrl/ctrl2080/ctrl2080perf.h"
 #include "clc9b7.h"
 #define NV_NVENC_8_2 1
 #include "nvenc_drv.h"
@@ -181,7 +182,7 @@ int enc_open(Enc *e, const EncConfig *cfg)
     }
 
     NV_NVENC_ALLOCATION_PARAMETERS ep = { .size = sizeof ep, .engineInstance = (NvU32)cfg->engine };
-    if (chan_create(rm, &e->chan, cfg->engine ? NV2080_ENGINE_TYPE_NVENC1 : NV2080_ENGINE_TYPE_NVENC0, rm_class(rm, RM_CLS_NVENC), &ep)) return -1;
+    if (chan_create(rm, &e->chan, NV2080_ENGINE_TYPE_NVENC0 + (NvU32)cfg->engine, rm_class(rm, RM_CLS_NVENC), &ep)) return -1;
     chan_mthd(&e->chan, 0, NVC56F_SET_OBJECT, 1, rm_class(rm, RM_CLS_NVENC));
     // completion event (see enc_encode)
     if (!cfg->spin && !rm->legacy && rm_event_open(rm, &e->ev, cfg->engine ? NV2080_NOTIFIERS_NVENC1 : NV2080_NOTIFIERS_NVENC0)) {
@@ -772,6 +773,19 @@ static void two_pass_setups(Enc *e, RmMem *setup, RmMem *setup1, bool hevc)
     }
 }
 
+// The old RM leaves a card that only encodes at its idle clocks. Asked again every 2 s while pictures come, for 5 s each,
+// so the card slows down by itself once they stop.
+static void enc_boost(Enc *e)
+{
+    const double now = now_ms();
+    if (!e->rm.legacy || e->cfg.no_boost || (e->boosted && now - e->boosted < 2000)) return;
+    e->boosted = now;
+    NV2080_CTRL_PERF_BOOST_PARAMS p = { .flags = DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _CMD, _BOOST_TO_MAX) |
+                                                 DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _ASYNC, _YES), .duration = 5 };
+    const NV_STATUS st = rm_ctrl(&e->rm, e->rm.subdevice, NV2080_CTRL_CMD_PERF_BOOST, &p, sizeof p);
+    if (st && e->cfg.verbose) fprintf(stderr, "enc: full clocks refused: 0x%x\n", (unsigned)st);
+}
+
 int enc_submit(Enc *e, bool force_idr, NvU32 *ticket) { return enc_submit_ex(e, force_idr, false, -1, ticket); }
 
 int enc_submit_ex(Enc *e, bool force_idr, bool isB, int disp, NvU32 *ticket)
@@ -780,6 +794,7 @@ int enc_submit_ex(Enc *e, bool force_idr, bool isB, int disp, NvU32 *ticket)
     int W = e->cfg.width, H = e->cfg.height, ds = (int)(e->seq % (NvU32)e->cfg.depth);
     RmMem *setup = &e->setup[ds], *in = &e->in[ds], *bs = &e->bs[ds], *status = &e->status[ds];
     if (enc_inflight(e) >= e->cfg.depth) return -1;
+    enc_boost(e);
     const bool b = isB && e->cfg.bframes > 0 && e->nRefs >= 2;
     // the IDR period applies to pictures in coding order (enc_submit); with display indices (enc_submit_ex) the caller places
     // the IDRs (force_idr) after coding the pictures before them, else B pictures would reference across the IDR
@@ -880,7 +895,9 @@ int enc_submit_ex(Enc *e, bool force_idr, bool isB, int disp, NvU32 *ticket)
 
     setup_me((void *)((NvU8 *)setup->cpu + OFF_ME), !idr);
     setup_md((void *)((NvU8 *)setup->cpu + OFF_MD), !idr, e->cfg.h264_profile == 100 || e->cfg.chroma444);
-    if (e->cfg.quality || b) {   // NVIDIA's controls for this picture type (docs/traces/bframes-linux, -preset p4; size-independent):
+    const NvU32 cls = rm_class(&e->rm, RM_CLS_NVENC);
+    const bool gp10x = cls == 0xc1b7 || cls == 0xc2b7;
+    if ((e->cfg.quality && !gp10x) || b) {   // NVIDIA's controls for this picture type (docs/traces/bframes-linux, -preset p4; size-independent):
         NvU8 *base = setup->cpu;       // B pictures always (temporal direct, list 1 / bi partitions); I / P with EncConfig.quality
         memcpy(base + OFF_ME, idr ? h264_tmpl_me_idr : b ? h264_tmpl_me_b : h264_tmpl_me_p, 0x100);
         memcpy(base + OFF_MD, idr ? h264_tmpl_md_idr : b ? h264_tmpl_md_b : h264_tmpl_md_p, 0x100);
@@ -889,13 +906,16 @@ int enc_submit_ex(Enc *e, bool force_idr, bool isB, int disp, NvU32 *ticket)
             nvenc_h264_md_control_s *md = (void *)(base + OFF_MD); md->intra_luma8x8_mode_enable = 0x1ff;
         }
     }
-    if (!(e->cfg.quality || b)) {   // real time: the quant control (dead zones, QP post-processing) was left empty before T15.09,
+    if ((!e->cfg.quality || gp10x) && !b) {   // real time: the quant control (dead zones, QP post-processing) was left empty before T15.09,
         NvU8 *base = setup->cpu;       // which cost ~8 VMAF at the same rate on the GTX 1650 (encodeN; +3-4 through VideoToolbox)
-        if (rm_class(&e->rm, RM_CLS_NVENC) == 0xb4b7) {   // GTX 1650: NVIDIA's own p4 controls for that card, also 30 % faster
+        // GTX 1650: NVIDIA's own p4 controls for that card, also 30 % faster. Pascal takes its ME and MD controls as well. On a
+        // P100, 1080p at 15 Mbit/s: 370-460 pictures per second instead of 226, luma PSNR the same or 0.3 dB better; with the
+        // 8x8 intra modes (EncConfig.quality) 255-370 and 0.3-0.7 dB better. nv66_q costs it a third of the speed for 0.1-0.2 dB.
+        if (cls == 0xb4b7 || gp10x) {
             memcpy(base + OFF_ME, idr ? h264_nv66_me_idr : h264_nv66_me_p, 0x100);
             memcpy(base + OFF_MD, idr ? h264_nv66_md_idr : h264_nv66_md_p, 0x100);
-            memcpy(base + OFF_Q, h264_nv66_q, 0x100);
-            if (e->cfg.h264_profile == 100 || e->cfg.chroma444) { nvenc_h264_md_control_s *md = (void *)(base + OFF_MD); md->intra_luma8x8_mode_enable = 0x1ff; }
+            memcpy(base + OFF_Q, cls == 0xb4b7 ? h264_nv66_q : h264_tmpl_q, 0x100);
+            if ((e->cfg.h264_profile == 100 && (!gp10x || e->cfg.quality)) || e->cfg.chroma444) { nvenc_h264_md_control_s *md = (void *)(base + OFF_MD); md->intra_luma8x8_mode_enable = 0x1ff; }
         } else {   // Ada: NVIDIA's p4 quant table (as quality mode). RTX 4090, VideoToolbox at the same rate: +3.1 / +2.7 VMAF
             // (crowd / park 1080p), +2.1 (crowd 4K), same speed. ENC_H264_RT_QTABLE=0 leaves the control empty as before.
             const char *q = getenv("ENC_H264_RT_QTABLE");

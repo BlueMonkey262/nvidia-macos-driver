@@ -28,6 +28,8 @@ static const NvrmlCtrl kNvrmlCtrls[] = {
     { 0x20801211u, 112,  80 },   // NV2080 GR_CTXSW_PREEMPTION_BIND: 7 buffers instead of 9, no route info
     { 0x20801701u,  16,  16 },   // NV2080 MC_GET_ARCH_INFO
     { 0x2080200au,   8,   8 },   // NV2080 PERF_BOOST
+    { 0x20801001u,   8,   8 },   // NV2080 CLK_GET_DOMAINS (gone from the 610 headers): the clock mask back, the kind asked for
+    { 0x20802068u,   4,   4 },   // NV2080 PERF_GET_CURRENT_PSTATE
     { 0x906f0106u, 104,  44 },   // NV906F GET_MMU_FAULT_INFO: no shader addresses
     { 0xa06f0103u,   3,   1 },   // NVA06F GPFIFO_SCHEDULE: bEnable only
     { 0xa06f0104u,   4,   4 },   // NVA06F BIND

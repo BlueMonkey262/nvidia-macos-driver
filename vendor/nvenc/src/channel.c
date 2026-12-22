@@ -63,7 +63,7 @@ NV_STATUS chan_create(Rm *rm, Chan *c, NvU32 engineType, NvU32 objClass, void *o
 {
     memset(c, 0, sizeof *c); c->rm = rm; c->entries = 0x8000;
     c->usermodeMap.fd = -1;
-    if (rm->legacy) return chan_create_legacy(rm, c, engineType == NV2080_ENGINE_TYPE_NVENC1, objClass, objParams);
+    if (rm->legacy) return chan_create_legacy(rm, c, engineType > NV2080_ENGINE_TYPE_NVENC0 && engineType <= NV2080_ENGINE_TYPE_NVENC2 ? engineType - NV2080_ENGINE_TYPE_NVENC0 : 0, objClass, objParams);
     // doorbell page (usermode class): writing a channel's work-submit token there makes the host fetch GPPut
     c->hUsermode = rm_handle(rm);
     CHK(rm_alloc(rm, rm->subdevice, c->hUsermode, rm_class(rm, RM_CLS_USERMODE), NULL));   // Turing / Ampere / Ada: same page layout

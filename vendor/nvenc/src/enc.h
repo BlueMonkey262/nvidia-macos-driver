@@ -54,6 +54,7 @@ typedef struct {
                                     // AV1 color_config; 0 = BT.709 (1). E.g. BT.2020 PQ: 9, 16, 9; HLG: 9, 18, 9; BT.601 NTSC: 6, 6, 6
     bool has_mdcv, has_cll;         // HDR metadata on every key frame (H.264 / HEVC SEI, AV1 metadata OBUs)
     uint8_t mdcv[24], cll[4];       // as the SEI payloads (VideoToolbox's MasteringDisplayColorVolume / ContentLightLevelInfo)
+    bool no_boost;                  // Pascal and older (NVRMLegacy): do not ask for full clocks while encoding
     bool verbose;
 } EncConfig;
 
@@ -85,6 +86,7 @@ typedef struct {
     NvU32 seq;                      // frames submitted (semaphore payload of the last one)
     NvU32 waited;                   // frames waited for
     bool forceIdr;                  // after a failed frame
+    double boosted;                 // when full clocks were last asked for (enc_boost), ms
     NvU64 extInput;                 // != 0: GPU address of an input picture in NVENC's layout (luma, chroma at +lumaSz) to use instead of in[]
     unsigned frame_num, sinceIdr;   // frame_num of the next picture, pictures since the last IDR
     int slotOf[ENC_MAX_REFS];       // DPB slots of the reference frames, most recent first

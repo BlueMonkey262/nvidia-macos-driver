@@ -1296,6 +1296,22 @@ NV_STATUS NVRMLegacyClient::control(NVOS54_PARAMETERS *p, void *kparams)
         u->numClasses = v1.numClasses;
         return NV_OK;
     }
+    // CLK_GET_INFO, gone from the 610 headers: what each clock runs at. Read only; five words per clock
+    // (flags, clock, actual kHz, target kHz, source).
+    case 0x20801002: {
+        struct ClkList { NvU32 flags, n; NvP64 list NV_ALIGN_BYTES(8); };
+        if (p->paramsSize != sizeof(ClkList)) return NV_ERR_INVALID_PARAM_STRUCT;
+        auto *u = (ClkList *)kparams;
+        const user_addr_t list = (user_addr_t)NvP64_VALUE(u->list);
+        NvU32 clk[32][5] = {};
+        if (!list || !u->n || u->n > 32) return NV_ERR_INVALID_ARGUMENT;
+        const size_t bytes = u->n * sizeof clk[0];
+        if (copyin(list, clk, bytes)) return NV_ERR_INVALID_ADDRESS;
+        ClkList k = { u->flags, u->n, NV_PTR_TO_NvP64(clk) };
+        const NV_STATUS st = NvRmControl(p->hClient, p->hObject, p->cmd, &k, sizeof k);
+        if (st == NV_OK && copyout(clk, list, bytes)) return NV_ERR_INVALID_ADDRESS;
+        return st;
+    }
     case NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2: {
         if (p->paramsSize != sizeof(NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS)) return NV_ERR_INVALID_PARAM_STRUCT;
         auto *v2 = (NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS *)kparams;
