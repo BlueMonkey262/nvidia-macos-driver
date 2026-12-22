@@ -10,14 +10,60 @@
 #include "alloc/alloc_channel.h"
 #include "ctrl/ctrla06f/ctrla06fgpfifo.h"
 #include "ctrl/ctrl906f.h"
+#include "ctrl/ctrl2080/ctrl2080gpu.h"
+#include "class/cl2080_notification.h"
 #include "ctrl/ctrlc36f.h"
 
 #define CHK(x) do { NV_STATUS s_ = (x); if (s_) { fprintf(stderr, "chan: %s -> 0x%x\n", #x, s_); return s_; } } while (0)
+
+// The 387 RM numbers its engines differently from the SDK, so the engine is the nth one whose class list has objClass.
+static NvU32 legacy_engine(Rm *rm, NvU32 objClass, NvU32 nth)
+{
+    NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS l = { 0 };
+    if (rm_ctrl(rm, rm->subdevice, NV2080_CTRL_CMD_GPU_GET_ENGINES_V2, &l, sizeof l)) return 0;
+    for (NvU32 i = 0; i < l.engineCount; i++) {
+        NvU32 cls[64] = { 0 }; NV2080_CTRL_GPU_GET_ENGINE_CLASSLIST_PARAMS p = { .engineType = l.engineList[i], .numClasses = 64, .classList = (NvP64)cls };
+        if (rm_ctrl(rm, rm->subdevice, NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST, &p, sizeof p)) continue;
+        for (NvU32 k = 0; k < p.numClasses; k++) if (cls[k] == objClass) { if (!nth--) return l.engineList[i]; break; }
+    }
+    return 0;
+}
+
+// Pascal: the channel's registers (GPPut, GPGet) are the channel object's own page and the host watches GPPut itself.
+static NV_STATUS chan_create_legacy(Rm *rm, Chan *c, NvU32 nth, NvU32 objClass, void *objParams)
+{
+    c->entries = 512;
+    CHK(rm_mem_alloc(rm, &c->notifier, 0x1000, 0x1000, true, true, true));
+    CHK(rm_mem_alloc(rm, &c->gpfifo, 0x1000, 0x1000, true, true, true));
+    CHK(rm_mem_alloc(rm, &c->push, 0x10000, 0x1000, true, true, true));
+    memset(c->notifier.cpu, 0, c->notifier.size); memset(c->gpfifo.cpu, 0, c->gpfifo.size);
+    c->cur = c->segStart = c->push.cpu; c->end = (NvU32 *)c->push.cpu + c->push.size / 4;
+    const NvU32 engine = legacy_engine(rm, objClass, nth);
+    if (!engine) { fprintf(stderr, "chan: no engine %u with class 0x%x\n", nth, objClass); return NV_ERR_INVALID_CLASS; }
+    NV_CONTEXT_DMA_ALLOCATION_PARAMS cd = { .flags = DRF_DEF(OS03, _FLAGS, _MAPPING, _KERNEL) | DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE),
+                                           .hMemory = c->notifier.hPhys, .limit = c->notifier.size - 1 };
+    c->hCtxDma = rm_handle(rm);
+    CHK(rm_alloc(rm, rm->device, c->hCtxDma, NV01_CONTEXT_DMA, &cd));
+    NV_CHANNEL_ALLOC_PARAMS cp = { .hObjectError = c->hCtxDma, .hObjectBuffer = rm->hWholeDma, .gpFifoOffset = c->gpfifo.gpu, .gpFifoEntries = c->entries };
+    c->hChannel = rm_handle(rm);
+    CHK(rm_alloc(rm, rm->device, c->hChannel, rm_class(rm, RM_CLS_CHANNEL), &cp));
+    c->hObject = rm_handle(rm);
+    CHK(rm_alloc(rm, c->hChannel, c->hObject, objClass, objParams));
+    NVA06F_CTRL_BIND_PARAMS bp = { .engineType = engine };
+    CHK(rm_ctrl(rm, c->hChannel, NVA06F_CTRL_CMD_BIND, &bp, sizeof bp));
+    NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS sp = { .bEnable = NV_TRUE };
+    CHK(rm_ctrl(rm, c->hChannel, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sp, sizeof sp));
+    CHK(rm_map_cpu(rm, rm->device, c->hChannel, 0x200, true, &c->regsMap, &c->regs));
+    return NV_OK;
+}
+
+static volatile AmpereAControlGPFifo *chan_regs(Chan *c) { return c->regs ? c->regs : c->userd.cpu; }
 
 NV_STATUS chan_create(Rm *rm, Chan *c, NvU32 engineType, NvU32 objClass, void *objParams)
 {
     memset(c, 0, sizeof *c); c->rm = rm; c->entries = 0x8000;
     c->usermodeMap.fd = -1;
+    if (rm->legacy) return chan_create_legacy(rm, c, engineType == NV2080_ENGINE_TYPE_NVENC1, objClass, objParams);
     // doorbell page (usermode class): writing a channel's work-submit token there makes the host fetch GPPut
     c->hUsermode = rm_handle(rm);
     CHK(rm_alloc(rm, rm->subdevice, c->hUsermode, rm_class(rm, RM_CLS_USERMODE), NULL));   // Turing / Ampere / Ada: same page layout
@@ -58,6 +104,7 @@ NV_STATUS chan_create(Rm *rm, Chan *c, NvU32 engineType, NvU32 objClass, void *o
 void chan_destroy(Chan *c)
 {
     Rm *rm = c->rm; if (!rm) return;
+    if (c->regs) rm_unmap_cpu(rm, &c->regsMap);
     if (c->hChannel) rm_free(rm, rm->device, c->hChannel);
     if (c->hCtxDma) rm_free(rm, rm->device, c->hCtxDma);
     rm_mem_free(rm, &c->push); rm_mem_free(rm, &c->gpfifo); rm_mem_free(rm, &c->userd); rm_mem_free(rm, &c->notifier);
@@ -91,9 +138,9 @@ NV_STATUS chan_submit(Chan *c)
     c->gpPut = (c->gpPut + 1) % c->entries;
     c->segStart = c->cur;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    ((volatile AmpereAControlGPFifo *)c->userd.cpu)->GPPut = c->gpPut;
+    chan_regs(c)->GPPut = c->gpPut;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    *c->doorbell = c->token;
+    if (c->doorbell) *c->doorbell = c->token;
     return NV_OK;
 }
 
@@ -107,7 +154,7 @@ bool chan_rewind(Chan *c)
 
 void chan_done(Chan *c) { c->settled = true; }
 
-NvU32 chan_gpget(Chan *c) { return ((volatile AmpereAControlGPFifo *)c->userd.cpu)->GPGet; }
+NvU32 chan_gpget(Chan *c) { return chan_regs(c)->GPGet; }
 NvU32 chan_error(Chan *c) { return ((volatile NvNotification *)c->notifier.cpu)[0].status; }
 
 NV_STATUS chan_fault(Chan *c, NvU64 *addr, NvU32 *type, char str[32])

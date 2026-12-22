@@ -19,6 +19,10 @@ typedef struct {
     NvU32 nextHandle;                 // handles for objects we allocate
     bool verbose;
     NvU32 cls[4]; bool clsRead;       // rm_class: the classes this GPU has, read once
+    // Kepler to Pascal through NVRMLegacy.kext (NVIDIA's 387 RM): RM_MAP_MEMORY returns an address in this task, channels
+    // run in the device's default address space and name a context DMA over all of it, and there is no doorbell page
+    bool legacy;
+    NvHandle hWholeVa, hWholeDma;
 } Rm;
 
 int  rm_open(Rm *rm);                                                    // client + device + subdevice; 0 = ok
@@ -39,6 +43,7 @@ typedef struct {
     io_connect_t conn; int fd;
     // the CPU mapping it carries (rm_map_cpu), released by rm_unmap_cpu
     void *addr; NvU64 len; NvP64 stub; NvHandle hParent, hMem;
+    bool legacy;                      // NVRMLegacy made the mapping: RM_UNMAP_MEMORY alone removes it
 } RmConn;
 int rm_conn_open(RmConn *c, NvU32 type);                                  // type 0 = control node, 1 = device node
 void rm_conn_close(RmConn *c);

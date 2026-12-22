@@ -17,6 +17,8 @@
 #include "class/cl0040.h"
 #include "class/cl50a0.h"
 #include "class/cl90f1.h"
+#include "class/cl0002.h"
+#include "class/cl0070.h"
 #include "nv-unix-nvos-params-wrappers.h"
 
 enum { SEL_ESC = 1, SEL_BINDFD = 3, SEL_EVWAIT = 6 };
@@ -29,6 +31,7 @@ static io_connect_t open_conn_fd(NvU32 type, int *fdOut)
     if (svc) { kr = IOServiceOpen(svc, mach_task_self(), 0x4E560000u | type, &conn); IOObjectRelease(svc); }
     if (kr != KERN_SUCCESS) {
         svc = IOServiceGetMatchingService(NV_IO_MAIN_PORT, IOServiceMatching("NVRM"));
+        if (!svc) svc = IOServiceGetMatchingService(NV_IO_MAIN_PORT, IOServiceMatching("NVRMLegacy"));
         if (!svc) return 0;
         kr = IOServiceOpen(svc, mach_task_self(), type, &conn); IOObjectRelease(svc);
         if (kr != KERN_SUCCESS) return 0;
@@ -82,6 +85,8 @@ int rm_open(Rm *rm)
 {
     bool v = rm->verbose; memset(rm, 0, sizeof *rm); rm->verbose = v;
     rm->ctl = open_conn_fd(0, &rm->ctlFd); rm->dev = open_conn_fd(1, &rm->devFd);
+    io_service_t old = IOServiceGetMatchingService(NV_IO_MAIN_PORT, IOServiceMatching("NVRMLegacy"));
+    if (old) { rm->legacy = true; IOObjectRelease(old); }
     if (!rm->ctl || !rm->dev) { fprintf(stderr, "rm: no NVAccel/NVRM user client\n"); return -1; }
     if (rm_esc(rm, rm->ctl, NV_ESC_CARD_INFO, &rm->card, sizeof rm->card) || !rm->card.valid) { fprintf(stderr, "rm: card info failed\n"); return -1; }
     NVOS21_PARAMETERS p = { .hClass = NV01_ROOT_CLIENT };
@@ -108,6 +113,14 @@ void rm_close(Rm *rm)
 
 NV_STATUS rm_va_init(Rm *rm)
 {
+    if (rm->legacy) {
+        NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS w = { 0 };
+        rm->hWholeVa = rm_handle(rm); rm->hWholeDma = rm_handle(rm);
+        NV_STATUS st = rm_alloc(rm, rm->device, rm->hWholeVa, NV01_MEMORY_VIRTUAL, &w);
+        if (st) return st;
+        NV_CONTEXT_DMA_ALLOCATION_PARAMS d = { .flags = DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE), .hMemory = rm->hWholeVa, .limit = w.limit };
+        return rm_alloc(rm, rm->device, rm->hWholeDma, NV01_CONTEXT_DMA, &d);
+    }
     // same parameters as NVK on this driver: page tables may fall back to system memory, VA starts at 8 GB
     NV_VASPACE_ALLOCATION_PARAMETERS p = { .flags = NV_VASPACE_ALLOCATION_FLAGS_RETRY_PTE_ALLOC_IN_SYS, .vaBase = 0x200000000ull };
     rm->vaspace = rm_handle(rm);
@@ -119,6 +132,17 @@ NV_STATUS rm_map_cpu(Rm *rm, NvHandle parent, NvHandle obj, NvU64 size, bool sys
     // macOS: RM_MAP_MEMORY on the control connection names a second connection (by its fd number), whose memory
     // type 0 then carries the mapping (as NVK's nvRmApiMapMemory). Video memory goes through the device node.
     *cpu = NULL;
+    if (rm->legacy) {
+        // video memory write-combined; system memory and channel registers as the RM has them
+        nv_ioctl_nvos33_parameters_with_fd l = { .params = { .hClient = rm->client, .hDevice = parent, .hMemory = obj, .length = size,
+            .flags = sysmem ? 0 : DRF_DEF(OS33, _FLAGS, _CACHING_TYPE, _WRITECOMBINED) }, .fd = -1 };
+        memset(conn, 0, sizeof *conn); conn->fd = -1;
+        if (rm_esc(rm, rm->ctl, NV_ESC_RM_MAP_MEMORY, &l, sizeof l)) return NV_ERR_GENERIC;
+        if (l.params.status) { if (rm->verbose) fprintf(stderr, "rm: map 0x%08x -> 0x%x\n", obj, l.params.status); return l.params.status; }
+        *cpu = conn->addr = (void *)(uintptr_t)l.params.pLinearAddress;
+        conn->len = size; conn->stub = l.params.pLinearAddress; conn->hParent = parent; conn->hMem = obj; conn->legacy = true;
+        return NV_OK;
+    }
     if (rm_conn_open(conn, sysmem ? 0 : 1)) return NV_ERR_GENERIC;
     nv_ioctl_nvos33_parameters_with_fd p = { .params = { .hClient = rm->client, .hDevice = parent, .hMemory = obj,
                                                          .offset = 0, .length = size }, .fd = conn->fd };
@@ -142,7 +166,7 @@ NV_STATUS rm_map_cpu(Rm *rm, NvHandle parent, NvHandle obj, NvU64 size, bool sys
 void rm_unmap_cpu(Rm *rm, RmConn *conn)
 {
     if (conn->addr) {
-        IOConnectUnmapMemory64(conn->conn, 0, mach_task_self(), (mach_vm_address_t)(uintptr_t)conn->addr);
+        if (!conn->legacy) IOConnectUnmapMemory64(conn->conn, 0, mach_task_self(), (mach_vm_address_t)(uintptr_t)conn->addr);
         NVOS34_PARAMETERS p = { .hClient = rm->client, .hDevice = conn->hParent, .hMemory = conn->hMem, .pLinearAddress = conn->stub };
         if ((rm_esc(rm, rm->ctl, NV_ESC_RM_UNMAP_MEMORY, &p, sizeof p) || p.status) && rm->verbose)
             fprintf(stderr, "rm: unmap 0x%08x -> 0x%x\n", conn->hMem, p.status);
@@ -168,6 +192,7 @@ NV_STATUS rm_mem_alloc(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem, b
         NV_MEMORY_ALLOCATION_PARAMS v = { .owner = rm->client, .type = NVOS32_TYPE_IMAGE,
             .flags = NVOS32_ALLOC_FLAGS_VIRTUAL | (align ? NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE : 0),
             .size = size, .alignment = align, .hVASpace = rm->vaspace };
+        if (rm->legacy) { v.flags |= NVOS32_ALLOC_FLAGS_USE_BEGIN_END; v.rangeLo = 0x200000000ull; v.rangeHi = 0xffffffffffull; }   // as NVK
         m->hVirt = rm_handle(rm);
         if ((st = rm_alloc(rm, rm->device, m->hVirt, NV50_MEMORY_VIRTUAL, &v))) { m->hVirt = 0; return st; }
         NVOS46_PARAMETERS d = { .hClient = rm->client, .hDevice = rm->device, .hDma = m->hVirt, .hMemory = m->hPhys,
@@ -189,7 +214,7 @@ NV_STATUS rm_mem_alloc(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem, b
 
 void rm_mem_free(Rm *rm, RmMem *m)
 {
-    if (m->map.conn) rm_unmap_cpu(rm, &m->map);
+    if (m->map.conn || m->map.addr) rm_unmap_cpu(rm, &m->map);
     if (m->hVirt) rm_free(rm, rm->device, m->hVirt);
     if (m->hPhys) rm_free(rm, rm->device, m->hPhys);
     memset(m, 0, sizeof *m);
@@ -233,17 +258,17 @@ void rm_event_close(Rm *rm, RmEvent *ev)
 NvU32 rm_class(Rm *rm, int kind)
 {
     if (!rm->clsRead) {
-        static const NvU32 want[4][8] = {
+        static const NvU32 want[4][9] = {
             // Blackwell's classes are the ones open-gpu-kernel-modules names: clcfb7.h, clcfb0.h, clc96f.h. Its RM lists
             // no older channel class, so without 0xc96f no channel could be made there at all.
-            { 0xcfb7, 0xc9b7, 0xc7b7, 0xc5b7, 0xc4b7, 0xb4b7, 0xc3b7 },     // NVENC: Blackwell, Ada, Ampere, Turing, TU117 (Volta's), Volta
+            { 0xcfb7, 0xc9b7, 0xc7b7, 0xc5b7, 0xc4b7, 0xb4b7, 0xc3b7, 0xc2b7, 0xc1b7 },     // NVENC: Blackwell, Ada, Ampere, Turing, TU117 (Volta's), Volta, Pascal
             { 0xcfb0, 0xc9b0, 0xc7b0, 0xc6b0, 0xc5b0, 0xc4b0, 0xc3b0 },     // NVDEC
-            { 0xc96f, 0xc56f, 0xc46f, 0xc36f },                             // GPFIFO: Blackwell, Ampere, Turing, Volta
+            { 0xc96f, 0xc56f, 0xc46f, 0xc36f, 0xc06f },                             // GPFIFO: Blackwell, Ampere, Turing, Volta, Pascal
             { 0xc561, 0xc461, 0xc361 } };                                   // usermode (doorbell page)
         static NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS cl; memset(&cl, 0, sizeof cl);
         if (rm_ctrl(rm, rm->device, NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2, &cl, sizeof cl) == NV_OK)
             for (int k = 0; k < 4; k++)
-                for (int w = 0; w < 8 && want[k][w] && !rm->cls[k]; w++)
+                for (int w = 0; w < 9 && want[k][w] && !rm->cls[k]; w++)
                     for (NvU32 i = 0; i < cl.numClasses; i++) if (cl.classList[i] == want[k][w]) { rm->cls[k] = want[k][w]; break; }
         rm->clsRead = true;
         if (rm->verbose) fprintf(stderr, "rm: NVENC 0x%x NVDEC 0x%x channel 0x%x usermode 0x%x\n", rm->cls[0], rm->cls[1], rm->cls[2], rm->cls[3]);

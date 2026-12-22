@@ -9,6 +9,7 @@ typedef struct {
     RmMem notifier, userd, gpfifo, push;
     NvHandle hCtxDma, hChannel, hObject, hUsermode;
     RmConn usermodeMap; volatile NvU32 *doorbell;
+    RmConn regsMap; void *regs;        // Pascal: the channel object's own register page (no doorbell)
     NvU32 token, gpPut, entries;
     NvU32 *cur;                        // write position in push
     NvU32 *segStart;                   // start of the not yet submitted commands

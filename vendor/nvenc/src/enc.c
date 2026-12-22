@@ -184,7 +184,7 @@ int enc_open(Enc *e, const EncConfig *cfg)
     if (chan_create(rm, &e->chan, cfg->engine ? NV2080_ENGINE_TYPE_NVENC1 : NV2080_ENGINE_TYPE_NVENC0, rm_class(rm, RM_CLS_NVENC), &ep)) return -1;
     chan_mthd(&e->chan, 0, NVC56F_SET_OBJECT, 1, rm_class(rm, RM_CLS_NVENC));
     // completion event (see enc_encode)
-    if (!cfg->spin && rm_event_open(rm, &e->ev, cfg->engine ? NV2080_NOTIFIERS_NVENC1 : NV2080_NOTIFIERS_NVENC0)) {
+    if (!cfg->spin && !rm->legacy && rm_event_open(rm, &e->ev, cfg->engine ? NV2080_NOTIFIERS_NVENC1 : NV2080_NOTIFIERS_NVENC0)) {
         if (cfg->verbose) fprintf(stderr, "enc: no NVENC event - spinning\n");
         memset(&e->ev, 0, sizeof e->ev);
     }
@@ -1097,7 +1097,7 @@ int enc_wait(Enc *e, NvU32 ticket, EncFrame *out)
             int64_t seen = rm_event_wait(&e->ev, 0, 0);
             if ((int32_t)(*sv - ticket) >= 0) break;
             if (seen >= 0) rm_event_wait(&e->ev, (uint32_t)seen, 2000);
-        }
+        } else if (!e->cfg.spin && el > 0.05) { struct timespec ts = { 0, 100000 }; nanosleep(&ts, NULL); }   // no event (NVRMLegacy)
     }
     out->ms = now_ms() - t0;
     e->waited = ticket;

@@ -29,6 +29,9 @@
 #include "nvrml_policy.h"
 #include "nvrml_abi387.h"
 #include "nvrml_vram.h"
+static void *nvrml_objs_alloc(size_t n) { return IOMallocZero(n); }
+static void nvrml_objs_free(void *p, size_t n) { IOFree(p, n); }
+#include "nvrml_objs.h"
 #include "nvrml_ce.h"
 #include "nvrm_vram_abi.h"
 #include "nvrm_gpuva_abi.h"
@@ -190,53 +193,19 @@ public:
     // Class of every object this connection allocated successfully. A free stays narrow (only that object's own
     // mappings) when the handle is positively known to be a leaf class; anything else - client, device, subdevice,
     // or a handle not in this table - tears down all of the client's mappings first (fail safe).
-    struct Obj { NvU32 hClient, h, parent, cls; } fObjs[1024] = {};
-    bool hasRoom() const { for (const Obj &o : fObjs) if (!o.h) return true; return false; }
-    // A handle number recorded again (the RM reused it) replaces the old record.
-    bool recordObj(NvU32 c, NvU32 h, NvU32 parent, NvU32 cls) {
-        for (Obj &o : fObjs) if (o.h && o.hClient == c && o.h == h) { o = Obj{ c, h, parent, cls }; return true; }
-        for (Obj &o : fObjs) if (!o.h) { o = Obj{ c, h, parent, cls }; return true; }
-        return false;
-    }
-    // Drops h and every record that descends from it (h == 0: the whole client), so no stale child record can
-    // later make a free of a reused handle number look narrow.
-    void dropObjs(NvU32 c, NvU32 h) {
-        if (!h) { for (Obj &o : fObjs) if (o.hClient == c) o = Obj{}; return; }
-        // On the heap: 4 KB is too much for a kernel stack.
-        NvU32 *gone = (NvU32 *)IOMalloc(1024 * sizeof(NvU32));
-        if (!gone) { for (Obj &o : fObjs) if (o.hClient == c) o = Obj{}; return; }   // fail safe: forget the client
-        unsigned n = 0; gone[n++] = h;
-        for (bool more = true; more; ) {
-            more = false;
-            for (Obj &o : fObjs) {
-                if (!o.h || o.hClient != c) continue;
-                bool hit = o.h == h;
-                for (unsigned i = 0; !hit && i < n; i++) hit = o.parent == gone[i];
-                if (!hit) continue;
-                if (n < 1024 && o.h != h) gone[n++] = o.h;
-                o = Obj{}; more = true;
-            }
-        }
-        IOFree(gone, 1024 * sizeof(NvU32));
-    }
-    // Narrow only when exactly one record matches and it is not a device or subdevice.
-    bool isLeaf(NvU32 c, NvU32 h) const {
-        int hits = 0; bool container = false;
-        for (const Obj &o : fObjs) if (o.h && o.hClient == c && o.h == h) { hits++; container |= o.cls == 0x0080 || o.cls == 0x2080; }
-        return hits == 1 && !container;
-    }
+    NvrmlObjs fObjs;                       // nvrml_objs.h
+    // Narrow only when the record is known and is not a device or subdevice.
+    bool isLeaf(NvU32 c, NvU32 h) const { const NvrmlObj *o = fObjs.find(c, h); return o && o->cls != 0x0080 && o->cls != 0x2080; }
 
     bool ownsClient(NvU32 h) const { if (!h) return false; for (NvU32 c : fClients) if (c == h) return true; return false; }
     bool addClient(NvU32 h) { for (NvU32 &c : fClients) if (!c) { c = h; return true; } return false; }
     void dropClient(NvU32 h) { for (NvU32 &c : fClients) if (c == h) c = 0; }
-    // A handle for an object whose caller passed 0 (nvrml_abi387.h). 0 = none free, which hasRoom() rules out.
+    // A handle for an object whose caller passed 0 (nvrml_abi387.h). 0 = none free, which fObjs.room() rules out.
     NvU32 fNextHandle = 1;
     NvU32 newHandle(NvU32 c) {
         for (unsigned tries = 0; tries <= 1024; tries++) {
             const NvU32 h = nvrml_handle(fNextHandle++);
-            bool used = false;
-            for (const Obj &o : fObjs) if (o.h == h && o.hClient == c) { used = true; break; }
-            if (!used) return h;
+            if (!fObjs.find(c, h)) return h;
         }
         return 0;
     }
@@ -273,6 +242,7 @@ public:
     struct Tables {              // too large to be part of the object; under fLock; kept until free()
         NVRMLegacyClient *fConns[kConnSlots];
         MapRec fMaps[kMaxMaps];
+        unsigned mapsTop, hostTop;         // one past the highest slot ever in use since the table was last empty there
         HostMem fHost[kMaxHostMem];
     } *fT = nullptr;
     void free(void) override {
@@ -1133,24 +1103,30 @@ bool NVRMLegacyClient::start(IOService *provider)
 
 void NVRMLegacyClient::releaseHostMem(NvU32 hClient, NvU32 hMemory)
 {
-    for (HostMem &h : fOwner->fT->fHost) {
+    unsigned &top = fOwner->fT->hostTop;
+    for (unsigned i = 0; i < top; i++) {
+        HostMem &h = fOwner->fT->fHost[i];
         if (!h.md || h.hClient != hClient || (hMemory && h.hMemory != hMemory)) continue;
         if (h.map) h.map->release();
         h.md->complete(); h.md->release();
         h = HostMem{};
     }
+    while (top && !fOwner->fT->fHost[top - 1].md) top--;
 }
 
 // Tears down CPU mappings of one memory object (or of every object of a client when hMemory is 0): every user
 // mapping of the pages is redirected away and unmapped first, then the RM's kernel mapping is released.
 void NVRMLegacyClient::releaseMaps(NvU32 hClient, NvU32 hMemory)
 {
-    for (MapRec &m : fOwner->fT->fMaps) {
+    unsigned &top = fOwner->fT->mapsTop;
+    for (unsigned i = 0; i < top; i++) {
+        MapRec &m = fOwner->fT->fMaps[i];
         if (!m.cookie || m.hClient != hClient || (hMemory && m.hMemory != hMemory)) continue;
         m.letGo();
         NvRmUnmapMemory(m.hClient, m.hDevice, m.hMemory, m.kva, 0);
         m = MapRec{};
     }
+    while (top && !fOwner->fT->fMaps[top - 1].cookie) top--;
 }
 
 IOReturn NVRMLegacyClient::clientClose(void)
@@ -1163,7 +1139,7 @@ IOReturn NVRMLegacyClient::clientClose(void)
             releaseMaps(h, 0);
             releaseHostMem(h, 0);
             NvRmFree(h, h, h);
-            dropObjs(h, 0);
+            fObjs.drop(h, 0);
             h = 0;
         }
         for (NVRMLegacyClient *&s : fOwner->fT->fConns) if (s == this) s = nullptr;
@@ -1175,6 +1151,7 @@ IOReturn NVRMLegacyClient::clientClose(void)
 
 void NVRMLegacyClient::free(void)
 {
+    fObjs.clear();
     if (fLock) { IOLockFree(fLock); fLock = nullptr; }
     IOUserClient::free();
 }
@@ -1287,6 +1264,38 @@ NV_STATUS NVRMLegacyClient::control(NVOS54_PARAMETERS *p, void *kparams)
         v1.fbInfoList = NV_PTR_TO_NvP64(v2->fbInfoList);
         return NvRmControl(p->hClient, p->hObject, NV2080_CTRL_CMD_FB_GET_INFO, &v1, sizeof v1);
     }
+    case NV2080_CTRL_CMD_GPU_GET_ENGINES_V2: {
+        if (p->paramsSize != sizeof(NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS)) return NV_ERR_INVALID_PARAM_STRUCT;
+        auto *v2 = (NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS *)kparams;
+        NV2080_CTRL_GPU_GET_ENGINES_PARAMS v1 = {};
+        NV_STATUS st = NvRmControl(p->hClient, p->hObject, NV2080_CTRL_CMD_GPU_GET_ENGINES, &v1, sizeof v1);
+        if (st == NV_OK && v1.engineCount > sizeof v2->engineList / sizeof v2->engineList[0]) st = NV_ERR_BUFFER_TOO_SMALL;
+        v1.engineList = NV_PTR_TO_NvP64(v2->engineList);
+        if (st == NV_OK) st = NvRmControl(p->hClient, p->hObject, NV2080_CTRL_CMD_GPU_GET_ENGINES, &v1, sizeof v1);
+        v2->engineCount = st == NV_OK ? v1.engineCount : 0;
+        return st;
+    }
+    // The one list control without an inline form: the caller's list is filled from a kernel buffer.
+    case NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST: {
+        if (p->paramsSize != sizeof(NV2080_CTRL_GPU_GET_ENGINE_CLASSLIST_PARAMS)) return NV_ERR_INVALID_PARAM_STRUCT;
+        auto *u = (NV2080_CTRL_GPU_GET_ENGINE_CLASSLIST_PARAMS *)kparams;
+        const user_addr_t list = (user_addr_t)NvP64_VALUE(u->classList);
+        NvU32 cls[64] = {};
+        const NvU32 room = u->numClasses;
+        NV2080_CTRL_GPU_GET_ENGINE_CLASSLIST_PARAMS v1 = {};
+        v1.engineType = u->engineType;
+        NV_STATUS st = NvRmControl(p->hClient, p->hObject, p->cmd, &v1, sizeof v1);
+        if (st != NV_OK) return st;
+        if (v1.numClasses > sizeof cls / sizeof cls[0]) return NV_ERR_BUFFER_TOO_SMALL;
+        if (list) {
+            if (room < v1.numClasses) return NV_ERR_BUFFER_TOO_SMALL;
+            v1.classList = NV_PTR_TO_NvP64(cls);
+            if ((st = NvRmControl(p->hClient, p->hObject, p->cmd, &v1, sizeof v1)) != NV_OK) return st;
+            if (copyout(cls, list, v1.numClasses * sizeof cls[0])) return NV_ERR_INVALID_ADDRESS;
+        }
+        u->numClasses = v1.numClasses;
+        return NV_OK;
+    }
     case NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2: {
         if (p->paramsSize != sizeof(NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS)) return NV_ERR_INVALID_PARAM_STRUCT;
         auto *v2 = (NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS *)kparams;
@@ -1329,6 +1338,7 @@ static int allocParamsSize(NvU32 cls)
     case 0x0070: return 24;    // NV01_MEMORY_VIRTUAL: the device's whole GPU address space (NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS)
     case 0x0040: case 0x003e: case 0x50a0: return 128;  // local / system / virtual memory (NV_MEMORY_ALLOCATION_PARAMS)
     case 0xa0b5: case 0xb0b5: case 0xc0b5: case 0xc1b5: return 8;     // copy engines
+    case 0xa0b7: case 0xc0b7: case 0xd0b7: case 0xc1b7: case 0xc2b7: return 12;   // video encoders (NV_NVENC_ALLOCATION_PARAMETERS)
     // engine objects with no parameters: 2D, M2MF, 3D and compute for Kepler..Pascal
     case 0x902d: case 0xa040: case 0xa140:
     case 0xa097: case 0xa197: case 0xb097: case 0xb197: case 0xc097: case 0xc197:
@@ -1365,12 +1375,12 @@ NV_STATUS NVRMLegacyClient::alloc(NVOS21_PARAMETERS *p)
     }
     // Room is checked before the RM call and the record is written only after it succeeds, so a failed or
     // duplicate allocation never touches the table.
-    if (!hasRoom()) return NV_ERR_INSUFFICIENT_RESOURCES;
+    if (!fObjs.room()) return NV_ERR_INSUFFICIENT_RESOURCES;
     const NvU32 hNew = p->hObjectNew ? p->hObjectNew : newHandle(p->hRoot);
     if (!hNew) return NV_ERR_INSUFFICIENT_RESOURCES;
     if (sz == 0 || NvP64_VALUE(p->pAllocParms) == NULL) {
         NV_STATUS st0 = NvRmAlloc(p->hRoot, p->hObjectParent, hNew, p->hClass, NULL);
-        if (st0 == NV_OK) { p->hObjectNew = hNew; recordObj(p->hRoot, hNew, p->hObjectParent, p->hClass); }
+        if (st0 == NV_OK) { p->hObjectNew = hNew; fObjs.add(p->hRoot, hNew, p->hObjectParent, p->hClass); }
         return st0;
     }
     void *k = IOMallocZero(sz);
@@ -1413,7 +1423,7 @@ NV_STATUS NVRMLegacyClient::alloc(NVOS21_PARAMETERS *p)
         m->limit = limit;
     } else if (sz == 128) st = allocMem(p->hRoot, p->hObjectParent, hNew, p->hClass, (NV_MEMORY_ALLOCATION_PARAMS *)k);
     else st = NvRmAlloc(p->hRoot, p->hObjectParent, hNew, p->hClass, k);
-    if (st == NV_OK) { p->hObjectNew = hNew; recordObj(p->hRoot, hNew, p->hObjectParent, p->hClass); copyout(k, (user_addr_t)NvP64_VALUE(p->pAllocParms), sz); }
+    if (st == NV_OK) { p->hObjectNew = hNew; fObjs.add(p->hRoot, hNew, p->hObjectParent, p->hClass); copyout(k, (user_addr_t)NvP64_VALUE(p->pAllocParms), sz); }
     IOFree(k, sz);
     return st;
 }
@@ -1430,9 +1440,11 @@ NV_STATUS NVRMLegacyClient::allocMemory(nv_ioctl_nvos02_parameters_with_fd *w)
     if (!ua || !len || len > (1ULL << 32) || (ua & PAGE_MASK)) return NV_ERR_INVALID_ARGUMENT;
     HostMem *slot = nullptr;
     unsigned usedHost = 0;
-    for (HostMem &h : fOwner->fT->fHost) { if (h.md) usedHost++; else if (!slot) slot = &h; }
+    unsigned &hostTop = fOwner->fT->hostTop;
+    for (unsigned i = 0; i < hostTop; i++) { HostMem &h = fOwner->fT->fHost[i]; if (h.md) usedHost++; else if (!slot) slot = &h; }
+    if (!slot && hostTop < kMaxHostMem) slot = &fOwner->fT->fHost[hostTop];
     if (!fSystem && userShareFull(usedHost, kMaxHostMem)) return NV_ERR_INSUFFICIENT_RESOURCES;
-    if (!slot || !hasRoom()) return NV_ERR_INSUFFICIENT_RESOURCES;
+    if (!slot || !fObjs.room()) return NV_ERR_INSUFFICIENT_RESOURCES;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(ua, len, kIODirectionInOut, fTask);
     if (!md) return NV_ERR_NO_MEMORY;
     if (md->prepare() != kIOReturnSuccess) { md->release(); return NV_ERR_INVALID_ADDRESS; }
@@ -1442,8 +1454,9 @@ NV_STATUS NVRMLegacyClient::allocMemory(nv_ioctl_nvos02_parameters_with_fd *w)
     NvU64 limit = p->limit;
     NV_STATUS st = NvRmAllocMemory64(p->hRoot, p->hObjectParent, p->hObjectNew, p->hClass, p->flags, &kva, &limit);
     if (st != NV_OK) { map->release(); md->complete(); md->release(); return st; }
+    if (slot == &fOwner->fT->fHost[hostTop]) hostTop++;
     *slot = HostMem{ p->hRoot, p->hObjectNew, md, map };
-    recordObj(p->hRoot, p->hObjectNew, p->hObjectParent, p->hClass);
+    fObjs.add(p->hRoot, p->hObjectNew, p->hObjectParent, p->hClass);
     return NV_OK;
 }
 
@@ -1468,7 +1481,9 @@ NV_STATUS NVRMLegacyClient::mapMemory(nv_ioctl_nvos33_parameters_with_fd *w)
     if (!p->length || p->length > (1ULL << 32)) return NV_ERR_INVALID_ARGUMENT;
     MapRec *slot = nullptr;
     unsigned usedMaps = 0;
-    for (MapRec &m : fOwner->fT->fMaps) { if (m.cookie) usedMaps++; else if (!slot) slot = &m; }
+    unsigned &mapsTop = fOwner->fT->mapsTop;
+    for (unsigned i = 0; i < mapsTop; i++) { MapRec &m = fOwner->fT->fMaps[i]; if (m.cookie) usedMaps++; else if (!slot) slot = &m; }
+    if (!slot && mapsTop < kMaxMaps) slot = &fOwner->fT->fMaps[mapsTop];
     if (!fSystem && userShareFull(usedMaps, kMaxMaps)) return NV_ERR_INSUFFICIENT_RESOURCES;
     if (!slot) return NV_ERR_INSUFFICIENT_RESOURCES;
     void *kva = nullptr;
@@ -1522,6 +1537,7 @@ NV_STATUS NVRMLegacyClient::mapMemory(nv_ioctl_nvos33_parameters_with_fd *w)
         return n ? NV_ERR_NO_MEMORY : NV_ERR_INVALID_ADDRESS;
     }
     const NvU64 uva = umap->getVirtualAddress() + off;
+    if (slot == &fOwner->fT->fMaps[mapsTop]) mapsTop++;
     *slot = MapRec{ uva, p->hClient, p->hDevice, p->hMemory, kva, p->length, md, umap, wired };
     p->pLinearAddress = (NvP64)uva;
     return NV_OK;
@@ -1530,7 +1546,8 @@ NV_STATUS NVRMLegacyClient::mapMemory(nv_ioctl_nvos33_parameters_with_fd *w)
 NV_STATUS NVRMLegacyClient::unmapMemory(NVOS34_PARAMETERS *p)
 {
     if (!ownsClient(p->hClient)) return NV_ERR_INVALID_CLIENT;
-    for (MapRec &m : fOwner->fT->fMaps) {
+    for (unsigned i = 0; i < fOwner->fT->mapsTop; i++) {
+        MapRec &m = fOwner->fT->fMaps[i];
         if (!m.cookie || m.cookie != (NvU64)p->pLinearAddress || m.hClient != p->hClient) continue;
         m.letGo();
         NV_STATUS st = NvRmUnmapMemory(m.hClient, m.hDevice, m.hMemory, m.kva, p->flags);
@@ -1634,8 +1651,8 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
         releaseHostMem(p->hRoot, wide ? 0 : p->hObjectOld);
         p->status = NvRmFree(p->hRoot, p->hObjectParent, p->hObjectOld);
         if (p->status == NV_OK) {
-            if (p->hObjectOld == p->hRoot) { dropObjs(p->hRoot, 0); dropClient(p->hRoot); }
-            else dropObjs(p->hRoot, p->hObjectOld);
+            if (p->hObjectOld == p->hRoot) { fObjs.drop(p->hRoot, 0); dropClient(p->hRoot); }
+            else fObjs.drop(p->hRoot, p->hObjectOld);
         }
         break;
     }
@@ -1690,14 +1707,14 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
         NVOS55_PARAMETERS *p = (NVOS55_PARAMETERS *)data;
         const bool granted = fOwner->sharedWith(p->hClientSrc, p->hObjectSrc, p->hClient);   // a surface's memory
         if (!ownsClient(p->hClient) || (!granted && !ownsClient(p->hClientSrc))) { p->status = NV_ERR_INVALID_CLIENT; break; }
-        if (!hasRoom()) { p->status = NV_ERR_INSUFFICIENT_RESOURCES; break; }
+        if (!fObjs.room()) { p->status = NV_ERR_INSUFFICIENT_RESOURCES; break; }
         if (!p->hObject && !(p->hObject = newHandle(p->hClient))) { p->status = NV_ERR_INSUFFICIENT_RESOURCES; break; }
         p->status = NvRmDupObject(p->hClient, p->hParent, p->hObject, p->hClientSrc, p->hObjectSrc, p->flags);
         // A duplicate carries its source's class; an unknown source is recorded as a device so its free stays wide.
         if (p->status == NV_OK) {
             NvU32 cls = granted ? 0x0040 : 0x0080;
-            for (const Obj &o : fObjs) if (o.h && o.hClient == p->hClientSrc && o.h == p->hObjectSrc) cls = o.cls;
-            recordObj(p->hClient, p->hObject, p->hParent, cls);
+            if (const NvrmlObj *o = fObjs.find(p->hClientSrc, p->hObjectSrc)) cls = o->cls;
+            fObjs.add(p->hClient, p->hObject, p->hParent, cls);
         }
         break;
     }
