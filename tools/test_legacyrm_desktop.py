@@ -65,6 +65,11 @@ r = run(crash=True); arm('a login window that keeps restarting is counted', r['k
 r = run(tries='1', frames='0'); arm('no frames is counted too', r['kills'] == 1 and r['tries'] == '2', r)
 r = run(tries='2'); arm('after two failures it stays off', r['kills'] == 0 and not r['writes'] and r['tries'] == '2', r)
 r = run(tries='1', login_at_kill=True, frames='0'); arm('a login during the check counts as working', r['tries'] == '0', r)
+held = {'nvrml_hold': '1'}
+r = run(sysctls=held); arm('held back: the switches, then the release, and no restart', r['kills'] == 0 and r['writes'] == want + ['debug.nvrml_hold=0'] and r['tries'] == '0', r)
+r = run(sysctls=held, dock=False, frames='0'); arm('held back: a login window without frames is counted', r['kills'] == 0 and r['tries'] == '1', r)
+r = run(sysctls=held, crash=False, tries='2'); arm('held back after two failures: only the release', r['writes'] == ['debug.nvrml_hold=0'] and r['tries'] == '2', r)
+r = run(sysctls=held, no_screen=True); arm('held back and no screen: released, nothing restarted', r['kills'] == 0 and r['writes'][-1] == 'debug.nvrml_hold=0', r)
 r = run(tries='junk'); arm('an unreadable count is taken as none', r['kills'] == 1, r)
 r = run(tries='2', cmd='retry'); arm('retry clears the count', r['tries'] == '0' and r['kills'] == 0, r)
 r = run(tries='2', cmd='install'); arm('install clears the count, writes the plist and restarts nothing', r['plist'] and r['tries'] == '0' and r['kills'] == 0, r)

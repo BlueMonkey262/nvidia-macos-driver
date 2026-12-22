@@ -899,6 +899,11 @@ public:
         if (!PE_parse_boot_argn("nvaccel", &gate, sizeof gate) || !gate) { ALOG("boot-arg nvaccel=1 absent: NOT starting (boot-loop guard)"); return false; }
         if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider)) {
             unsigned waited = 0;
+            if (pci->getProperty("nvrm-legacy") == kOSBooleanTrue && pci->getProperty("nvrm-claimed") != kOSBooleanTrue) {
+                // Waiting here would hold up NVRMLegacy itself, which offers the card again once NVIDIA's old RM answers.
+                ALOG("NVRMLegacy will offer %04x:%04x when the old RM is up - not starting now", pci->configRead16(0x00), pci->configRead16(0x02));
+                return false;
+            }
             while (pci->getProperty("nvrm-claimed") != kOSBooleanTrue && waited < 300) { IOSleep(100); waited++; }
             if (pci->getProperty("nvrm-claimed") != kOSBooleanTrue) {
                 ALOG("NVRM never claimed %04x:%04x in 30 s - NOT starting the accelerator on a GPU with no RM",

@@ -24,10 +24,12 @@
 #include <libkern/OSAtomic.h>
 #include <sys/proc.h>
 #include <sys/kauth.h>
+#include <sys/sysctl.h>
 #include <pexpert/pexpert.h>
 #include "nvrml_policy.h"
 #include "nvrml_abi387.h"
 #include "nvrml_vram.h"
+#include "nvrml_ce.h"
 #include "nvrm_vram_abi.h"
 #include "nvrm_gpuva_abi.h"
 #define NVRM_SS_KERNEL_ABI 1
@@ -44,6 +46,7 @@ extern "C" {
 #include "class/cl0080.h"
 #include "class/cl2080.h"
 #include "class/cl0071.h"
+#include "class/clb0b5sw.h"
 #include "alloc/alloc_channel.h"
 #include "ctrl/ctrl0000/ctrl0000gpu.h"
 #include "ctrl/ctrl0080/ctrl0080gpu.h"
@@ -141,6 +144,7 @@ struct MapRec { NvU64 cookie; NvU32 hClient, hDevice, hMemory; void *kva; NvU64 
 // Video memory granted to NVAccel: allocated by the bridge's own RM client, mapped through BAR1. NVAccel holds the
 // address of this record as an opaque handle; every use looks it up in the list first.
 struct Grant { Grant *next; NvU32 hMemory; void *kva; NvU64 len, phys;
+               NvU64 ceVa; NvU32 hCeVirt; unsigned busy;   // its address on the copy channel, and the copies running from it
                NvU32 sharedWith[8]; unsigned nextShare; };   // RM clients that may duplicate it
 
 class NVRMLegacyClient : public IOUserClient {
@@ -242,14 +246,18 @@ public:
 class NVRMLegacy : public IOService {
     OSDeclareDefaultStructors(NVRMLegacy)
 public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void wakeRm();
+    void letDesktopStart();
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                            IOUserClient **handler) override;
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
     bool askRm(bool say);
     static void waitThread(void *self, wait_result_t);
     void waitForRm();
+    bool fHolding = false, fSysctl = false;
     bool fWaiting = false, fStopping = false;   // the thread start() leaves behind; under fLock
     NvU32 fGpuId = 0;            // the RM's id for fPci, once it has the GPU attached
     IOPCIDevice *fPci = nullptr;
@@ -279,6 +287,21 @@ public:
     IOReturn gpuVa(const OSSymbol *fn, struct NVRMGpuVaRequest *g);
     IOReturn surfShare(struct NVRMSurfShareRm *r);
     IOReturn surfPageoff(struct NVRMSurfPageoff *p);
+
+    // The bridge's own copy-engine channel, opened with the kernel side. fCeLock is held for one whole copy and is taken
+    // without fKLock, or inside it (vramAlloc); fKLock is never taken with fCeLock held.
+    IOLock *fCeLock = nullptr;
+    bool fCeUp = false;
+    NvU32 fCeClass = 0, fCePut = 0, fCeSeq = 0;
+    uint8_t *fCeCtl = nullptr, *fCeStage = nullptr;
+    volatile NvU32 *fCeUserd = nullptr;
+    NvU64 fCeCtlVa = 0, fCeStageVa = 0;
+    const char *ceOpenLocked(NV_STATUS *st);
+    NV_STATUS ceMap(NvU32 hMemory, NvU64 len, bool system, NvU32 *hVirt, NvU64 *va);
+    NV_STATUS ceSysmem(NvU64 len, uint8_t **kva, NvU64 *va, NvU32 *h);
+    NvU32 ceSend(NvU64 src, NvU64 dst, NvU32 bytes);
+    bool ceWait(NvU32 seq);
+    bool ceClear(NvU64 va, NvU64 len);
 };
 
 OSDefineMetaClassAndStructors(NVRMLegacy, IOService)
@@ -358,6 +381,66 @@ bool NVRMLegacy::askRm(bool say)
     return ok;
 }
 
+// 1 while the window server is held back for the card. The boot helper (legacyrm_desktop.sh) switches the display path on
+// in that time and then writes 0. The bridge lets go by itself when nobody does.
+static volatile UInt32 gHold = 0;
+enum { kHoldSeconds = 25 };
+static int holdSysctl SYSCTL_HANDLER_ARGS
+{
+    int v = (int)gHold;
+    const int e = sysctl_handle_int(oidp, &v, 0, req);
+    if (e || !req->newptr) return e;
+    if (!v) OSCompareAndSwap(1, 0, &gHold);
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrml_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, holdSysctl, "I",
+            "1 while the window server waits for the card; write 0 to let it start");
+
+// All drivers for a card are probed before the first one starts, so NVAccel knows not to wait for NVRM.kext.
+IOService *NVRMLegacy::probe(IOService *provider, SInt32 *score)
+{
+    provider->setProperty("nvrm-legacy", kOSBooleanTrue);
+    return IOService::probe(provider, score);
+}
+
+// Opens one of NVIDIA's framebuffers the way the window server would, which is what starts the old RM. On a card with no
+// outputs the open itself is refused, after the RM is up.
+void NVRMLegacy::wakeRm()
+{
+    OSDictionary *m = serviceMatching("NVDA");
+    if (!m) return;
+    IOService *fb = waitForMatchingService(m, 5ull * 1000 * 1000 * 1000);
+    if (fb) fb->release();
+    OSIterator *it = fb ? getMatchingServices(m) : nullptr;
+    m->release();
+    if (!it) { LOG("no framebuffer of NVIDIA's to open; the window server starts the RM"); return; }
+    while (IOService *f = OSDynamicCast(IOService, it->getNextObject())) {
+        const IORegistryEntry *up = f;
+        while (up && up != fPci) up = up->getParentEntry(gIOServicePlane);
+        if (!up) continue;
+        IOUserClient *c = nullptr;
+        const IOReturn rc = f->newUserClient(kernel_task, kernel_task, 0, nullptr, &c);
+        LOG("opened %s for the RM: 0x%x, RM %s", f->getName(), rc, NvRmIsInitialized() ? "up" : "not up");
+        if (rc == kIOReturnSuccess && c) { c->clientClose(); c->release(); }
+        if (NvRmIsInitialized()) break;
+    }
+    it->release();
+}
+
+void NVRMLegacy::letDesktopStart()
+{
+    for (unsigned i = 0; gHold && i < kHoldSeconds * 20; i++) {
+        IOLockLock(fLock);
+        const bool stop = fStopping;
+        IOLockUnlock(fLock);
+        if (stop) break;
+        IOSleep(50);
+    }
+    LOG("the window server may start (%s)", gHold ? "nobody switched the display path on" : "display path done");
+    gHold = 0;
+    getResourceService()->adjustBusy(-1);
+}
+
 bool NVRMLegacy::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
@@ -365,8 +448,9 @@ bool NVRMLegacy::start(IOService *provider)
     if (!fPci) return false;
     fLock = IOLockAlloc();
     fKLock = IOLockAlloc();
+    fCeLock = IOLockAlloc();
     fT = (Tables *)IOMalloc(sizeof *fT);
-    if (!fLock || !fKLock || !fT) return false;
+    if (!fLock || !fKLock || !fCeLock || !fT) return false;
     bzero(fT, sizeof *fT);
     if (!PE_parse_boot_argn("nvrmlchan", &gChanValve, sizeof gChanValve)) gChanValve = 0;
     if (gChanValve) LOG("nvrmlchan=%u: GPU channels for every account (%s)", gChanValve,
@@ -376,10 +460,24 @@ bool NVRMLegacy::start(IOService *provider)
     // The RM starts, and then attaches the GPU, when the window server opens NVIDIA's framebuffer
     // (NVDA::enableController). The window server waits for every driver's start() to return first, so waiting for the
     // RM here would only delay it by as long as this waits. A thread waits instead.
+    // With the desktop on a virtual machine's display (nmhybrid) the thread starts the RM itself, and the registry counts
+    // as busy meanwhile, so the very first login window is already drawn by the card.
+    // The hold is on IOResources: the family refuses to open a framebuffer while anything below the card is busy.
+    uint32_t hybrid = 0, accel = 0, early = 1;
+    PE_parse_boot_argn("nmhybrid", &hybrid, sizeof hybrid);
+    PE_parse_boot_argn("nvaccel", &accel, sizeof accel);
+    PE_parse_boot_argn("nvrmlearly", &early, sizeof early);
+    sysctl_register_oid(&sysctl__debug_nvrml_hold);
+    fSysctl = true;
+    if (hybrid && accel && early && OSCompareAndSwap(0, 1, &gHold)) { fHolding = true; getResourceService()->adjustBusy(1); }
     thread_t t;
     fWaiting = true;
     retain();
-    if (kernel_thread_start(waitThread, this, &t) != KERN_SUCCESS) { fWaiting = false; release(); return false; }
+    if (kernel_thread_start(waitThread, this, &t) != KERN_SUCCESS) {
+        if (fHolding) { gHold = 0; getResourceService()->adjustBusy(-1); }
+        sysctl_unregister_oid(&sysctl__debug_nvrml_hold); fSysctl = false;
+        fWaiting = false; release(); return false;
+    }
     thread_deallocate(t);
     return true;
 }
@@ -387,7 +485,13 @@ bool NVRMLegacy::start(IOService *provider)
 void NVRMLegacy::waitThread(void *self, wait_result_t)
 {
     NVRMLegacy *me = (NVRMLegacy *)self;
+    if (me->fHolding) me->wakeRm();
+    // The attach finishes on a thread of the RM's own, shortly after the open.
+    for (unsigned i = 0; me->fHolding && i < 50 && !NvRmIsInitialized(); i++) IOSleep(100);
+    if (me->fHolding && !NvRmIsInitialized()) { LOG("the RM did not start early; the window server starts it"); gHold = 0; }
+    if (me->fHolding && !gHold) { me->letDesktopStart(); me->fHolding = false; }
     me->waitForRm();
+    if (me->fHolding) me->letDesktopStart();
     IOLockLock(me->fLock);
     me->fWaiting = false;
     IOLockWakeup(me->fLock, &me->fWaiting, false);
@@ -430,11 +534,15 @@ void NVRMLegacy::stop(IOService *provider)
         IOLockWakeup(fLock, &fStopping, false);
         while (fWaiting) IOLockSleep(fLock, &fWaiting, THREAD_UNINT);
         IOLockUnlock(fLock);
+        if (fSysctl) sysctl_unregister_oid(&sysctl__debug_nvrml_hold);
+        fSysctl = false;
     }
+    fCeUp = false;
     if (fKClient) NvRmFree(fKClient, fKClient, fKClient);   // everything under it goes with it
     fKClient = fKSpace = 0;
     while (Grant *g = fGrants) { fGrants = g->next; IOFree(g, sizeof *g); }
     if (fKLock) { IOLockFree(fKLock); fKLock = nullptr; }
+    if (fCeLock) { IOLockFree(fCeLock); fCeLock = nullptr; }
     if (fLock) { IOLockFree(fLock); fLock = nullptr; }
     IOService::stop(provider);
 }
@@ -531,7 +639,163 @@ bool NVRMLegacy::kernelSideLocked()
     fBudget = nvrml_vram_budget(bar1);
     fKClient = c;
     LOG("accelerator memory: ready, BAR1 %llu MB, at most %llu MB of grants", bar1 >> 20, fBudget >> 20);
+    const char *why = ceOpenLocked(&st);
+    fCeUp = !why;
+    if (why) LOG("copy engine: not available, the CPU copies instead: %s (status 0x%x)", why, st);
+    else LOG("copy engine: ready (class 0x%x)", fCeClass);
     return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Copy engine. Set up the way the Vulkan driver opens a channel on this RM (nvk-legacy-rm.patch): the device's default
+// address space, a context DMA over all of it, USERD mapped from the channel object, and no doorbell.
+
+// An address of its own in the device's default space, then the memory at it.
+NV_STATUS NVRMLegacy::ceMap(NvU32 hMemory, NvU64 len, bool system, NvU32 *hVirt, NvU64 *va)
+{
+    NV_MEMORY_ALLOCATION_PARAMS m = {};
+    m.owner = fKClient;
+    m.type = NVOS32_TYPE_IMAGE;
+    m.flags = NVOS32_ALLOC_FLAGS_VIRTUAL;
+    m.size = len;
+    const NvU32 h = kKObjects + fKNext++ % 0x100000u;
+    NV_STATUS st = allocMem(fKClient, kKDevice, h, 0x50a0 /* NV50_MEMORY_VIRTUAL */, &m);
+    if (st != NV_OK) return st;
+    NvU64 at = 0;
+    st = NvRmMapMemoryDma(fKClient, kKDevice, h, hMemory, 0, len, DRF_DEF(OS46, _FLAGS, _PAGE_KIND, _VIRTUAL)
+                          | (system ? DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE) : DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _DISABLE)), &at);
+    if (st != NV_OK) { NvRmFree(fKClient, kKDevice, h); return st; }
+    *hVirt = h; *va = at;
+    return NV_OK;
+}
+
+NV_STATUS NVRMLegacy::ceSysmem(NvU64 len, uint8_t **kva, NvU64 *va, NvU32 *h)
+{
+    *h = kKObjects + fKNext++ % 0x100000u;
+    void *p = nullptr;
+    NvU64 limit = len - 1;
+    NvU32 virt = 0;
+    NV_STATUS st = NvRmAllocMemory64(fKClient, kKDevice, *h, 0x003e /* NV01_MEMORY_SYSTEM */, 1u << 30 | 0x1010 /* cached */, &p, &limit);
+    if (st != NV_OK) return st;
+    p = nullptr;
+    st = NvRmMapMemory(fKClient, kKDevice, *h, 0, len, &p, 0);
+    if (st != NV_OK || !p) return st != NV_OK ? st : NV_ERR_NO_MEMORY;
+    *kva = (uint8_t *)p;
+    return ceMap(*h, len, true, &virt, va);
+}
+
+// nullptr when the channel is open and has copied a test pattern, else the step that failed. What a failed step leaves
+// behind goes with the client.
+const char *NVRMLegacy::ceOpenLocked(NV_STATUS *st)
+{
+    int off = 0;
+    *st = NV_OK;
+    if (PE_parse_boot_argn("nvrmlce", &off, sizeof off) && !off) return "switched off (boot-arg nvrmlce=0)";
+    NV2080_CTRL_MC_GET_ARCH_INFO_PARAMS arch = {};
+    if ((*st = NvRmControl(fKClient, kKSubdevice, NV2080_CTRL_CMD_MC_GET_ARCH_INFO, &arch, sizeof arch)) != NV_OK) return "chip";
+    const NvU32 chan = nvrml_channel_class(arch.architecture);
+    fCeClass = nvrml_ce_class(arch.architecture, arch.implementation);
+    if (!chan || !fCeClass) return "no copy class for this chip";
+    void *none = nullptr;
+    NvU64 limit = 0;
+    const NvU32 whole = kKObjects + fKNext++ % 0x100000u, wholeDma = kKObjects + fKNext++ % 0x100000u;
+    if ((*st = NvRmAllocMemory64(fKClient, kKDevice, whole, 0x0070, 0x11010, &none, &limit)) != NV_OK) return "address space";
+    if ((*st = NvRmAllocContextDma2(fKClient, wholeDma, 0x0002, DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE), whole, 0, limit)) != NV_OK)
+        return "address space object";
+    NvU32 hCtl = 0, hStage = 0;
+    if ((*st = ceSysmem(kCeControl, &fCeCtl, &fCeCtlVa, &hCtl)) != NV_OK) return "control memory";
+    if ((*st = ceSysmem((NvU64)kCePiece * kCePieces, &fCeStage, &fCeStageVa, &hStage)) != NV_OK) return "staging memory";
+    bzero(fCeCtl, kCeControl);
+    const NvU32 err = kKObjects + fKNext++ % 0x100000u;
+    if ((*st = NvRmAllocContextDma2(fKClient, err, 0x0002, DRF_DEF(OS03, _FLAGS, _MAPPING, _KERNEL) | DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE),
+                                    hCtl, kCeNotify, 0xfff)) != NV_OK) return "error notifier";
+    // A copy engine of its own, so a copy never waits behind drawing. This RM numbers its engines differently from the
+    // SDK (a P100's copy engine is type 4 here), so the engine is the one whose class list has the copy class.
+    NvU32 types[32] = {};
+    NV2080_CTRL_GPU_GET_ENGINES_PARAMS el = {};
+    if ((*st = NvRmControl(fKClient, kKSubdevice, NV2080_CTRL_CMD_GPU_GET_ENGINES, &el, sizeof el)) != NV_OK) return "engine count";
+    if (el.engineCount > 32) el.engineCount = 32;
+    el.engineList = NV_PTR_TO_NvP64(types);
+    if ((*st = NvRmControl(fKClient, kKSubdevice, NV2080_CTRL_CMD_GPU_GET_ENGINES, &el, sizeof el)) != NV_OK) return "engine list";
+    const char *step = "no engine has the copy class";
+    for (NvU32 i = el.engineCount; i-- > 0 && !fCeUserd; ) {
+        NvU32 cls[32] = {};
+        NV2080_CTRL_GPU_GET_ENGINE_CLASSLIST_PARAMS cp = {};
+        cp.engineType = types[i];
+        if (NvRmControl(fKClient, kKSubdevice, NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST, &cp, sizeof cp) != NV_OK || cp.numClasses > 32) continue;
+        cp.classList = NV_PTR_TO_NvP64(cls);
+        if (NvRmControl(fKClient, kKSubdevice, NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST, &cp, sizeof cp) != NV_OK) continue;
+        bool copy = false;
+        for (NvU32 k = 0; k < cp.numClasses; k++) copy |= cls[k] == fCeClass;
+        if (!copy) continue;
+        NV_CHANNEL_ALLOC_PARAMS c = {};
+        c.hObjectError = err; c.hObjectBuffer = wholeDma; c.gpFifoOffset = fCeCtlVa; c.gpFifoEntries = kCeRing;
+        const NvU32 hChan = kKObjects + fKNext++ % 0x100000u;
+        if ((*st = NvRmAlloc(fKClient, kKDevice, hChan, chan, &c)) != NV_OK) { step = "channel"; continue; }
+        NVB0B5_ALLOCATION_PARAMETERS ce = {};
+        ce.version = NVB0B5_ALLOCATION_PARAMETERS_VERSION_1; ce.engineType = types[i];
+        NVA06F_CTRL_BIND_PARAMS bind = {};
+        bind.engineType = types[i];
+        NvU8 on = 1;   // GPFIFO_SCHEDULE is one byte here (nvrml_abi387.h)
+        void *regs = nullptr;
+        if ((*st = NvRmAlloc(fKClient, hChan, kKObjects + fKNext++ % 0x100000u, fCeClass, &ce)) != NV_OK) step = "copy object";
+        else if ((*st = NvRmControl(fKClient, hChan, NVA06F_CTRL_CMD_BIND, &bind, sizeof bind)) != NV_OK) step = "bind";
+        else if ((*st = NvRmControl(fKClient, hChan, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &on, sizeof on)) != NV_OK) step = "schedule";
+        else if ((*st = NvRmMapMemory(fKClient, kKDevice, hChan, 0, 0x200, &regs, 0)) != NV_OK || !regs) step = "channel registers";
+        else { fCeUserd = (volatile NvU32 *)regs; break; }
+        NvRmFree(fKClient, kKDevice, hChan);
+    }
+    if (!fCeUserd) return step;
+    // Proof before anything relies on it: a pattern, then a clear.
+    volatile NvU32 *a = (volatile NvU32 *)fCeStage, *b = (volatile NvU32 *)(fCeStage + kCePiece);
+    for (NvU32 i = 0; i < 1024; i++) { a[i] = 0x9e3779b9u * (i + 1); b[i] = ~0u; }
+    if (!ceWait(ceSend(fCeStageVa, fCeStageVa + kCePiece, 4096))) return "the test copy did not finish";
+    for (NvU32 i = 0; i < 1024; i++) if (b[i] != 0x9e3779b9u * (i + 1)) return "the test copy is wrong";
+    if (!ceWait(ceSend(0, fCeStageVa + kCePiece, 4096))) return "the test clear did not finish";
+    for (NvU32 i = 0; i < 1024; i++) if (b[i]) return "the test clear is wrong";
+    return nullptr;
+}
+
+// Queues one copy (src 0: a clear) and returns its number. At most kCePieces are ever in flight, far fewer than the
+// ring and the command area hold.
+NvU32 NVRMLegacy::ceSend(NvU64 src, NvU64 dst, NvU32 bytes)
+{
+    const NvU32 slot = fCePut, seq = ++fCeSeq, at = kCePush + slot % (0x1000 / (kCeWords * 4)) * kCeWords * 4;
+    const unsigned n = nvrml_ce_copy((uint32_t *)(fCeCtl + at), fCeClass, src, dst, bytes, fCeCtlVa + kCeSem, seq);
+    nvrml_ce_entry((uint32_t *)(fCeCtl + slot * 8), fCeCtlVa + at, n);
+    fCePut = (slot + 1) % kCeRing;
+    OSSynchronizeIO();
+    __sync_synchronize();
+    fCeUserd[0x8c / 4] = fCePut;       // GP_PUT: the channel fetches it from here
+    (void)fCeUserd[0x8c / 4];
+    return seq;
+}
+
+// A piece takes about 0.1 ms, so this does not sleep at first.
+bool NVRMLegacy::ceWait(NvU32 seq)
+{
+    volatile NvU32 *sem = (volatile NvU32 *)(fCeCtl + kCeSem);
+    for (unsigned i = 0; i < 1000; i++) { if (nvrml_ce_reached(*sem, seq)) return true; IODelay(2); }
+    for (unsigned i = 0; i < 250; i++) { if (nvrml_ce_reached(*sem, seq)) return true; IOSleep(1); }
+    fCeUp = false;                     // its memory stays: the channel may still write to it
+    LOG("copy engine: a copy did not finish (at %u, wanted %u); the CPU copies from now on", *sem, seq);
+    return false;
+}
+
+bool NVRMLegacy::ceClear(NvU64 va, NvU64 len)
+{
+    IOLockLock(fCeLock);
+    bool ok = fCeUp;
+    NvU32 last = fCeSeq, first = last;
+    for (NvU64 o = 0; ok && o < len; ) {
+        const NvU64 left = len - o;
+        const NvU32 n = (NvU32)(left < (64u << 20) ? left : 64u << 20);
+        if (last - first >= kCePieces) ok = ceWait(last - kCePieces + 1);
+        if (ok) { last = ceSend(0, va + o, n); o += n; }
+    }
+    if (ok) ok = ceWait(last);
+    IOLockUnlock(fCeLock);
+    return ok;
 }
 
 // Graphics engine facts: this RM's subdevice has them, under its own numbers (nvrml_gr_index). Asked through the bridge's
@@ -601,7 +865,8 @@ IOReturn NVRMLegacy::vramAlloc(struct NVRMVramRequest *r)
                     if (run) {
                         // Old contents belong to someone else, and a dead aperture must not be handed out.
                         volatile NvU64 *q = (volatile NvU64 *)g->kva;
-                        for (NvU64 i = 0; i < len / 8; i++) q[i] = 0;
+                        if (fCeUp) ceMap(h, len, false, &g->hCeVirt, &g->ceVa);
+                        if (!g->ceVa || !ceClear(g->ceVa, len)) for (NvU64 i = 0; i < len / 8; i++) q[i] = 0;
                         q[0] = 0x5A5AA5A5C0FFEE01ull;
                         why = "a written value did not read back";
                         run = q[0] == 0x5A5AA5A5C0FFEE01ull;
@@ -613,7 +878,10 @@ IOReturn NVRMLegacy::vramAlloc(struct NVRMVramRequest *r)
                         g->next = fGrants; fGrants = g;
                         fGranted += len;
                         r->handle = g; r->kva = g->kva; r->phys = g->phys; r->actualSize = len; r->mappedTotal = fGranted;
-                    } else NvRmUnmapMemory(fKClient, kKDevice, h, g->kva, 0);
+                    } else {
+                        if (g->ceVa) { NvRmUnmapMemoryDma(fKClient, kKDevice, g->hCeVirt, h, 0, g->ceVa); NvRmFree(fKClient, kKDevice, g->hCeVirt); }
+                        NvRmUnmapMemory(fKClient, kKDevice, h, g->kva, 0);
+                    }
                 }
                 if (!r->handle) NvRmFree(fKClient, kKDevice, h);
             }
@@ -635,7 +903,9 @@ IOReturn NVRMLegacy::vramFree(struct NVRMVramRequest *r)
     Grant *g = grantLocked(r->handle);
     if (g) {
         for (Grant **p = &fGrants; *p; p = &(*p)->next) if (*p == g) { *p = g->next; break; }
+        while (g->busy) IOLockSleep(fKLock, &g->busy, THREAD_UNINT);
         fGranted -= g->len;
+        if (g->ceVa) { NvRmUnmapMemoryDma(fKClient, kKDevice, g->hCeVirt, g->hMemory, 0, g->ceVa); NvRmFree(fKClient, kKDevice, g->hCeVirt); }
         NvRmUnmapMemory(fKClient, kKDevice, g->hMemory, g->kva, 0);
         NvRmFree(fKClient, kKDevice, g->hMemory);          // a duplicate keeps the memory itself alive
         IOFree(g, sizeof *g);
@@ -725,8 +995,24 @@ bool NVRMLegacy::sharedWith(NvU32 hSrcClient, NvU32 hSrcObject, NvU32 hClient)
     return ok;
 }
 
-// Copies a surface's video memory into its system pages, after the GPU is done with it (the caller waits). NVRM.kext
-// uses the copy engine; here the CPU reads through BAR1, which is slow (uncached reads) but needs no channel.
+static bool writePages(const unsigned long long *pages, NvU64 count, NvU64 off, const uint8_t *from, NvU64 len)
+{
+    while (len) {
+        const NvU64 i = off / 4096, in = off % 4096;
+        NvU64 bytes = nvrml_page_run(pages, count, i) * 4096 - in;
+        if (bytes > len) bytes = len;
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(pages[i] + in, bytes, kIODirectionInOut | kIOMemoryMapperNone, nullptr);
+        const bool ok = md && md->writeBytes(0, from, bytes) == bytes;
+        if (md) md->release();
+        if (!ok) return false;
+        off += bytes; from += bytes; len -= bytes;
+    }
+    return true;
+}
+
+// Copies a surface's video memory into its system pages, after the GPU is done with it (the caller waits). The copy
+// engine brings it over in pieces while the CPU puts the pieces before them in place. Without one the CPU reads through
+// BAR1, which is slow (uncached reads).
 IOReturn NVRMLegacy::surfPageoff(struct NVRMSurfPageoff *p)
 {
     if (p->version != NVRM_SS_RM_VERSION) { p->status = NVRM_SS_BAD_VERSION; return kIOReturnSuccess; }
@@ -736,21 +1022,36 @@ IOReturn NVRMLegacy::surfPageoff(struct NVRMSurfPageoff *p)
     IOLockLock(fKLock);
     Grant *g = grantLocked(p->kapiMemory);
     if (!g) p->status = NVRM_SS_NO_VRAM;
-    else if (p->length > g->len) p->status = NVRM_SS_TOO_SMALL;
-    else {
-        bool ok = true;
-        for (NvU64 i = 0, off = 0; ok && off < p->length; ) {
-            const NvU64 n = nvrml_page_run(p->pages, p->pageCount, i);
-            NvU64 bytes = n * 4096;
-            if (bytes > p->length - off) bytes = p->length - off;
-            IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(p->pages[i], bytes, kIODirectionInOut | kIOMemoryMapperNone, nullptr);
-            ok = md && md->writeBytes(0, (const char *)g->kva + off, bytes) == bytes;
-            if (md) md->release();
-            i += n; off += bytes;
-        }
-        p->status = ok ? 0 : NVRM_SS_OFF;
-    }
+    else if (p->length > g->len) { p->status = NVRM_SS_TOO_SMALL; g = nullptr; }
+    else g->busy++;                    // vramFree waits, so the copy needs no lock that allocations need
     IOLockUnlock(fKLock);
+    if (g) {
+        bool done = false;
+        if (g->ceVa) {
+            IOLockLock(fCeLock);
+            bool ok = fCeUp;
+            const NvU64 pieces = (p->length + kCePiece - 1) / kCePiece;
+            const NvU32 base = fCeSeq;
+            NvU64 sent = 0;
+            for (NvU64 i = 0; ok && i < pieces; i++) {
+                for (; sent < pieces && sent < i + kCePieces; sent++) {
+                    const NvU64 o = sent * kCePiece, n = p->length - o;
+                    ceSend(g->ceVa + o, fCeStageVa + sent % kCePieces * kCePiece, (NvU32)(n < kCePiece ? n : kCePiece));
+                }
+                const NvU64 o = i * kCePiece, n = p->length - o;
+                ok = ceWait(base + (NvU32)i + 1)
+                  && writePages(p->pages, p->pageCount, o, fCeStage + i % kCePieces * kCePiece, n < kCePiece ? n : kCePiece);
+            }
+            if (sent && fCeUp) ceWait(base + (NvU32)sent);      // nothing may still write to the staging memory
+            IOLockUnlock(fCeLock);
+            done = ok;
+        }
+        if (!done) done = writePages(p->pages, p->pageCount, 0, (const uint8_t *)g->kva, p->length);
+        p->status = done ? 0 : NVRM_SS_OFF;
+        IOLockLock(fKLock);
+        if (!--g->busy) IOLockWakeup(fKLock, &g->busy, false);
+        IOLockUnlock(fKLock);
+    }
     clock_get_uptime(&t1);
     uint64_t ns = 0; absolutetime_to_nanoseconds(t1 - t0, &ns);
     p->usec = ns / 1000;
@@ -1207,9 +1508,9 @@ IOReturn NVRMLegacyClient::surface(uint32_t cmd, struct NVRMSurfShareEsc *p)
         IOLockUnlock(fOwner->fLock);
         if (!own) { p->hSrcClient = p->hSrcMemory = 0; return kIOReturnSuccess; }
     } else if (!(p->plane & NVRM_SS_PLANE_GPU_MARK)) {
-        // "newest in video memory" makes every CPU reader and the display wait for surfPageoff, which reads through
-        // BAR1 and is slower than the plugin's own copy; refused until that copy runs on the copy engine.
-        return kIOReturnSuccess;
+        // "newest in video memory" makes every CPU reader and the display wait for surfPageoff. Without the copy engine
+        // that is slower than the plugin's own copy, so the mark is refused then.
+        if (!fOwner->fCeUp) return kIOReturnSuccess;
     }
     OSDictionary *m = IOService::serviceMatching("NVAccel");
     IOService *accel = m ? IOService::copyMatchingService(m) : nullptr;

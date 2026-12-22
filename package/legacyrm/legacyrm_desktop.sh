@@ -1,10 +1,11 @@
 #!/bin/bash
 # legacyrm_desktop.sh install|remove|status|retry|run
 # Draws the macOS desktop on a Maxwell / Pascal card that has no screen of its own (a Tesla in a virtual machine whose
-# display NMGopFB drives: boot-args nvaccel=1 nmhybrid=1). NVIDIA's old resource manager starts only when the login window
-# opens its framebuffers, so the first login window of a boot is always drawn without the card. "run" (a LaunchDaemon, at
-# every start) waits for the card, switches NVAccel's display path on and restarts the login window once.
-# It never restarts the login window while somebody is logged in (it waits for the logout then), and stops trying after two starts in a row that did not
+# display NMGopFB drives: boot-args nvaccel=1 nmhybrid=1). NVRMLegacy starts NVIDIA's old resource manager and holds the
+# window server back (debug.nvrml_hold=1) while "run" (a LaunchDaemon, at every start) switches NVAccel's display path on,
+# so the first login window is already drawn by the card.
+# Without that hold (boot-arg nvrmlearly=0) the first login window has started the resource manager itself, and "run"
+# restarts it once. It never restarts the login window while somebody is logged in (it waits for the logout then), and stops trying after two starts in a row that did not
 # end with a working login window; "retry" (or a new install) clears that.
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
@@ -20,15 +21,33 @@ rd() { sysctl -n "debug.$1" 2>/dev/null; }
 wr() { sysctl -w "debug.$1" >/dev/null 2>&1; }
 logged_in() { [ "$(stat -f %Su "$R/dev/console" 2>/dev/null)" != root ] || pgrep -x Dock >/dev/null; }
 
+release() { [ "$(rd nvrml_hold)" = 1 ] && wr nvrml_hold=0; }
+
+# waits for a login window that keeps its process and shows frames; then this start counts as good
+settle() {
+  local ws frames i
+  sleep 8; ws=$(pgrep -x WindowServer)
+  sleep 15; frames=$(rd nvaccel_iop_ok_h4)
+  if [ -n "$ws" ] && [ "$(pgrep -x WindowServer)" = "$ws" ] && [ "${frames:-0}" -gt 0 ]; then
+    echo 0 > "$TRIES"; say "the card draws the desktop ($frames frames so far)"
+  elif [ "$1" = restarted ] && logged_in; then echo 0 > "$TRIES"; say "somebody logged in while this was checking; counted as working"
+  else say "the login window did not settle (process ${ws:-none}, frames ${frames:-0}); attempt $((tries + 1)) of 2"; fi
+}
+
 run() {
-  local tries i fb iop agdc ws frames
+  local tries i fb iop agdc held=0
+  trap release EXIT
   tries=$(cat "$TRIES" 2>/dev/null); case $tries in ''|*[!0-9]*) tries=0;; esac
-  if [ "$tries" -ge 2 ]; then say "off: the last $tries starts did not end with a working login window (run '$SELF retry' to try again)"; return 0; fi
+  if [ "$tries" -ge 2 ]; then say "off: the last $tries starts did not end with a working login window (run '$SELF retry' to try again)"
+    i=0; while [ "$(rd nvrml_hold)" != 1 ] && [ $i -lt 20 ]; do i=$((i + 1)); sleep 1; done   # let go as soon as it holds
+    return 0
+  fi
   i=0; while [ "$(rd nmhybrid)" != 1 ]; do      # present once NVAccel runs, which waits for the card itself
     i=$((i + 1)); [ $i -le "$WAIT" ] || { say "NVAccel did not start with nmhybrid=1 within $WAIT s; nothing changed"; return 0; }
     sleep 1
   done
-  if logged_in; then
+  [ "$(rd nvrml_hold)" = 1 ] && held=1
+  if [ $held = 0 ] && logged_in; then
     say "somebody logged in before the card was ready; the card takes over at the next logout"
     # the pause lets a logout that is part of a shutdown end this script before it does anything
     while logged_in; do sleep 5; logged_in || sleep 15; done
@@ -42,14 +61,10 @@ run() {
   wr nvaccel_iop=1; iop=$(rd nvaccel_iop)
   [ "$iop" = 1 ] || { say "the display path did not open; the login window stays as it is"; return 0; }
   echo $((tries + 1)) > "$TRIES" && sync || { say "cannot write $TRIES; not restarting the login window without it"; return 0; }
+  if [ "$(rd nvrml_hold)" = 1 ]; then release; settle first; return 0; fi
   if logged_in; then echo "$tries" > "$TRIES"; say "somebody logged in meanwhile; not touching the desktop"; return 0; fi
   killall -9 WindowServer 2>/dev/null           # a plain TERM is ignored
-  sleep 8; ws=$(pgrep -x WindowServer)
-  sleep 15; frames=$(rd nvaccel_iop_ok_h4)
-  if [ -n "$ws" ] && [ "$(pgrep -x WindowServer)" = "$ws" ] && [ "${frames:-0}" -gt 0 ]; then
-    echo 0 > "$TRIES"; say "the card draws the desktop ($frames frames so far)"
-  elif logged_in; then echo 0 > "$TRIES"; say "somebody logged in while this was checking; counted as working"
-  else say "the login window did not settle (process ${ws:-none}, frames ${frames:-0}); attempt $((tries + 1)) of 2"; fi
+  settle restarted
 }
 
 [ "${1:-}" = status ] || [ -n "$R" ] || [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
