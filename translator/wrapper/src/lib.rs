@@ -976,6 +976,9 @@ pub unsafe extern "C" fn nvmtl_translate_samplers(
         let j:serde_json::Value=serde_json::from_str(CStr::from_ptr(json).to_str().map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
         let constants:std::collections::BTreeMap<u32,Vec<u8>>=serde_json::from_value(j["constants"].clone()).map_err(|e|e.to_string())?;
         let values:Vec<_>=constants.into_iter().collect();
+        // As in translate_one: a large stack, and one parse per distinct text for reflection and every construction tier.
+        // Without it a big kernel (VideoToolbox's pixel transfer) was parsed anew at each step.
+        on_large_stack(TRANSLATE_STACK_BYTES, || metal2vulkan::with_parse_cache(|| -> Result<Vec<u8>,String> {
         let specialized=metal2vulkan::specialize_air_function_constants(ll,&values)?;
         let ll=specialized.as_ref();
         let reflection=metal2vulkan::reflect_sanitized(ll,st,metal2vulkan::passes::TransformOptions::default())?;
@@ -993,11 +996,12 @@ pub unsafe extern "C" fn nvmtl_translate_samplers(
                 opts=opts.with_runtime_sampler(idx,state)?;used+=1;
             }
         }
-        if used==0 && a8==0 && amp<=1{return translate_one(ll,st)}
+        if used==0 && a8==0 && amp<=1{return translate_one_here(ll,st)}
         let opts=apply_tg(opts);
         translate_with_pointer_retry(ll, |ll| {
             metal2vulkan::translate_native_no_retry_constructed_with_options(ll,st,opts)
         })
+        }))?
     })();
     match result {
         Ok(bytes)=>{let mut b=bytes.into_boxed_slice();*out=b.as_mut_ptr();*out_len=b.len();std::mem::forget(b);0}

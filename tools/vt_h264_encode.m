@@ -1,7 +1,7 @@
 // vt_h264_encode IN.nv12 WIDTH HEIGHT OUT.264 [KBITS [FPS [LOOPS]]]: encodes raw pictures through VideoToolbox the way a streaming
 // host does (real time, no reordering, low latency asked for) and says which encoder macOS picked and how long pictures took.
 // Metal is touched first, as in every app with a window: that is what loads the driver's plugin and registers its encoder.
-// VT_SOFTWARE=1: Apple's software encoder, for comparison. clang -fobjc-arc ... -framework Foundation -framework Metal
+// VT_SOFTWARE=1: Apple's software encoder, for comparison. VT_FULL=1: the pictures are full range (420f), as Sunshine sends them. clang -fobjc-arc ... -framework Foundation -framework Metal
 // -framework VideoToolbox -framework CoreMedia -framework CoreVideo
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -41,7 +41,7 @@ int main(int argc, char **argv)
                                                : @{ (id)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES };
     VTCompressionSessionRef s = NULL;
     OSStatus st = VTCompressionSessionCreate(NULL, W, H, kCMVideoCodecType_H264, (__bridge CFDictionaryRef)spec,
-        (__bridge CFDictionaryRef)@{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange), (id)kCVPixelBufferIOSurfacePropertiesKey: @{} }, NULL, put, NULL, &s);
+        (__bridge CFDictionaryRef)@{ (id)kCVPixelBufferPixelFormatTypeKey: @(getenv("VT_FULL") ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange), (id)kCVPixelBufferIOSurfacePropertiesKey: @{} }, NULL, put, NULL, &s);
     if (st) { fprintf(stderr, "no session: %d\n", (int)st); return 1; }
     VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(s, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
