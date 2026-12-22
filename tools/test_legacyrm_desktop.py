@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""package/legacyrm/legacyrm_desktop.sh, run against stand-in system tools: when it restarts the login window, and when not.
+
+usage: test_legacyrm_desktop.py"""
+import os, pathlib, subprocess, sys, tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / 'package/legacyrm/legacyrm_desktop.sh'
+fails = 0
+
+SYSCTL = r'''
+f="$T/sys/${2%%=*}"
+case $1 in
+  -n) cat "$f" 2>/dev/null || exit 1;;
+  -w) echo "$2" >> "$T/writes"; [ -e "$f" ] || exit 1
+      case ${2%%=*} in debug.nvaccelfb) [ -e "$T/no_screen" ] || echo 1 > "$f";; *) echo "${2#*=}" > "$f";; esac;;
+esac'''
+
+
+def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', cmd='run', logout=False):
+    with tempfile.TemporaryDirectory() as d:
+        t = pathlib.Path(d); (t / 'bin').mkdir(); (t / 'sys').mkdir()
+        keep = t / 'root/Library/NullMoth/legacyrm'; keep.mkdir(parents=True); (t / 'root/Library/LaunchDaemons').mkdir()
+        base = {'nmhybrid': '1', 'nvaccelfb': '0', 'nvrmfb_agdc_k5': '0', 'nvrmfb_agdc': '0', 'nvaccel_iop': '0', 'nvaccel_iop_ok_h4': frames}
+        base.update(sysctls or {})
+        for k, v in base.items():
+            if v is not None: (t / 'sys' / f'debug.{k}').write_text(v + '\n')
+        if no_screen: (t / 'no_screen').touch()
+        if dock: (t / 'dock').touch()
+        if logout: (t / 'logout').touch()
+        if tries is not None: (keep / 'desktop-tries').write_text(tries + '\n')
+        (t / 'user').write_text(user + '\n'); (t / 'ws').write_text('100\n')
+        kill = 'echo killed >> "$T/kills"; echo 200 > "$T/ws"' + ('; touch "$T/crash"' if crash else '') + ('; touch "$T/dock"' if login_at_kill else '')
+        tools = {'sysctl': SYSCTL, 'sleep': 'if [ -e "$T/logout" ]; then echo root > "$T/user"; [ -e "$T/dock" ] && mv "$T/dock" "$T/gone"; mv "$T/logout" "$T/out"; elif [ -e "$T/dock" ] || [ "$(cat "$T/user")" != root ]; then exec /bin/sleep 0.2; fi; [ -e "$T/crash" ] && echo $RANDOM$RANDOM > "$T/ws"; :', 'logger': ':', 'sync': ':', 'launchctl': ':',
+                 'stat': 'cat "$T/user"', 'killall': kill,
+                 'pgrep': 'case $2 in Dock) [ -e "$T/dock" ];; WindowServer) cat "$T/ws";; esac'}
+        for n, b in tools.items():
+            p = t / 'bin' / n; p.write_text('#!/bin/bash\n' + b + '\n'); p.chmod(0o755)
+        s = t / 's.sh'; s.write_text(SCRIPT.read_text().replace('PATH=/usr/bin:/bin:/usr/sbin:/sbin;', f'PATH={t}/bin:/usr/bin:/bin;', 1))
+        stays = (dock or user != 'root') and not logout
+        r = subprocess.run((['timeout', '2'] if stays else []) + ['bash', str(s), cmd], capture_output=True, text=True, timeout=20,
+                           env={**os.environ, 'T': str(t), 'NULLMOTH_DESKTOP_ROOT': str(t / 'root'), 'NULLMOTH_DESKTOP_WAIT': '3'})
+        rd = lambda p: p.read_text() if p.exists() else ''
+        return dict(rc='waiting' if r.returncode == 124 else r.returncode, out=r.stdout, kills=rd(t / 'kills').count('killed'), tries=rd(keep / 'desktop-tries').strip(), writes=rd(t / 'writes').split(),
+                    plist=(t / 'root/Library/LaunchDaemons/com.nullmoth.legacyrm-desktop.plist').exists())
+
+
+def arm(name, ok, r):
+    global fails
+    print(('ok   ' if ok else 'FAIL ') + name + ('' if ok else f'  {r}')); fails += not ok
+
+
+r = run(); arm('a good start restarts the login window once and clears the count', r['kills'] == 1 and r['tries'] == '0' and 'draws the desktop' in r['out'], r)
+want = ['debug.nvaccelfb=1', 'debug.nvaccelfb=4', 'debug.nvrmfb_agdc_k5=1', 'debug.nvrmfb_agdc=1', 'debug.nvaccel_iop=1']
+arm('the switches are written in order', r['writes'] == want, r)
+for how in (dict(user='someone'), dict(dock=True)):
+    r = run(**how); arm(f'logged in and staying ({how}): nothing is touched', r['rc'] == 'waiting' and r['kills'] == 0 and not r['writes'], r)
+    r = run(logout=True, **how); arm(f'logged in, then out ({how}): the card takes over once', r['kills'] == 1 and r['tries'] == '0', r)
+r = run(sysctls={'nmhybrid': None}); arm('no NVAccel: gives up without a change', r['kills'] == 0 and not r['writes'] and r['rc'] == 0, r)
+r = run(sysctls={'nmhybrid': '0'}); arm('nmhybrid off: gives up without a change', r['kills'] == 0 and not r['writes'], r)
+r = run(no_screen=True); arm('no screen taken: the login window is left alone', r['kills'] == 0, r)
+r = run(sysctls={'nvrmfb_agdc': None}); arm('no control object: the login window is left alone', r['kills'] == 0, r)
+r = run(sysctls={'nvaccel_iop': None}); arm('no display path: the login window is left alone', r['kills'] == 0, r)
+r = run(crash=True); arm('a login window that keeps restarting is counted', r['kills'] == 1 and r['tries'] == '1', r)
+r = run(tries='1', frames='0'); arm('no frames is counted too', r['kills'] == 1 and r['tries'] == '2', r)
+r = run(tries='2'); arm('after two failures it stays off', r['kills'] == 0 and not r['writes'] and r['tries'] == '2', r)
+r = run(tries='1', login_at_kill=True, frames='0'); arm('a login during the check counts as working', r['tries'] == '0', r)
+r = run(tries='junk'); arm('an unreadable count is taken as none', r['kills'] == 1, r)
+r = run(tries='2', cmd='retry'); arm('retry clears the count', r['tries'] == '0' and r['kills'] == 0, r)
+r = run(tries='2', cmd='install'); arm('install clears the count, writes the plist and restarts nothing', r['plist'] and r['tries'] == '0' and r['kills'] == 0, r)
+print(f'{fails} failed'); sys.exit(1 if fails else 0)
