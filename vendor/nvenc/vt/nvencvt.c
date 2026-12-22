@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -1134,6 +1135,10 @@ static void rename_encoders(const char *const ids[], const char *const names[], 
     LOG("rename: %d of %d encoder names set", done, n);
 }
 
+// Programs that take a hardware encoder or none. Registering while their first session is being created cannot leave them with
+// Apple's encoder for one session and ours for the next. Sunshine probes its encoders before it touches Metal.
+static bool hardware_only_client(const char *me) { return !strcasecmp(me, "sunshine"); }
+
 // registers the H.264 (avc1) and HEVC (hvc1) encoders; returns the H.264 registration's status
 __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
 {
@@ -1160,7 +1165,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
             if (getenv("NVENCVT_BT")) LOG("bt %d %s %s", i, di.dli_fname && strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : "?", di.dli_sname ? di.dli_sname : "?");
             if (di.dli_sname && strstr(di.dli_sname, "VTCompressionSessionCreate")) inCreate = true;
         }
-        if (inCreate && !getenv("NVENCVT_LATE")) {
+        if (inCreate && !getenv("NVENCVT_LATE") && !hardware_only_client(getprogname())) {
             LOG("loaded inside VTCompressionSessionCreate (%s): not registering the encoders", getprogname());
             extern OSStatus NVDecVT_Register(int rating);
             if (gpu != GPU_PASCAL) NVDecVT_Register(rating);
