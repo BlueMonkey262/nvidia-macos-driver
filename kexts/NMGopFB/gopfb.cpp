@@ -72,6 +72,7 @@ class NMGopFB : public IOFramebuffer {
     uint64_t fPhys = 0;
     uint32_t fWidth = 0, fHeight = 0, fRowBytes = 0;
     int fHyLevel = 0;
+    uint32_t fTiming[13] = {};   // nmgop_vm_timing, a virtual machine's display only; [0] is 0 when there is none
     // The firmware does not tell the panel's refresh rate and this driver does not read the display engine, so the
     // pacing timer runs at 60 Hz, as NVRMFB's fallback does.
     static constexpr uint64_t kFrameNs = 16666667ull;
@@ -112,6 +113,20 @@ public:
         if (mode != 1 || !info) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;      // no timing is known: the firmware's, which this driver never reads
+        if (fTiming[0]) {   // a virtual machine's display: without a timing macOS treats the screen as one of 0 Hz
+            info->flags = kIODetailedTimingValid;
+            IODetailedTimingInformationV2 &d = info->detailedInfo.v2;
+            d.__reservedA[0] = (UInt32)mode;   // detailedTimingModeID
+            d.signalConfig = kIODigitalSignal;
+            d.pixelClock = d.minPixelClock = d.maxPixelClock = fTiming[1];
+            d.horizontalActive = fTiming[2]; d.horizontalBlanking = fTiming[5] - fTiming[2];
+            d.horizontalSyncOffset = fTiming[3] - fTiming[2]; d.horizontalSyncPulseWidth = fTiming[4] - fTiming[3];
+            d.verticalActive = fTiming[6]; d.verticalBlanking = fTiming[9] - fTiming[6];
+            d.verticalSyncOffset = fTiming[7] - fTiming[6]; d.verticalSyncPulseWidth = fTiming[8] - fTiming[7];
+            d.horizontalSyncConfig = fTiming[11] ? kIOSyncPositivePolarity : 0;
+            d.verticalSyncConfig = fTiming[12] ? kIOSyncPositivePolarity : 0;
+            d.numLinks = 1;
+        }
         return kIOReturnSuccess;
     }
     IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override { return (mode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupported; }
@@ -243,8 +258,7 @@ bool NMGopFB::start(IOService *provider)
         // virtual machine's display is screen 0 of its own group; NVAccel knows it by its class and keeps it as head 4.
         setProperty("IOFBDependentID", 0x4E56524D00000005ull, 64);
         setProperty("IOFBDependentIndex", 0ull, 32);
-        uint32_t t[13];
-        OSData *d = nmgop_vm_timing(fWidth, fHeight, t) == 0 ? OSData::withBytes(t, sizeof t) : nullptr;
+        OSData *d = nmgop_vm_timing(fWidth, fHeight, fTiming) == 0 ? OSData::withBytes(fTiming, sizeof fTiming) : nullptr;
         if (d) { setProperty("NVRMTiming", d); d->release(); }
         else GFBLOG("no timing published for %ux%u: macOS will find no display pipe", fWidth, fHeight);
     } else {

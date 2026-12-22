@@ -110,12 +110,13 @@ static uint32_t gChanValve = 0;
 
 // Connection types, as the userland driver opens them: 0 = control node, 1 = device node.
 enum { kTypeCtl = 0, kTypeDev = 1 };
-enum { kMaxClients = 16, kMaxMaps = 512, kMaxHostMem = 256 };
+enum { kMaxClients = 16, kMaxMaps = 8192, kMaxHostMem = 2048 };
 // The connection, mapping and import tables are shared by every process. Without a reserve one ordinary process could
 // fill each of them and leave the window server unable to open a connection or map anything. Callers with uid >= 500
 // may use at most three quarters of each table, and one such process at most kConnsPerPid connections; system
 // accounts (root, _windowserver) may use all of it. The same split NVRM.kext's client table uses.
-enum { kConnSlots = 64, kConnsPerPid = 32 };
+// A process that uses Metal holds four connections, and a macOS 26 desktop has a dozen such processes before any app.
+enum { kConnSlots = 1024, kConnsPerPid = 32 };
 static inline bool userShareFull(unsigned used, unsigned total) { return used >= total - total / 4; }
 
 class NVRMLegacy;
@@ -252,9 +253,15 @@ public:
     NvU32 fGpuId = 0;            // the RM's id for fPci, once it has the GPU attached
     IOPCIDevice *fPci = nullptr;
     IOLock *fLock = nullptr;
-    NVRMLegacyClient *fConns[kConnSlots] = {};
-    MapRec fMaps[kMaxMaps] = {};
-    HostMem fHost[kMaxHostMem] = {};
+    struct Tables {              // too large to be part of the object; under fLock; kept until free()
+        NVRMLegacyClient *fConns[kConnSlots];
+        MapRec fMaps[kMaxMaps];
+        HostMem fHost[kMaxHostMem];
+    } *fT = nullptr;
+    void free(void) override {
+        if (fT) { IOFree(fT, sizeof *fT); fT = nullptr; }
+        IOService::free();
+    }
 
     // The accelerator's side: one RM client, device and address space of the bridge's own. fKLock may be taken with
     // fLock held (NV_ESC_RM_DUP_OBJECT), never the other way round.
@@ -357,7 +364,9 @@ bool NVRMLegacy::start(IOService *provider)
     if (!fPci) return false;
     fLock = IOLockAlloc();
     fKLock = IOLockAlloc();
-    if (!fLock || !fKLock) return false;
+    fT = (Tables *)IOMalloc(sizeof *fT);
+    if (!fLock || !fKLock || !fT) return false;
+    bzero(fT, sizeof *fT);
     if (!PE_parse_boot_argn("nvrmlchan", &gChanValve, sizeof gChanValve)) gChanValve = 0;
     if (gChanValve) LOG("nvrmlchan=%u: GPU channels for every account (%s)", gChanValve,
                         gChanValve == 1 ? "physical-mode copies denied" : "the RM's own channel privilege");
@@ -769,10 +778,10 @@ bool NVRMLegacyClient::start(IOService *provider)
     IOLockLock(fOwner->fLock);
     bool placed = false;
     unsigned used = 0, mine = 0;
-    for (NVRMLegacyClient *s : fOwner->fConns) if (s) { used++; if (s->fPid == fPid) mine++; }
+    for (NVRMLegacyClient *s : fOwner->fT->fConns) if (s) { used++; if (s->fPid == fPid) mine++; }
     const bool overUser = !fSystem && (userShareFull(used, kConnSlots) || mine >= kConnsPerPid);
     if (!overUser)
-        for (NVRMLegacyClient *&s : fOwner->fConns) if (!s) { s = this; placed = true; break; }
+        for (NVRMLegacyClient *&s : fOwner->fT->fConns) if (!s) { s = this; placed = true; break; }
     IOLockUnlock(fOwner->fLock);
     if (overUser) LOG("connection refused for pid %d: %u of %u in use, %u held by it (rest kept for system accounts)",
                       fPid, used, (unsigned)kConnSlots, mine);
@@ -782,7 +791,7 @@ bool NVRMLegacyClient::start(IOService *provider)
 
 void NVRMLegacyClient::releaseHostMem(NvU32 hClient, NvU32 hMemory)
 {
-    for (HostMem &h : fOwner->fHost) {
+    for (HostMem &h : fOwner->fT->fHost) {
         if (!h.md || h.hClient != hClient || (hMemory && h.hMemory != hMemory)) continue;
         if (h.map) h.map->release();
         h.md->complete(); h.md->release();
@@ -794,7 +803,7 @@ void NVRMLegacyClient::releaseHostMem(NvU32 hClient, NvU32 hMemory)
 // mapping of the pages is redirected away and unmapped first, then the RM's kernel mapping is released.
 void NVRMLegacyClient::releaseMaps(NvU32 hClient, NvU32 hMemory)
 {
-    for (MapRec &m : fOwner->fMaps) {
+    for (MapRec &m : fOwner->fT->fMaps) {
         if (!m.cookie || m.hClient != hClient || (hMemory && m.hMemory != hMemory)) continue;
         if (m.md) m.md->redirect(nullptr, true);
         if (m.umap) { m.umap->unmap(); m.umap->release(); }
@@ -817,7 +826,7 @@ IOReturn NVRMLegacyClient::clientClose(void)
             dropObjs(h, 0);
             h = 0;
         }
-        for (NVRMLegacyClient *&s : fOwner->fConns) if (s == this) s = nullptr;
+        for (NVRMLegacyClient *&s : fOwner->fT->fConns) if (s == this) s = nullptr;
         IOLockUnlock(fOwner->fLock);
     }
     terminate();
@@ -1081,7 +1090,7 @@ NV_STATUS NVRMLegacyClient::allocMemory(nv_ioctl_nvos02_parameters_with_fd *w)
     if (!ua || !len || len > (1ULL << 32) || (ua & PAGE_MASK)) return NV_ERR_INVALID_ARGUMENT;
     HostMem *slot = nullptr;
     unsigned usedHost = 0;
-    for (HostMem &h : fOwner->fHost) { if (h.md) usedHost++; else if (!slot) slot = &h; }
+    for (HostMem &h : fOwner->fT->fHost) { if (h.md) usedHost++; else if (!slot) slot = &h; }
     if (!fSystem && userShareFull(usedHost, kMaxHostMem)) return NV_ERR_INSUFFICIENT_RESOURCES;
     if (!slot || !hasRoom()) return NV_ERR_INSUFFICIENT_RESOURCES;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(ua, len, kIODirectionInOut, fTask);
@@ -1119,7 +1128,7 @@ NV_STATUS NVRMLegacyClient::mapMemory(nv_ioctl_nvos33_parameters_with_fd *w)
     if (!p->length || p->length > (1ULL << 32)) return NV_ERR_INVALID_ARGUMENT;
     MapRec *slot = nullptr;
     unsigned usedMaps = 0;
-    for (MapRec &m : fOwner->fMaps) { if (m.cookie) usedMaps++; else if (!slot) slot = &m; }
+    for (MapRec &m : fOwner->fT->fMaps) { if (m.cookie) usedMaps++; else if (!slot) slot = &m; }
     if (!fSystem && userShareFull(usedMaps, kMaxMaps)) return NV_ERR_INSUFFICIENT_RESOURCES;
     if (!slot) return NV_ERR_INSUFFICIENT_RESOURCES;
     void *kva = nullptr;
@@ -1168,7 +1177,7 @@ NV_STATUS NVRMLegacyClient::mapMemory(nv_ioctl_nvos33_parameters_with_fd *w)
 NV_STATUS NVRMLegacyClient::unmapMemory(NVOS34_PARAMETERS *p)
 {
     if (!ownsClient(p->hClient)) return NV_ERR_INVALID_CLIENT;
-    for (MapRec &m : fOwner->fMaps) {
+    for (MapRec &m : fOwner->fT->fMaps) {
         if (!m.cookie || m.cookie != (NvU64)p->pLinearAddress || m.hClient != p->hClient) continue;
         if (m.md) m.md->redirect(nullptr, true);
         if (m.umap) { m.umap->unmap(); m.umap->release(); }

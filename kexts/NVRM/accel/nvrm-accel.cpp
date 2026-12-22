@@ -1469,6 +1469,38 @@ static SInt64 gCntIop30, gCntIopHalf;       // frames written to a 30-bit scanou
 static SInt64 gCntIopL10r;                 // frames narrowed from 10-bit l10r (login window, lock screen)
 // hybrid laptops (nm_hybrid.h)
 static SInt64 gCntHyFrames, gCntHyWords, gCntHyWordsSkipped, gCntHyFlips, gCntHyImportFail, gCntHyOwned, gCntHyDma, gCntHyDmaTimeout, gCntHyP2p;
+// How evenly frames land on a copied-to screen: gaps between the ends of two copies, in fifths of a 60 Hz tick around the
+// marks that matter, and the longest gap and copy since the last read (debug.nmhybrid_pace).
+static const unsigned kPaceEdgeUs[] = { 8000, 14000, 16000, 17400, 19500, 25000, 35000, 100000 };
+enum { kPaceBins = sizeof kPaceEdgeUs / sizeof kPaceEdgeUs[0] + 1 };
+static SInt64 gPaceBin[kPaceBins];
+static volatile UInt32 gPaceMaxGapUs = 0, gPaceMaxCopyUs = 0;
+static uint64_t gPaceLast = 0;
+static void nvAccelPace(uint64_t t0, uint64_t t1)
+{
+    uint64_t gap = 0, copy = 0;
+    absolutetime_to_nanoseconds(t1 - t0, &copy); copy /= 1000;
+    if (copy > gPaceMaxCopyUs) gPaceMaxCopyUs = (UInt32)copy;
+    if (gPaceLast) {
+        absolutetime_to_nanoseconds(t1 - gPaceLast, &gap); gap /= 1000;
+        unsigned b = 0; while (b < kPaceBins - 1 && gap >= kPaceEdgeUs[b]) b++;
+        OSAddAtomic64(1, &gPaceBin[b]);
+        if (gap < 1000000 && gap > gPaceMaxGapUs) gPaceMaxGapUs = (UInt32)gap;
+    }
+    gPaceLast = t1;
+}
+static int nvaccelpace_sysctl SYSCTL_HANDLER_ARGS
+{
+    char b[256]; size_t n = 0;
+    for (unsigned i = 0; i < kPaceBins; i++)
+        n += (size_t)(i < kPaceBins - 1 ? snprintf(b + n, sizeof b - n, "<%u.%u:%lld ", kPaceEdgeUs[i] / 1000, kPaceEdgeUs[i] % 1000 / 100, (long long)gPaceBin[i])
+                               : snprintf(b + n, sizeof b - n, "more:%lld ", (long long)gPaceBin[i]));
+    snprintf(b + n, sizeof b - n, "maxgap_us:%u maxcopy_us:%u", (unsigned)gPaceMaxGapUs, (unsigned)gPaceMaxCopyUs);
+    if (req->oldptr) gPaceMaxGapUs = gPaceMaxCopyUs = 0;
+    return sysctl_handle_string(oidp, b, sizeof b, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nmhybrid_pace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, nvaccelpace_sysctl, "A",
+            "hybrid: gaps between copied frames in ms (count under each edge), then the longest gap and copy since the last read");
 #define NVIOP_LOG_MAX 40
 static unsigned gIopLogs = 0;
 #define NVIOPLOG(fmt, ...) do { if (gIopLogs < NVIOP_LOG_MAX) { gIopLogs++; ALOG("iop: " fmt, ##__VA_ARGS__); } } while (0)
@@ -1635,8 +1667,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         struct nmh_shadow *sh = nvAccelHybridShadow(head, w, h);
         nvAccelHybridHome(fb, head);
         struct nmh_stats st;
+        const uint64_t t0 = mach_absolute_time();
         if (nmh_present(sh, src, w, h, pitch, from10 ? 1 : 0, d, q.pitch, &st))
             NVIOP_FAIL(kIOReturnBadArgument, "hybrid: source %ux%u pitch %u cannot be presented to a scanout of pitch %u", w, h, pitch, q.pitch);
+        nvAccelPace(t0, mach_absolute_time());
         const SInt64 nf = OSAddAtomic64(1, &gCntHyFrames);
         OSAddAtomic64(st.words, &gCntHyWords);
         OSAddAtomic64((SInt64)(w < spr ? w : spr) * h - st.words, &gCntHyWordsSkipped);
@@ -1953,6 +1987,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nmflat_held);
     sysctl_register_oid(&sysctl__debug_nmhybrid_p2p); sysctl_register_oid(&sysctl__debug_nmhybrid_owned); sysctl_register_oid(&sysctl__debug_nmhybrid_dma); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_timeouts);
     sysctl_register_oid(&sysctl__debug_nmhybrid);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_pace);
     sysctl_register_oid(&sysctl__debug_nmhybrid_frames);        sysctl_register_oid(&sysctl__debug_nmhybrid_words);
     sysctl_register_oid(&sysctl__debug_nmhybrid_words_skipped); sysctl_register_oid(&sysctl__debug_nmhybrid_flips);
     sysctl_register_oid(&sysctl__debug_nmhybrid_import_fail);
