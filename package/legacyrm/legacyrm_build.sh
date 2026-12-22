@@ -40,6 +40,14 @@ for k in NVDAStartupWeb NVDAResmanWeb NVDAGM100HalWeb NVDAGP100HalWeb; do
   cp -R "$SRC/$k.kext" "$EX/" || fail "copy $k.kext"
 done
 cp -R "$BRIDGE" "$EX/NVRMLegacy.kext" || fail "copy the bridge"
+bytes_at() { xxd -s "$2" -l "$3" -p "$1" | tr -d '\n'; }
+while read -r k off was now; do   # the fixes for cards without a display: legacyrm_pins.sh
+  [ -n "$k" ] || continue
+  f=$EX/$k.kext/Contents/MacOS/$k; n=$((${#was} / 2))
+  [ ${#was} = ${#now} ] && [ "$(bytes_at "$f" "$off" $n)" = "$was" ] || fail "$k is not the expected build (at $off)"
+  printf %s "$now" | xxd -r -p | dd of="$f" bs=1 seek="$off" conv=notrunc 2>/dev/null
+  [ "$(bytes_at "$f" "$off" $n)" = "$now" ] || fail "could not fix $k (at $off)"
+done <<< "$LEGACYRM_FIXES"
 
 step "3. signing (ad hoc) and checksums"
 for k in "$EX"/*.kext; do codesign -s - -f "$k" >/dev/null 2>&1 && codesign -v "$k" >/dev/null 2>&1 || fail "sign $k"; done

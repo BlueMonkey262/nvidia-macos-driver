@@ -234,6 +234,9 @@ public:
                            IOUserClient **handler) override;
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
     bool askRm(bool say);
+    static void waitThread(void *self, wait_result_t);
+    void waitForRm();
+    bool fWaiting = false, fStopping = false;   // the thread start() leaves behind; under fLock
     NvU32 fGpuId = 0;            // the RM's id for fPci, once it has the GPU attached
     IOPCIDevice *fPci = nullptr;
     IOLock *fLock = nullptr;
@@ -276,15 +279,20 @@ bool NVRMLegacy::askRm(bool say)
     NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS ids;
     memset(&ids, 0xff, sizeof ids);
     st = NvRmControl(c, c, NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS, &ids, sizeof ids);
-    NvU32 found = 0; unsigned attached = 0;
+    NvU32 found = 0, only = 0; unsigned attached = 0;
     for (unsigned i = 0; st == NV_OK && i < NV0000_CTRL_GPU_MAX_ATTACHED_GPUS; i++) {
         if (ids.gpuIds[i] == NV0000_CTRL_GPU_INVALID_ID) break;
         attached++;
         NV0000_CTRL_GPU_GET_PCI_INFO_PARAMS pi = {};
         pi.gpuId = ids.gpuIds[i];
-        if (NvRmControl(c, c, NV0000_CTRL_CMD_GPU_GET_PCI_INFO, &pi, sizeof pi) == NV_OK
-            && pi.bus == fPci->getBusNumber() && pi.slot == fPci->getDeviceNumber()) found = pi.gpuId;
+        only = pi.gpuId;
+        const NV_STATUS sPci = NvRmControl(c, c, NV0000_CTRL_CMD_GPU_GET_PCI_INFO, &pi, sizeof pi);
+        if (sPci == NV_OK && pi.bus == fPci->getBusNumber() && pi.slot == fPci->getDeviceNumber()) found = pi.gpuId;
+        if (say) LOG("RM check: attached gpu id 0x%x at %x:%02x (status 0x%x); this card is at %x:%02x", pi.gpuId, pi.bus,
+                     pi.slot, sPci, fPci->getBusNumber(), fPci->getDeviceNumber());
     }
+    // The RM's address can differ from the one macOS gives. With one GPU attached there is nothing to tell apart.
+    if (!found && attached == 1) found = only;
     if (!found) {
         if (say) LOG("RM check: this GPU is not attached (status 0x%x, %u attached); NVIDIA's display driver has not "
                      "started it, or could not", st, attached);
@@ -334,33 +342,72 @@ bool NVRMLegacy::start(IOService *provider)
     if (!IOService::start(provider)) return false;
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
-    // The RM starts, and then attaches the GPU, when macOS opens NVIDIA's framebuffer (NVDA::enableController).
-    // NvRmIsInitialized turns true before the attach and stays true if that fails, so wait (bounded) for an answer
-    // about the card as well.
-    bool answers = false;
-    for (int i = 0; i < 60 && !(answers = NvRmIsInitialized() && askRm(false)); i++) IOSleep(500);
-    if (!NvRmIsInitialized()) { LOG("NVIDIA's RM did not come up in 30 s; not starting"); return false; }
     fLock = IOLockAlloc();
     fKLock = IOLockAlloc();
     if (!fLock || !fKLock) return false;
     if (!PE_parse_boot_argn("nvrmlchan", &gChanValve, sizeof gChanValve)) gChanValve = 0;
     if (gChanValve) LOG("nvrmlchan=%u: GPU channels for every account (%s)", gChanValve,
                         gChanValve == 1 ? "physical-mode copies denied" : "the RM's own channel privilege");
-    askRm(true);
-    if (!answers) LOG("NVIDIA's RM runs but does not report this GPU; Vulkan and Metal will find nothing until it does");
-    setProperty("RMAnswers", answers ? kOSBooleanTrue : kOSBooleanFalse);
     setName("NVRMLegacy");
+    setProperty("RMAnswers", kOSBooleanFalse);
+    // The RM starts, and then attaches the GPU, when the window server opens NVIDIA's framebuffer
+    // (NVDA::enableController). The window server waits for every driver's start() to return first, so waiting for the
+    // RM here would only delay it by as long as this waits. A thread waits instead.
+    thread_t t;
+    fWaiting = true;
+    retain();
+    if (kernel_thread_start(waitThread, this, &t) != KERN_SUCCESS) { fWaiting = false; release(); return false; }
+    thread_deallocate(t);
+    return true;
+}
+
+void NVRMLegacy::waitThread(void *self, wait_result_t)
+{
+    NVRMLegacy *me = (NVRMLegacy *)self;
+    me->waitForRm();
+    IOLockLock(me->fLock);
+    me->fWaiting = false;
+    IOLockWakeup(me->fLock, &me->fWaiting, false);
+    IOLockUnlock(me->fLock);
+    me->release();
+    thread_terminate(current_thread());
+}
+
+// NvRmIsInitialized turns true before the attach and stays true if that fails, so wait for an answer about the card too.
+void NVRMLegacy::waitForRm()
+{
+    for (unsigned i = 0; !(NvRmIsInitialized() && askRm(false)); i++) {
+        if (i == 240) {   // two minutes: say why once, and keep waiting
+            LOG("no answer about this GPU yet; Vulkan and Metal will find nothing until there is one");
+            if (NvRmIsInitialized()) askRm(true); else LOG("NVIDIA's RM has not started: no screen of this card was opened");
+        }
+        IOLockLock(fLock);
+        AbsoluteTime until;
+        clock_interval_to_deadline(500, kMillisecondScale, &until);
+        if (!fStopping) IOLockSleepDeadline(fLock, &fStopping, until, THREAD_UNINT);
+        const bool stop = fStopping;
+        IOLockUnlock(fLock);
+        if (stop) return;
+    }
+    askRm(true);
+    setProperty("RMAnswers", kOSBooleanTrue);
     registerService();
     // NVAccel waits for this before it starts on the card (the same handshake NVRM.kext gives it).
     fPci->setProperty("nvrm-claimed", kOSBooleanTrue);
     // NVAccel stops waiting after 30 s; offer it the card again now that it is claimed.
     fPci->registerService();
     LOG("ready on %04x:%04x", fPci->configRead16(kIOPCIConfigVendorID), fPci->configRead16(kIOPCIConfigDeviceID));
-    return true;
 }
 
 void NVRMLegacy::stop(IOService *provider)
 {
+    if (fLock) {
+        IOLockLock(fLock);
+        fStopping = true;
+        IOLockWakeup(fLock, &fStopping, false);
+        while (fWaiting) IOLockSleep(fLock, &fWaiting, THREAD_UNINT);
+        IOLockUnlock(fLock);
+    }
     if (fKClient) NvRmFree(fKClient, fKClient, fKClient);   // everything under it goes with it
     fKClient = fKSpace = 0;
     while (Grant *g = fGrants) { fGrants = g->next; IOFree(g, sizeof *g); }
