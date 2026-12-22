@@ -237,8 +237,16 @@ bool NMGopFB::start(IOService *provider)
     // Head 4 of the NVIDIA accelerator: WindowServer composites this panel on the NVIDIA card and the display pipe copies
     // each frame into the mapping. Set before IOFramebuffer::start: start() attaches the shared controller only when the
     // dependent ID already exists, and the power change registerPowerDriver() queues needs that controller.
-    setProperty("IOFBDependentID", 0x4E56524D00000001ull, 64);
-    setProperty("IOFBDependentIndex", 4ull, 32);
+    if (nmgop_is_vm_display(pci->configRead16(kIOPCIConfigVendorID), pci->configRead16(kIOPCIConfigDeviceID))) {
+        // Beside a card with no screen there is no head 0, and IOGraphicsFamily uses the group's screen 0 without a check
+        // when WindowServer marks the last one inactive (IOFramebuffer::extGetAttribute, 'wsup': a panic, seen on a Tesla P100). So a
+        // virtual machine's display is screen 0 of its own group; NVAccel knows it by its class and keeps it as head 4.
+        setProperty("IOFBDependentID", 0x4E56524D00000005ull, 64);
+        setProperty("IOFBDependentIndex", 0ull, 32);
+    } else {
+        setProperty("IOFBDependentID", 0x4E56524D00000001ull, 64);
+        setProperty("IOFBDependentIndex", 4ull, 32);
+    }
     if (!IOFramebuffer::start(provider)) { OSSafeReleaseNULL(fSurfMap); return false; }
     GFBLOG("hybrid: provider NMGopFB %ux%u pitch %u level %d (CPU-mapped scanout, no VRAM)", fWidth, fHeight, fRowBytes, fHyLevel);
     setProperty("NMGopFBHybridLevel", (unsigned long long)fHyLevel, 32);

@@ -33,10 +33,14 @@ arm("it never writes the display engine, the PCI config space or any BAR registe
     not re.search(r"configWrite|ioWrite|\bwr\(|\*\s*\(volatile uint32_t \*\)\s*\(f?[Rr]egs", src) and "mapDeviceMemoryWithRegister" not in src)
 arm("it publishes head 4 of the NVIDIA accelerator like NMIntelFB",
     'setProperty("IOFBDependentID", 0x4E56524D00000001ull, 64)' in src and 'setProperty("IOFBDependentIndex", 4ull, 32)' in src)
+arm("a virtual display is screen 0 of its own group (a group without a screen 0 panics), and NVAccel still keeps it as head 4",
+    re.search(r'nmgop_is_vm_display\(.*?0x4E56524D00000005ull, 64\);\s*setProperty\("IOFBDependentIndex", 0ull, 32\);\s*\} else \{', src, re.S) is not None
+    and 'if (newService->metaCast("NMGopFB")) idx = 4;' in accel)
 arm("scan-out is answered with a CPU mapping and no VRAM address", "r->phys = 0; r->actualSize = 0;" in src and "NVRM_VRAM_FN_SCANOUT" in src)
 arm("import is refused with a reason (the accelerator copies) and going home is always honoured",
     "q->result = NMH_E_PROVIDER;" in src and "q->op == NMH_OP_HOME" in src)
-arm("only AMD display-class devices are matched by the personality", "0x00001002&amp;0x0000ffff" in plist and "0x00008086" not in plist and "0x000010de" not in plist.lower())
+arm("only AMD display-class devices and the two virtual displays are matched by the personalities",
+    re.findall(r"<key>IOPCIMatch</key><string>([^<]*)", plist) == ["0x00001002&amp;0x0000ffff", "0x040515ad 0x11111234"] and "0x00008086" not in plist and "0x000010de" not in plist.lower())
 arm("it supports macOS 15 and 26 only", "version_major != 24 && version_major != 25" in src and "-mmacosx-version-min" in build)
 arm("the MIT notice and the link to PrimeBridge are in the file header",
     "https://github.com/myvoow/PrimeBridge" in src and "MIT License, Copyright (c) 2026 myvoow" in src and "MIT License, Copyright (c) 2026 myvoow" in hdr)
@@ -44,6 +48,8 @@ arm("the logic header is plain C (no kernel headers)", "#include <IOKit" not in 
 arm("the accelerator counts NMGopFB as a head of its own only with the switch on (never when it is off)",
     'if (gNmHybrid && s->metaCast("NMGopFB")) break;' in accel and "if (gNmHybrid) if (OSDictionary *gm = serviceMatching(\"NMGopFB\"))" in accel
     and 'strcmp(owner, "NMGopFB") == 0))) {' in accel)
+arm("the accelerator reads nmhybrid before it decides whether to watch for NMGopFB",
+    0 <= accel.find("nvaccelInstallSysctl();   // reads nmhybrid") < accel.find('serviceMatching("NMGopFB")'))
 arm("NMIntelFB is untouched", "NMGopFB" not in ifb)
 arm("NMIntelFB still declines unless the switch is on", re.search(r"nmh_level_parse\(present, lv\);\s*if \(!fHyLevel\) return nullptr;", ifb) is not None)
 print(f"{len(fails)} failed")

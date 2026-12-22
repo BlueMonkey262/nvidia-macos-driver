@@ -11,7 +11,8 @@
  * NMGopFB decisions in plain C with no kernel headers, so tools/test_gopfb.c runs the same code on the host.
  *
  *  1. which panel driver takes a GPU (nmgop_select): NMIntelFB for the Intel display versions it knows, NMGopFB for
- *     the AMD integrated and RDNA 3/4 GPUs macOS has no driver for, nobody for anything else;
+ *     the AMD integrated and RDNA 3/4 GPUs macOS has no driver for and for a virtual machine's display, nobody for
+ *     anything else;
  *  2. whether the framebuffer the firmware left behind may be written (nmgop_geometry): 32 bits per pixel, a sane
  *     pitch, and wholly inside one of the GPU's memory BARs. Anything else is refused and the firmware keeps the screen.
  */
@@ -48,6 +49,14 @@ static inline int nmgop_amd_has_no_apple_driver(uint16_t dev)
     return 0;
 }
 
+/* The display a hypervisor gives a virtual machine, kept beside a passed-through card that has no outputs (Tesla) or no
+ * monitor. macOS has only its firmware framebuffer for these. */
+static inline int nmgop_is_vm_display(uint16_t vendor, uint16_t dev)
+{
+    return (vendor == 0x15ADu && dev == 0x0405u)    /* VMware SVGA II; QEMU -vga vmware */
+        || (vendor == 0x1234u && dev == 0x1111u);   /* QEMU standard VGA */
+}
+
 /* intel_display_version: the display version NMIntelFB knows for this device ID (12 to 20), or 0.
  * nmxgpu_present: the AMD / Intel test driver (NMXGPU) is loaded and owns the GPU, so no second driver may touch it.
  * override_dev: boot-arg nmgopid=0xVVVVDDDD, a tester naming a GPU this table does not know; 0 = none. */
@@ -57,6 +66,7 @@ static inline int nmgop_select(uint16_t vendor, uint16_t dev, unsigned intel_dis
     if (nmxgpu_present) return NMGOP_DECLINE;
     if (vendor == NMGOP_VENDOR_INTEL && intel_display_version >= 12 && intel_display_version <= 20) return NMGOP_USE_INTELFB;
     if (vendor == NMGOP_VENDOR_AMD && nmgop_amd_has_no_apple_driver(dev)) return NMGOP_USE_GOPFB;
+    if (nmgop_is_vm_display(vendor, dev)) return NMGOP_USE_GOPFB;
     if (override_dev && (override_dev >> 16) == vendor && (override_dev & 0xFFFFu) == dev && vendor != 0x10DEu)
         return NMGOP_USE_GOPFB;
     return NMGOP_DECLINE;

@@ -29,6 +29,9 @@ int main(void)
         nmgop_select(0x1002, 0x67EF, 0, 0, 0) == NMGOP_DECLINE && nmgop_select(0x1002, 0x687F, 0, 0, 0) == NMGOP_DECLINE &&
         nmgop_select(0x1002, 0x73BF, 0, 0, 0) == NMGOP_DECLINE && nmgop_select(0x1002, 0x15DD, 0, 0, 0) == NMGOP_DECLINE &&
         nmgop_select(0x8086, 0x3E9B, 0, 0, 0) == NMGOP_DECLINE);
+    ARM("a virtual machine's display (VMware SVGA II, QEMU standard VGA) takes NMGopFB, other devices of those vendors do not",
+        nmgop_select(0x15AD, 0x0405, 0, 0, 0) == NMGOP_USE_GOPFB && nmgop_select(0x1234, 0x1111, 0, 0, 0) == NMGOP_USE_GOPFB &&
+        nmgop_select(0x15AD, 0x07A0, 0, 0, 0) == NMGOP_DECLINE && nmgop_select(0x1234, 0x11E8, 0, 0, 0) == NMGOP_DECLINE);
     ARM("an NVIDIA GPU is never taken, even by the override", nmgop_select(0x10DE, 0x2684, 0, 0, 0x10DE2684) == NMGOP_DECLINE);
     ARM("an unknown Intel or AMD ID is declined unless the tester names it", nmgop_select(0x1002, 0x9999, 0, 0, 0) == NMGOP_DECLINE &&
         nmgop_select(0x1002, 0x9999, 0, 0, 0x10029999) == NMGOP_USE_GOPFB && nmgop_select(0x1002, 0x9999, 0, 0, 0x10029998) == NMGOP_DECLINE);

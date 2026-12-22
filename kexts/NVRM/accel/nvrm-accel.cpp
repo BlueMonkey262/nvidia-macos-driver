@@ -408,6 +408,7 @@ public:
         unsigned idx = 0;
         OSNumber *num = OSDynamicCast(OSNumber, newService->getProperty("IOFBDependentIndex"));
         if (num) idx = num->unsigned32BitValue();
+        if (newService->metaCast("NMGopFB")) idx = 4;   // a virtual machine's display is screen 0 of its own group
         const char *what = "kept";
         if (idx >= kNvMaxFB) what = "OUT OF RANGE -- this head will get no pipe";
         else {
@@ -551,7 +552,7 @@ public:
         NVAccel *me = (NVAccel *)p0;
         if (!me || me != gAccel) return;
         if (me->fRegLock) IOLockLock(me->fRegLock);
-        const char *why = me->fFB ? "a display head published" : !me->fMetalPlugin ? "no plugin name to restore"
+        const char *why = me->fFB ? "a display head published" : me->copyScreen() ? "frames are copied to another device's screen" : !me->fMetalPlugin ? "no plugin name to restore"
                         : me->getProperty("MetalPluginName") ? "the plugin name is already back" : nullptr;
         me->fHeadlessWaited += kHeadlessPollSec;
         if (why) {
@@ -687,7 +688,7 @@ public:
     // this is a switch for after login and lasts until the next restart. WindowServer must not be restarted meanwhile.
     void offerToAppsOnly() {
         if (fRegLock) IOLockLock(fRegLock);
-        const bool can = !fFB && fMetalPlugin && !getProperty("MetalPluginName");
+        const bool can = !fFB && !copyScreen() && fMetalPlugin && !getProperty("MetalPluginName");
         if (can) {
             setProperty("MetalPluginName", fMetalPlugin);
             setProperty("NVAccelHeadless", kOSBooleanTrue);
@@ -695,7 +696,7 @@ public:
         }
         if (fRegLock) IOLockUnlock(fRegLock);
         ALOG("sysctl debug.nvaccelfb=5: %s", can ? "MetalPluginName restored WITHOUT arming, for apps started from now on"
-             : fFB ? "this card has a display head; use 1 or 3" : "nothing to restore");
+             : fFB || copyScreen() ? "this card has a screen; use 1 or 3" : "nothing to restore");
     }
     void onCountGrewLocked() {
         deliverModeChange();
@@ -719,7 +720,8 @@ public:
     }
     bool registerFramebufferLocked(int how) {
         if (!fDM) { ALOG("registerFramebuffer(%d): no display machine", how); return false; }
-        if (!fFB) { ALOG("registerFramebuffer(%d): no framebuffer has published yet", how); return false; }
+        if (copyScreen()) gNvIgpu = 1;   // head 4 is the only screen: nothing below it to wait for
+        else if (!fFB) { ALOG("registerFramebuffer(%d): no framebuffer has published yet", how); return false; }
         unsigned before = fDM->getFramebufferCount();
         ALOG("registerFramebuffer(%d): framebuffer count before = %u", how, before);
         if (how == 2) {
@@ -734,6 +736,12 @@ public:
         return false;
     }
     const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
+    // The one screen of a card with no display of its own on NVIDIA's own resource manager (NVRMLegacy): another device's
+    // framebuffer that takes copied frames (NMGopFB, head 4, nmhybrid set). No head 0 will ever publish there.
+    IOService *copyScreen() {
+        if (fFB || !gNmHybrid || !fFBs[4] || !fFBs[4]->metaCast("NMGopFB")) return nullptr;
+        return vramSource() ? fFBs[4] : nullptr;
+    }
     // Who hands out video memory: the NVIDIA framebuffer, or NVRMLegacy on cards whose framebuffer is NVIDIA's own.
     IOService *vramSource() {
         if (fFB) return fFB;
@@ -950,6 +958,7 @@ public:
             OSDictionary *fbm = serviceMatching("NVRMNVDAFramebuffer");
 #endif
             if (fbm) {
+                nvaccelInstallSysctl();   // reads nmhybrid, which the NMGopFB watch below depends on
                 fFBNote = addMatchingNotification(gIOFirstPublishNotification, fbm, &NVAccel::fbPublished, this, nullptr, 0);
                 fbm->release();
                 ALOG("watching for NVRMFramebuffer to publish -> notifier %p", fFBNote);
@@ -964,7 +973,6 @@ public:
                     gm->release();
                     ALOG("watching for a firmware-framebuffer panel (NMGopFB) -> notifier %p", fGopNote);
                 }
-                nvaccelInstallSysctl();
                 if (getProperty("MetalPluginName")) {
                     OSObject *mp = getProperty("MetalPluginName"); if (mp) mp->retain();
                     fMetalPlugin = mp;
