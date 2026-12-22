@@ -229,6 +229,7 @@ public:
         return 0;
     }
     IOReturn esc(uint32_t cmd, void *data, uint32_t size);
+    IOReturn surface(uint32_t cmd, struct NVRMSurfShareEsc *p);
     NV_STATUS control(NVOS54_PARAMETERS *p, void *userParams);
     NV_STATUS alloc(NVOS21_PARAMETERS *p);
     NV_STATUS allocMemory(nv_ioctl_nvos02_parameters_with_fd *p);
@@ -1195,8 +1196,34 @@ IOReturn NVRMLegacyClient::clientMemoryForType(UInt32, IOOptionBits *, IOMemoryD
 // ---------------------------------------------------------------------------------------------------------------
 // Escape dispatch
 
+// A surface's video memory for the caller's RM client, or the mark that it was just drawn into: NVAccel answers both.
+// Without fLock: NVAccel takes the accelerator family's lock, and its holders call back into this kext.
+IOReturn NVRMLegacyClient::surface(uint32_t cmd, struct NVRMSurfShareEsc *p)
+{
+    p->status = NVRM_SS_OFF;
+    if (cmd == NVRM_ESC_SURF_VRAM) {   // the grant goes to a client this connection made itself, never to another's
+        IOLockLock(fOwner->fLock);
+        const bool own = ownsClient(p->hClient);
+        IOLockUnlock(fOwner->fLock);
+        if (!own) { p->hSrcClient = p->hSrcMemory = 0; return kIOReturnSuccess; }
+    } else if (!(p->plane & NVRM_SS_PLANE_GPU_MARK)) {
+        // "newest in video memory" makes every CPU reader and the display wait for surfPageoff, which reads through
+        // BAR1 and is slower than the plugin's own copy; refused until that copy runs on the copy engine.
+        return kIOReturnSuccess;
+    }
+    OSDictionary *m = IOService::serviceMatching("NVAccel");
+    IOService *accel = m ? IOService::copyMatchingService(m) : nullptr;
+    if (m) m->release();
+    const OSSymbol *fn = accel ? OSSymbol::withCStringNoCopy(NVACCEL_SS_FN) : nullptr;
+    if (fn) { accel->callPlatformFunction(fn, false, p, (void *)fTask, (void *)(uintptr_t)cmd, nullptr); fn->release(); }
+    if (accel) accel->release();
+    return kIOReturnSuccess;
+}
+
 IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
 {
+    if (cmd == NVRM_ESC_SURF_VRAM || cmd == NVRM_ESC_SURF_DIRTY)
+        return size == sizeof(struct NVRMSurfShareEsc) ? surface(cmd, (struct NVRMSurfShareEsc *)data) : kIOReturnBadArgument;
     IOLockLock(fOwner->fLock);
     IOReturn r = kIOReturnSuccess;
     switch (cmd) {
