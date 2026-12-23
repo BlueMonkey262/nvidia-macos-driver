@@ -720,7 +720,7 @@ public:
     }
     bool registerFramebufferLocked(int how) {
         if (!fDM) { ALOG("registerFramebuffer(%d): no display machine", how); return false; }
-        if (copyScreen()) gNvIgpu = 1;   // head 4 is the only screen: nothing below it to wait for
+        if (copyScreen()) { gNvIgpu = 1; nameCopyScreen(); }   // head 4 is the only screen: nothing below it to wait for
         else if (!fFB) { ALOG("registerFramebuffer(%d): no framebuffer has published yet", how); return false; }
         unsigned before = fDM->getFramebufferCount();
         ALOG("registerFramebuffer(%d): framebuffer count before = %u", how, before);
@@ -736,6 +736,14 @@ public:
         return false;
     }
     const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
+    // About This Mac names the device that owns the screen. A virtual machine's display has no name and shows up as "Display 16 MB",
+    // though this card draws every picture on it: it gets the card's name and memory. System Information still lists both devices.
+    void nameCopyScreen() {
+        IOService *fb = copyScreen(), *to = fb ? fb->getProvider() : nullptr, *from = getProvider();
+        if (!to || !from || to == from || to->getProperty("model")) return;
+        static const char *const keys[] = { "model", "VRAM,totalsize", "VRAM,totalMB" };
+        for (const char *k : keys) if (OSObject *v = from->copyProperty(k)) { to->setProperty(k, v); v->release(); }
+    }
     // The one screen of a card with no display of its own on NVIDIA's own resource manager (NVRMLegacy): another device's
     // framebuffer that takes copied frames (NMGopFB, head 4, nmhybrid set). No head 0 will ever publish there.
     IOService *copyScreen() {

@@ -72,11 +72,11 @@ int main(void)
         nmgop_geometry(0x490000000ull, 20000, 1080, 80000, 32, BARS, 3, &g) == NMGOP_E_SIZE);
     {   uint32_t t[13]; int ok = 1;
         const uint32_t sizes[][2] = { {640, 480}, {1280, 800}, {1920, 1080}, {3840, 2160} };
-        for (unsigned i = 0; i < 4; i++)
-            ok &= nmgop_vm_timing(sizes[i][0], sizes[i][1], t) == 0 && nvk5_timing_bad(t, sizeof t) == 0 && t[2] == sizes[i][0] && t[6] == sizes[i][1]
-                  && t[1] == (uint64_t)t[5] * t[9] * 60;
-        ARM("a virtual machine display's timing is one NVRMAGDC accepts, at 60 Hz", ok);
-        ARM("a size with no timing is refused", nmgop_vm_timing(0, 800, t) && nmgop_vm_timing(16384, 16384, t)); }
+        for (uint32_t hz = 60; hz <= 120; hz += 60) for (unsigned i = 0; i < 4; i++)
+            ok &= nmgop_vm_timing(sizes[i][0], sizes[i][1], hz, t) == 0 && nvk5_timing_bad(t, sizeof t) == 0 && t[2] == sizes[i][0] && t[6] == sizes[i][1]
+                  && t[1] == (uint64_t)t[5] * t[9] * hz && t[10] == hz * 1000;
+        ARM("a virtual machine display's timing is one NVRMAGDC accepts, at 60 and 120 Hz", ok);
+        ARM("a size with no timing is refused", nmgop_vm_timing(0, 800, 60, t) && nmgop_vm_timing(16384, 16384, 60, t) && nmgop_vm_timing(1920, 1080, 0, t) && nmgop_vm_timing(1920, 1080, 500, t)); }
     {   /* display modes of a virtual machine's display */
         struct nmgop_mode m[NMGOP_MAX_MODES];
         unsigned n = nmgop_vm_modes(1280, 800, 16u << 20, m), big = 0, twice = 0, odd = 0;

@@ -34,7 +34,7 @@ arm("it never writes the display engine, the PCI config space or any BAR registe
 arm("it publishes head 4 of the NVIDIA accelerator like NMIntelFB",
     'setProperty("IOFBDependentID", 0x4E56524D00000001ull, 64)' in src and 'setProperty("IOFBDependentIndex", 4ull, 32)' in src)
 arm("a virtual display is screen 0 of its own group (a group without a screen 0 panics), and NVAccel still keeps it as head 4",
-    re.search(r'nmgop_is_vm_display\(.*?0x4E56524D00000005ull, 64\);\s*setProperty\("IOFBDependentIndex", 0ull, 32\);\s*publishTiming\(\);\s*\} else \{', src, re.S) is not None
+    re.search(r'nmgop_is_vm_display\(.*?0x4E56524D00000005ull, 64\);\s*setProperty\("IOFBDependentIndex", 0ull, 32\);[^{}]*?publishTiming\(\);\s*\} else \{', src, re.S) is not None
     and re.search(r'void NMGopFB::publishTiming\(\)\s*\{[^}]*setProperty\("NVRMTiming", d\);', src) is not None
     and 'if (newService->metaCast("NMGopFB")) idx = 4;' in accel)
 arm("a copied-to screen's pipe gets a stand-in buffer (macOS refuses every frame of a pipe without memory), other panels do not",
@@ -50,7 +50,7 @@ arm("the MIT notice and the link to PrimeBridge are in the file header",
 arm("the logic header is plain C (no kernel headers)", "#include <IOKit" not in hdr and "#include <stdint.h>" in hdr)
 arm("the accelerator counts NMGopFB as a head of its own only with the switch on (never when it is off)",
     'if (gNmHybrid && s->metaCast("NMGopFB")) break;' in accel and "if (gNmHybrid) if (OSDictionary *gm = serviceMatching(\"NMGopFB\"))" in accel
-    and 'strcmp(owner, "NMGopFB") == 0))) {' in accel)
+    and 'strcmp(owner, "NMGopFB") == 0 || strcmp(owner, "NMGopNVDAFB") == 0))) {' in accel)
 arm("the accelerator reads nmhybrid before it decides whether to watch for NMGopFB",
     0 <= accel.find("nvaccelInstallSysctl();   // reads nmhybrid") < accel.find('serviceMatching("NMGopFB")'))
 arm("NMIntelFB is untouched", "NMGopFB" not in ifb)

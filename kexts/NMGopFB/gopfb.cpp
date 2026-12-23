@@ -75,8 +75,10 @@ class NMGopFB : public IOFramebuffer {
     int fHyLevel = 0;
     uint32_t fTiming[13] = {};   // nmgop_vm_timing, a virtual machine's display only; [0] is 0 when there is none
     // The firmware does not tell the panel's refresh rate and this driver does not read the display engine, so the
-    // pacing timer runs at 60 Hz, as NVRMFB's fallback does.
-    static constexpr uint64_t kFrameNs = 16666667ull;
+    // pacing timer runs at 60 Hz, as NVRMFB's fallback does. A virtual machine's display has no panel, only this timer, so it
+    // can have another rate: NMRefreshHz in the personality, or the boot-arg nmgophz, which goes first.
+    uint32_t fHz = 60;
+    uint64_t frameNs() const { return (1000000000ull + fHz / 2) / fHz; }
 
     // IOFramebuffer publishes the moment its handler ran as the time of the refresh, and WindowServer and the display links
     // compute the next one from it. This timer runs up to a few milliseconds late; a time that late made display links
@@ -85,7 +87,7 @@ class NMGopFB : public IOFramebuffer {
         NMGopFB *me = (NMGopFB *)p0;
         if (me->fStopping) return;
         if (me->fVbl.proc) me->fVbl.proc(me->fVbl.target, me->fVbl.ref);
-        uint64_t period; nanoseconds_to_absolutetime(kFrameNs, &period);
+        uint64_t period; nanoseconds_to_absolutetime(me->frameNs(), &period);
         const uint64_t now = mach_absolute_time();
         uint64_t due = me->fVblNext;
         if (now > due) due += (now - due) / period * period;   // refreshes missed altogether: the latest one, on the same grid
@@ -96,8 +98,8 @@ class NMGopFB : public IOFramebuffer {
     }
     void armVbl() {
         fVblTimer = thread_call_allocate(vblFire, this);
-        if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(kFrameNs / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
-        GFBLOG("vbl timer %s", fVblTimer ? "armed (60 Hz)" : "ALLOCATE FAILED");
+        if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(frameNs() / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
+        GFBLOG("vbl timer %s (%u Hz)", fVblTimer ? "armed" : "ALLOCATE FAILED", fHz);
     }
     bool adoptFirmwareFramebuffer(IOPCIDevice *pci);
     // A virtual machine's display can change its mode; everything else keeps the firmware's. Mode n is fModes[n - 1].
@@ -130,7 +132,7 @@ public:
         if (mode < 1 || (unsigned)mode > fModeCount || !info) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
         uint32_t t[13] = {};
-        if (fTiming[0] && nmgop_vm_timing(fModes[mode - 1].w, fModes[mode - 1].h, t)) t[0] = 0;
+        if (fTiming[0] && nmgop_vm_timing(fModes[mode - 1].w, fModes[mode - 1].h, fHz, t)) t[0] = 0;
         info->appleTimingID = kIOTimingIDInvalid;      // no timing is known: the firmware's, which this driver never reads
         if (t[0]) {   // a virtual machine's display: without a timing macOS treats the screen as one of 0 Hz
             info->flags = kIODetailedTimingValid;
@@ -306,7 +308,7 @@ bool NMGopFB::setMode(unsigned mode)
 
 void NMGopFB::publishTiming()
 {
-    OSData *d = nmgop_vm_timing(fWidth, fHeight, fTiming) == 0 ? OSData::withBytes(fTiming, sizeof fTiming) : nullptr;
+    OSData *d = nmgop_vm_timing(fWidth, fHeight, fHz, fTiming) == 0 ? OSData::withBytes(fTiming, sizeof fTiming) : nullptr;
     if (d) { setProperty("NVRMTiming", d); d->release(); }
     else GFBLOG("no timing published for %ux%u: macOS will find no display pipe", fWidth, fHeight);
 }
@@ -326,6 +328,9 @@ bool NMGopFB::start(IOService *provider)
         // virtual machine's display is screen 0 of its own group; NVAccel knows it by its class and keeps it as head 4.
         setProperty("IOFBDependentID", 0x4E56524D00000005ull, 64);
         setProperty("IOFBDependentIndex", 0ull, 32);
+        uint32_t hz = 0; if (OSNumber *n = OSDynamicCast(OSNumber, getProperty("NMRefreshHz"))) hz = n->unsigned32BitValue();
+        PE_parse_boot_argn("nmgophz", &hz, sizeof hz);
+        if (hz >= NMGOP_HZ_MIN && hz <= NMGOP_HZ_MAX) fHz = hz;
         publishTiming();
     } else {
         setProperty("IOFBDependentID", 0x4E56524D00000001ull, 64);
@@ -360,7 +365,7 @@ IOReturn NMGopFB::getInformationForDisplayMode(IODisplayModeID mode, IODisplayMo
     if (mode < 1 || (unsigned)mode > fModeCount || !info) return kIOReturnBadArgument;
     bzero(info, sizeof(*info));
     info->maxDepthIndex = 0; info->nominalWidth = fModes[mode - 1].w; info->nominalHeight = fModes[mode - 1].h;
-    info->refreshRate = 60 << 16; info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
+    info->refreshRate = fHz << 16; info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
     return kIOReturnSuccess;
 }
 

@@ -35,6 +35,8 @@ bash "$SRC/../../build/warn_ceiling.sh" nmgopfb-link "$(grep -c 'warning' "$OUT/
 cp "$SRC/Info.plist" "$K/Contents/Info.plist"
 # NM_VM_CLASS=NMGopNVDAFB: for a virtual machine whose NVIDIA card has no framebuffers (see gopfb.cpp)
 [ -z "${NM_VM_CLASS:-}" ] || /usr/libexec/PlistBuddy -c "Set :IOKitPersonalities:NMGopFB-VM:IOClass $NM_VM_CLASS" "$K/Contents/Info.plist" || exit 1
+# NM_VM_HZ=120: how often that display refreshes (60 when not given)
+[ -z "${NM_VM_HZ:-}" ] || /usr/libexec/PlistBuddy -c "Add :IOKitPersonalities:NMGopFB-VM:NMRefreshHz integer $NM_VM_HZ" "$K/Contents/Info.plist" || exit 1
 echo "$(shasum -a 256 "$K/Contents/MacOS/$NAME" | cut -c1-16)  $(stat -f %z "$K/Contents/MacOS/$NAME") B"
 echo "kmod_info:    $(nm "$K/Contents/MacOS/$NAME" | grep -c "_kmod_info")"
 echo "metaclasses:  $(nm "$K/Contents/MacOS/$NAME" | grep -c "gMetaClass")"

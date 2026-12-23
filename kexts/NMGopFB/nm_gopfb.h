@@ -133,18 +133,20 @@ static inline int nmgop_geometry(uint64_t base_raw, uint64_t width, uint64_t hei
 }
 
 /* Timing of a virtual machine's display, in the words NVRMAGDC reads (NVRMTiming, nvrm-agdc-k5.h). Such a display has no
- * real timing, but macOS builds its display pipe from one, so this is a plain 60 Hz raster with reduced blanking.
+ * real timing, but macOS builds its display pipe from one, so this is a plain raster of hz pictures a second with reduced blanking.
  * Returns 0, or 1 when the size cannot be described. */
-static inline int nmgop_vm_timing(uint32_t w, uint32_t h, uint32_t t[13])
+#define NMGOP_HZ_MIN 30u
+#define NMGOP_HZ_MAX 240u
+static inline int nmgop_vm_timing(uint32_t w, uint32_t h, uint32_t hz, uint32_t t[13])
 {
-    if (!w || !h || w > 16384 || h > 16384) return 1;
+    if (!w || !h || w > 16384 || h > 16384 || hz < NMGOP_HZ_MIN || hz > NMGOP_HZ_MAX) return 1;
     const uint32_t htot = w + 160, vtot = h + 40;
-    const uint64_t clock = (uint64_t)htot * vtot * 60u;
+    const uint64_t clock = (uint64_t)htot * vtot * hz;
     if (clock > 0xFFFFFFFFull) return 1;
     t[0] = 0x4b350001u; t[1] = (uint32_t)clock;
     t[2] = w; t[3] = w + 48; t[4] = w + 80; t[5] = htot;
     t[6] = h; t[7] = h + 3;  t[8] = h + 9;  t[9] = vtot;
-    t[10] = 60000u; t[11] = 1; t[12] = 0;
+    t[10] = hz * 1000u; t[11] = 1; t[12] = 0;
     return 0;
 }
 
