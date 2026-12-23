@@ -581,4 +581,6 @@ int nvmtl_vk_surface_vram(uint32_t surfaceID, uint32_t plane, size_t need, nvk_b
 int nvmtl_vk_surface_dirty(uint32_t surfaceID, uint32_t plane);
 int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane);
 uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending);
+/* nvrm_app_surf.h: a request about a surface a program draws; the answer, or an error that nvas_is_answer refuses */
+uint32_t nvmtl_vk_app_surface(uint32_t surfaceID, uint32_t request);
 int nvmtl_vk_accel_surface_wait(void);

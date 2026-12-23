@@ -39,6 +39,7 @@
 #include "nvmtl_claims.h"
 #include "nvmtl_gpu_policy.h"
 #include "nvmtl_card_select.h"
+#include "nvrm_app_surf.h"
 extern uint64_t nvmtl_card_registry_id;   // nvmtl_vk.c
 // The application profile matched for this process (nvmtl_app_profile.h), or NULL. Set once by nvmtl_conf_settle
 // (NVMTLObjects.m), which reads nvrm610.conf and applies the profile before any knob is read.
@@ -1519,12 +1520,30 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     nvmtl_texture_desc_swizzle(t, d);
     nvlog("newTextureWithDescriptor: %lux%lu%s -> %p", (unsigned long)d.width, (unsigned long)d.height, t->_stex ? " +storage" : "", (__bridge void *)t); return t; }
 
+// Whether the driver keeps what programs say about their surfaces (nvrm_app_surf.h). An older one does not, and
+// NVMTL_APP_SURF=0 in the settings file declines it for every process alike: the surface's own values carry it then, as before.
+static BOOL nvmtl_app_surf_on(void) {
+    static _Atomic int on = -1; static _Atomic int tries;
+    int is = atomic_load(&on);
+    if (is >= 0) return is;
+    const char *e = getenv("NVMTL_APP_SURF");
+    if (e && e[0] == '0') { atomic_store(&on, 0); return NO; }
+    is = nvas_is_answer(nvmtl_vk_app_surface(0, nvas_request(NVAS_QUERY, 0, 0)));
+    if (is || atomic_fetch_add(&tries, 1) > 1000) {     // before the device is up there is no answer yet
+        if (atomic_exchange(&on, is) != is) nvlog("surfaces of programs: %s", is ? "the driver keeps their state" : "their own values keep it");
+    }
+    return is;
+}
+static uint32_t nvmtl_app_surf(IOSurfaceRef surf, uint32_t op, NSUInteger plane, uint32_t seed) {
+    return nvmtl_vk_app_surface((uint32_t)IOSurfaceGetID(surf), nvas_request(op, (uint32_t)plane, seed));
+}
 typedef struct { uint32_t magic, seed, gen; } nvmtl_vram_tag;
 #define NVMTL_VRAM_MAGIC 0x564d5634u
 static unsigned long long g_surf_vram, g_surf_private, g_surfin_skip, g_surfin_copy;
 static CFStringRef nvmtl_vram_tag_key(NSUInteger plane) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLVramAt:p%lu"), (unsigned long)plane); }
 static int nvmtl_vram_tag_current(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
 {
+    if (nvmtl_app_surf_on() && nvas_newest_at(nvmtl_app_surf(surf, NVAS_QUERY, plane, 0), seed)) return 1;
     CFStringRef k = nvmtl_vram_tag_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
     nvmtl_vram_tag t = { 0, 0, 0 };
     int ok = v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof t;
@@ -1545,6 +1564,7 @@ static void nvmtl_vram_tag_write(IOSurfaceRef surf, NSUInteger plane, uint32_t s
     nvmtl_vram_tag t = { NVMTL_VRAM_MAGIC, seed, gen };
     CFDataRef dd = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
     IOSurfaceSetValue(surf, k, dd); CFRelease(k); CFRelease(dd);
+    if (nvmtl_app_surf_on()) (void)nvmtl_app_surf(surf, NVAS_NEWEST, plane, seed);   // the value stays, for its count and for when this entry is gone
 }
 static uint32_t nvmtl_vram_tag_bump(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
 {
@@ -1592,6 +1612,12 @@ typedef struct { uint32_t magic, done; uint64_t stamp_ns, seq; int32_t pid; uint
 static CFStringRef nvmtl_busy_key(NSUInteger plane) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLBusyAt:p%lu"), (unsigned long)plane); }
 static int nvmtl_busy_read(IOSurfaceRef surf, NSUInteger plane, nvmtl_busy_tag *out)
 {
+    if (nvmtl_app_surf_on()) {      // a drawer that takes longer than NVMTL_BUSY_STALE_NS is answered as done there
+        const uint32_t a = nvmtl_app_surf(surf, NVAS_QUERY, plane, 0), s = nvas_state(a);
+        if (!nvas_is_answer(a) || s == NVAS_NONE) return 0;
+        if (out) *out = (nvmtl_busy_tag){ NVMTL_BUSY_MAGIC, s != NVAS_IS_PENDING, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), 0, s == NVAS_OWN ? getpid() : -1, 0 };
+        return 1;
+    }
     CFStringRef k = nvmtl_busy_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
     nvmtl_busy_tag t = { 0, 0, 0, 0, 0, 0 };
     int ok = v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof t;
@@ -1603,6 +1629,7 @@ static int nvmtl_busy_read(IOSurfaceRef surf, NSUInteger plane, nvmtl_busy_tag *
 }
 static void nvmtl_busy_write(IOSurfaceRef surf, NSUInteger plane, uint64_t seq, int done)
 {
+    if (nvmtl_app_surf_on()) { (void)nvmtl_app_surf(surf, done ? NVAS_DONE : NVAS_PENDING, plane, 0); return; }
     nvmtl_busy_tag t = { NVMTL_BUSY_MAGIC, (uint32_t)done, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), seq, getpid(), 0 };
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_busy_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
