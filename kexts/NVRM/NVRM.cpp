@@ -3185,8 +3185,27 @@ IOReturn NVRMUserClient::sEsc(OSObject *target, void *reference, IOExternalMetho
     kern_os_free(buf);
     return r;
 }
+static void nvSurfCall(struct NVRMSurfShareEsc *ss, uint32_t cmd)
+{
+    static IOService *accel;
+    if (!accel) { OSDictionary *m = IOService::serviceMatching("NVAccel");
+                  if (m) { accel = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); } }
+    if (!accel) return;
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVACCEL_SS_FN);
+    if (sym) { accel->callPlatformFunction(sym, false, ss, (void *)current_task(), (void *)(uintptr_t)cmd, NULL); sym->release(); }
+}
 IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
 {
+    // The top bit of the plane: a mark or a question that NVAccel answers from a table of its own. It uses nothing of
+    // this client and nothing of the RM, so it does not wait here. Another thread of the same program can hold the gate
+    // for as long as the accelerator lock is taken, and WindowServer asks from the thread that draws the desktop.
+    if (cmd == NVRM_ESC_SURF_DIRTY && size == sizeof(struct NVRMSurfShareEsc) &&
+        (((struct NVRMSurfShareEsc *)data)->plane & NVRM_SS_PLANE_GPU_MARK) && fOwner && fOwner->fPassDone >= 2) {
+        struct NVRMSurfShareEsc *ss = (struct NVRMSurfShareEsc *)data;
+        ss->status = NVRM_SS_OFF;
+        nvSurfCall(ss, cmd);
+        return kIOReturnSuccess;
+    }
     Gate g(fGate);
     NvMapPendingScope pendingScope;   // a mapping-length slot never outlives this escape
     if (!fOwner || fOwner->fPassDone < 2) { static bool once; if (!once) { once = true; kprintf("NVRM-xnu: esc 0x%x refused: adapter not up (run nvrmctl go 2)\n", cmd); } return kIOReturnNotReady; }
@@ -3230,12 +3249,7 @@ IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
             static int logged; if (logged < 8) { logged++; kprintf("NVRM-xnu: surface share refused for pid %d: client %#x is not this connection's [%d/8]\n", fPid, ss->hClient, logged); }
             return kIOReturnSuccess;
         }
-        static IOService *accel;
-        if (!accel) { OSDictionary *m = IOService::serviceMatching("NVAccel");
-                      if (m) { accel = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); } }
-        if (!accel) return kIOReturnSuccess;
-        const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVACCEL_SS_FN);
-        if (sym) { accel->callPlatformFunction(sym, false, ss, (void *)current_task(), (void *)(uintptr_t)cmd, NULL); sym->release(); }
+        nvSurfCall(ss, cmd);
         return kIOReturnSuccess;
     }
     default: {

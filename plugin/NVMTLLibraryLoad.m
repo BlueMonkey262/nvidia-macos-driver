@@ -335,7 +335,11 @@ static void nvmtl_cache_touch(NSString *path) {
     const BOOL first = ![touched containsObject:p];
     if (first) [touched addObject:p];
     os_unfair_lock_unlock(&lock);
-    if (first) nvmtl_cache_io(^{ utimes(p.fileSystemRepresentation, NULL); });
+    // Some sandboxes (iconservicesagent) let a program read and write its cache but not date it. Each refusal is a line in
+    // the kernel's log, hundreds while a Mac logs in, so the first one ends it for this process.
+    static _Atomic int refused;
+    if (first && !atomic_load(&refused)) nvmtl_cache_io(^{
+        if (!atomic_load(&refused) && utimes(p.fileSystemRepresentation, NULL) && (errno == EPERM || errno == EACCES)) atomic_store(&refused, 1); });
 }
 // One line after the first 500 function-constant lookups and every 2000 after: a boot log then shows whether the
 // process (WindowServer above all) is translating or reading. Disk hits are the hits the memo did not serve.
