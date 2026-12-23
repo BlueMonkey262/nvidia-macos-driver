@@ -75,6 +75,12 @@ for rel in SOURCES:
         allp += [f"{rel}: {x}" for x in problems(p.read_text(errors="replace"))]
 arm("every shipped sysctl is reviewed: none user-writable, writable ones listed, physical-memory ones gated",
     not allp, "; ".join(allp))
+def unregistered(src):
+    made = set(re.findall(r"(?:SYSCTL_[A-Z]+\(_debug, OID_AUTO, |NVACCEL_CNT\()(\w+)", src)) - {"nm"}   # nm: NVACCEL_CNT's own definition
+    return sorted(made - set(re.findall(r"sysctl_register_oid\(&sysctl__debug_(\w+)\)", src)))
+accel = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../kexts/NVRM/accel/nvrm-accel.cpp")).read()
+arm("every sysctl NVAccel declares is registered too, or it does not exist on the running system", not unregistered(accel), ", ".join(unregistered(accel)))
+arm("one that is only declared is caught", unregistered('SYSCTL_INT(_debug, OID_AUTO, nvaccel_x, CTLFLAG_RD, &x, 0, "");') == ["nvaccel_x"])
 # the check itself fires (negative controls on synthetic sources)
 arm("an unlisted writable sysctl is caught",
     problems("SYSCTL_INT(_debug, OID_AUTO, nv_new_knob, CTLFLAG_RW | CTLFLAG_LOCKED, &x, 0, \"x\");") != [])
