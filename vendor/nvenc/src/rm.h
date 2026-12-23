@@ -63,6 +63,10 @@ NV_STATUS rm_mem_alloc(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem, b
 NV_STATUS rm_mem_alloc_tiled(Rm *rm, RmMem *m, NvU64 size);
 // Give the GPU this process's own memory (whole pages). m->cpu stays NULL; the memory must outlive m.
 NV_STATUS rm_mem_import(Rm *rm, RmMem *m, void *cpu, NvU64 size);
+// The video memory a surface's picture lives in, shared with every process that holds the surface (NVRMLegacy, NVAccel).
+// *src: which memory the kernel named; the same answer again means the same memory. have != 0: only ask (m untouched) when
+// the answer equals have. The caller checks that the video memory is the newest copy.
+NV_STATUS rm_mem_surface(Rm *rm, RmMem *m, NvU32 surfaceID, NvU64 size, NvU64 have, NvU64 *src);
 void rm_mem_free(Rm *rm, RmMem *m);
 // CPU-map any RM object that supports it (memory, usermode doorbell page) through a fresh connection
 NV_STATUS rm_map_cpu(Rm *rm, NvHandle parent, NvHandle obj, NvU64 size, bool sysmem, RmConn *conn, void **cpu);

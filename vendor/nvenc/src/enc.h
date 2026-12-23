@@ -87,6 +87,7 @@ typedef struct {
     NvU32 waited;                   // frames waited for
     bool forceIdr;                  // after a failed frame
     double boosted;                 // when full clocks were last asked for (enc_boost), ms
+    struct EncCard *card;           // pictures loaded without leaving video memory (enc_load_surface)
     NvU64 extInput;                 // != 0: GPU address of an input picture in NVENC's layout (luma, chroma at +lumaSz) to use instead of in[]
     unsigned frame_num, sinceIdr;   // frame_num of the next picture, pictures since the last IDR
     int slotOf[ENC_MAX_REFS];       // DPB slots of the reference frames, most recent first
@@ -121,6 +122,12 @@ size_t enc_headers(Enc *e, uint8_t *out);                       // SPS + PPS (HE
 size_t enc_av1_config(Enc *e, uint8_t *out);                   // AV1: the sequence header OBU (for av1C; < 32 bytes)
 // copy an NV12 frame (pitch-linear planes) into the next frame's input surface (needs enc_inflight() < depth)
 void enc_load_nv12(Enc *e, const uint8_t *y, size_t yStride, const uint8_t *uv, size_t uvStride);
+// The next frame's input from an NV12 surface whose newest pixels are in shared video memory (the Metal plugin marks them so):
+// the copy engine lays them out, nothing crosses the bus. 0 = loaded; -1 = not possible, nothing changed: use enc_load_nv12.
+// enc_surface_ready: whether it is worth trying, without touching the pixels.
+struct __IOSurface;
+bool enc_surface_ready(const Enc *e, struct __IOSurface *s);
+int  enc_load_surface(Enc *e, struct __IOSurface *s);
 // copy a 16-bit 4:2:0 frame (P010-style: 10 bits in the high bits of each 16-bit sample) into a 10-bit session's input
 void enc_load_p010(Enc *e, const uint16_t *y, size_t yStride, const uint16_t *uv, size_t uvStride);
 // copy a planar 8-bit 4:4:4 frame into a 4:4:4 session's input

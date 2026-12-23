@@ -344,7 +344,11 @@ int nvmtl_vk_pre_fill(nvk_buffer *b, size_t offset, size_t size, uint32_t word);
 void nvmtl_vk_pre_hold(void *retained);
 extern void (*nvmtl_pre_release_hook)(void *);
 extern void (*nvmtl_pre_submit_hook)(void);
+int  nvmtl_vk_legacy_rm(void);   // 1 when NVIDIA's old driver runs the card (Pascal and older)
 int  nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes);
+// Host-visible buffers for whole-surface uploads, reused
+int  nvmtl_vk_surface_stage_get(size_t bytes, nvk_buffer *out);
+void nvmtl_vk_surface_stage_put(nvk_buffer *b);
 int  nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes);
 void nvmtl_vk_surface_upload_kind(int kind);     // for this thread's next surface upload: 1 = no other process reads the image, 2 = others do; 0 after it
 uint64_t nvmtl_vk_surface_upload_token(void);    // not 0: that upload is on its way

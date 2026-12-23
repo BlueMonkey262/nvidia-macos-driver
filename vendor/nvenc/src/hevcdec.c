@@ -37,7 +37,7 @@ int hevcdec_open(HevcDec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth
     { const NvU32 c = rm_class(rm, RM_CLS_NVDEC); d->turing = c == 0xc4b0 || c == 0xc1b0 || c == 0xc2b0; }
     if (chan_create(rm, &d->chan, NV2080_ENGINE_TYPE_NVDEC0, rm_class(rm, RM_CLS_NVDEC), &dp)) { fprintf(stderr, "hevcdec: channel failed\n"); return -1; }
     d->vid = rm->legacy;
-    if (d->vid && gpucopy_open(&d->copy, rm, (d->pitch + 64) * d->maxH * (chroma_format == 3 ? 3 : 2))) return -1;
+    if (d->vid && gpucopy_open(&d->copy, rm, (d->pitch + 64) * d->maxH * (chroma_format == 3 ? 3 : 2), 1)) return -1;
     const size_t b16 = (size_t)(d->maxW / 16) * (d->maxH / 16);
     // co-located MVs: 128 bytes per 16x16 block per picture (generous; the headers give no size)
     d->colmv_size = NVDEC_ALIGN(b16 * 128);

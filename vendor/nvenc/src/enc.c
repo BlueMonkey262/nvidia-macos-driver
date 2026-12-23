@@ -196,10 +196,12 @@ int enc_open(Enc *e, const EncConfig *cfg)
     return 0;
 }
 
+void enc_card_close(Enc *e);   // enccard.c
 void enc_close(Enc *e)
 {
     if (e->ev.h) rm_event_close(&e->rm, &e->ev);
     chan_destroy(&e->chan);
+    enc_card_close(e);
     RmMem *m[] = { &e->recon, &e->hist, &e->coloc, &e->colocB, &e->mepred[0], &e->mepred[1], &e->sem, &e->rcproc, &e->rcdata, &e->av1ProbIn, &e->av1Prob,
                    &e->av1Line[0], &e->av1Line[1], &e->av1Line[2], &e->av1Line[3], &e->av1Line[4], &e->av1Line[5],
                    &e->bs1, &e->status1, &e->hist1, &e->rec1, &e->coloc1, &e->mepred1 };

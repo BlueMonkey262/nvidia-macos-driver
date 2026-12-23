@@ -101,6 +101,9 @@ static int nvmtl_vk_image_read(void *q, Image *i, void *base, size_t row) {
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
 @end
+// surfaces of one plane only here: the plane is the texture's own, and the two-plane upload is never reached
+static NSUInteger nvmtl_vram_plane(const NVMTLTexture *r) { return r->_vramOn ? 0 : r->_plane; }
+static int nvmtl_surface_planes_in(NVMTLTexture *r) { (void)r; assert(!"a one-plane surface took the two-plane upload"); return -1; }
 @implementation NVMTLTexture
 - (BOOL)nvmtlSurfaceCopyable { return YES; }
 - (void)nvmtlY422SurfaceIn { assert(!"a non-4:2:2 texture took the 4:2:2 path"); }

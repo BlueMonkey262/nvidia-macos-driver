@@ -1752,6 +1752,31 @@ static int nvmtl_ic_put(nvk_buffer *b)
     if (r) memset(b, 0, sizeof *b);
     return r != 0;
 }
+// A two-plane video picture in one block of shared VRAM: plane 0's family allocation is as large as the whole surface and the
+// kernel copies it back whole, so both planes live in it at the offsets they have in the surface, and "plane 0" stands for the
+// picture in every mark, tag and lock. Decided by the layout alone: one plane shared and the other private would overwrite
+// each other. On behind NVRMLegacy, whose encoder reads the picture there (vendor/nvenc/src/enccard.c): two trips over the bus
+// less for every streamed picture. NVMTL_SURFACE_PLANES=0/1 forces it.
+static BOOL g_planar_refused;   // the card would not take such an image: every later surface is private, both planes alike
+static BOOL nvmtl_planar_shared(IOSurfaceRef surf)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_SURFACE_PLANES"); on = e && *e ? e[0] == '1' : nvmtl_on_legacy_rm(); nvlog("two-plane surfaces %s (NVMTL_SURFACE_PLANES=%s)", on ? "live in shared VRAM" : "are copied", e ?: "unset"); }
+    if (!on || g_planar_refused || IOSurfaceGetPlaneCount(surf) != 2) return NO;
+    const OSType f = IOSurfaceGetPixelFormat(surf);
+    if (f != '420v' && f != '420f') return NO;
+    const uintptr_t base = (uintptr_t)IOSurfaceGetBaseAddress(surf); const size_t all = IOSurfaceGetAllocSize(surf);
+    if (!base || !all) return NO;
+    for (uint32_t p = 0; p < 2; p++) {
+        const size_t row = IOSurfaceGetBytesPerRowOfPlane(surf, p), off = (uintptr_t)IOSurfaceGetBaseAddressOfPlane(surf, p) - base;
+        if (!row || row % 64 || off % 32 || IOSurfaceGetBytesPerElementOfPlane(surf, p) != p + 1 || off > all || row * IOSurfaceGetHeightOfPlane(surf, p) > all - off) {
+            static unsigned n; if (n++ < 8) nvlog("two-plane surface %u stays private: plane %u offset %zu, %zu bytes per row x %zu, %zu B per element, %zu B in all", (unsigned)IOSurfaceGetID(surf), p, off, row,
+                                                  IOSurfaceGetHeightOfPlane(surf, p), IOSurfaceGetBytesPerElementOfPlane(surf, p), all);
+            return NO;
+        }
+    }
+    return YES;
+}
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
                                       uint32_t vkf, uint32_t bpp, int a8, int stex)
 {
@@ -1773,6 +1798,24 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                 if (!nvmtl_ic_put(&vb)) nvmtl_vk_buffer_destroy(&vb);
             }
         }
+    }
+    if (surf && nvmtl_vk_surface_share_on() && nvmtl_planar_shared(surf)) {
+        const size_t row = IOSurfaceGetBytesPerRowOfPlane(surf, (uint32_t)plane), all = IOSurfaceGetAllocSize(surf);
+        const size_t off = (uintptr_t)IOSurfaceGetBaseAddressOfPlane(surf, (uint32_t)plane) - (uintptr_t)IOSurfaceGetBaseAddress(surf);
+        nvk_buffer vb;
+        if (bpp == plane + 1 && w <= IOSurfaceGetWidthOfPlane(surf, (uint32_t)plane) && h <= IOSurfaceGetHeightOfPlane(surf, (uint32_t)plane) && !nvmtl_ic_get(surf, all, &vb)) {
+            if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, off, row, &t->_i)) {
+                t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
+                const uint32_t seed = IOSurfaceGetSeed(surf);
+                if (nvmtl_vram_tag_current(surf, 0, seed)) { t->_surfSeed = seed; t->_surfSynced = YES; }
+                static unsigned n; if (n++ < 8 || n % 2000 == 0)
+                    nvlog("two-plane surface %u: plane %lu %ux%u at %zu, pitch %zu -> the family's VRAM (%zu B)", (unsigned)IOSurfaceGetID(surf), (unsigned long)plane, w, h, off, row, all);
+                return 0;
+            }
+            g_planar_refused = YES;
+            if (!nvmtl_ic_put(&vb)) nvmtl_vk_buffer_destroy(&vb);
+        }
+        nvlog("two-plane surface %u: plane %lu could NOT be shared (%ux%u, %u B, offset %zu, pitch %zu, %zu B)", (unsigned)IOSurfaceGetID(surf), (unsigned long)plane, w, h, bpp, off, row, all);
     }
     g_surf_private++;
     // A private image stands for the whole surface: wrappers that read it and wrappers that write it must share ONE image

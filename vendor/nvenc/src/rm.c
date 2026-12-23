@@ -242,6 +242,24 @@ NV_STATUS rm_mem_import(Rm *rm, RmMem *m, void *cpu, NvU64 size)
     return st;
 }
 
+NV_STATUS rm_mem_surface(Rm *rm, RmMem *m, NvU32 surfaceID, NvU64 size, NvU64 have, NvU64 *src)
+{
+    // kexts/NVRM/nvrm_surfshare_abi.h: NVRM_ESC_SURF_VRAM, struct NVRMSurfShareEsc
+    struct { NvU32 version, surfaceID, plane, hClient, hSrcClient, hSrcMemory, status, pad; NvU64 size; } q =
+        { .version = 2, .surfaceID = surfaceID, .plane = 0, .hClient = rm->client, .size = size };
+    if (rm_esc(rm, rm->ctl, 0xE2, &q, sizeof q)) return NV_ERR_GENERIC;
+    if (q.status || !q.hSrcClient || !q.hSrcMemory || q.size < size || (q.size & 0xfff)) return q.status ? q.status : NV_ERR_GENERIC;
+    *src = (NvU64)q.hSrcClient << 32 | q.hSrcMemory;
+    if (have && *src == have) return NV_OK;
+    memset(m, 0, sizeof *m); m->map.fd = -1; m->size = q.size;
+    NVOS55_PARAMETERS d = { .hClient = rm->client, .hParent = rm->device, .hObject = rm_handle(rm), .hClientSrc = q.hSrcClient, .hObjectSrc = q.hSrcMemory };
+    if (rm_esc(rm, rm->ctl, NV_ESC_RM_DUP_OBJECT, &d, sizeof d) || d.status) return d.status ? d.status : NV_ERR_GENERIC;
+    m->hPhys = d.hObject;
+    const NV_STATUS st = map_gpu(rm, m, m->size, 0x1000, false, 0);
+    if (st) rm_mem_free(rm, m);
+    return st;
+}
+
 void rm_mem_free(Rm *rm, RmMem *m)
 {
     if (m->map.conn || m->map.addr) rm_unmap_cpu(rm, &m->map);

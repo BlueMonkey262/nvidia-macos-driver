@@ -28,11 +28,11 @@ bool gpu_wait32(volatile NvU32 *p, NvU32 want)
     return true;
 }
 
-int gpucopy_open(GpuCopy *g, Rm *rm, size_t stageBytes)
+int gpucopy_open(GpuCopy *g, Rm *rm, size_t stageBytes, NvU32 ce)
 {
     memset(g, 0, sizeof *g); g->rm = rm; g->cur = -1;
-    NVC0B5_ALLOCATION_PARAMETERS cp = { .version = 0, .engineType = 1 };   // version 0: the copy engine by its number
-    if (chan_create(rm, &g->chan, NV2080_ENGINE_TYPE_COPY1, 0xc0b5, &cp)) { fprintf(stderr, "gpucopy: channel failed\n"); return -1; }
+    NVC0B5_ALLOCATION_PARAMETERS cp = { .version = 0, .engineType = ce };   // version 0: the copy engine by its number
+    if (chan_create(rm, &g->chan, NV2080_ENGINE_TYPE_COPY0 + ce, 0xc0b5, &cp)) { fprintf(stderr, "gpucopy: channel failed\n"); return -1; }
     if (rm_mem_alloc(rm, &g->stage, stageBytes, 0x1000, true, true, true) || rm_mem_alloc(rm, &g->sem, 0x1000, 0x1000, true, true, true)) {
         fprintf(stderr, "gpucopy: alloc failed\n"); return -1;
     }
@@ -140,4 +140,22 @@ int gpucopy_planes(GpuCopy *g, const GpuPlane *p, int n)
         off += row * p[i].height;
     }
     return 0;
+}
+
+int gpucopy_tile(GpuCopy *g, const GpuTile *p, int n)
+{
+    Chan *c = &g->chan;
+    chan_rewind(c);
+    for (int i = 0; i < n; i++) {
+        addr(c, p[i].src, p[i].dst);
+        chan_mthd(c, SUB, NVC0B5_PITCH_IN, 4, (NvU32)p[i].stride, (NvU32)p[i].pitch, (NvU32)p[i].width, (NvU32)p[i].height);
+        chan_mthd(c, SUB, NVC0B5_SET_DST_BLOCK_SIZE, 6, DRF_DEF(C0B5, _SET_DST_BLOCK_SIZE, _WIDTH, _ONE_GOB) |
+                  DRF_DEF(C0B5, _SET_DST_BLOCK_SIZE, _HEIGHT, _TWO_GOBS) | DRF_DEF(C0B5, _SET_DST_BLOCK_SIZE, _DEPTH, _ONE_GOB) |
+                  DRF_DEF(C0B5, _SET_DST_BLOCK_SIZE, _GOB_HEIGHT, _GOB_HEIGHT_FERMI_8),
+                  (NvU32)p[i].pitch, (NvU32)((p[i].rows + 15) & ~(size_t)15), 1u, 0u, 0u);
+        const NvU32 r = i == n - 1 ? release(g) : 0;
+        chan_mthd(c, SUB, NVC0B5_LAUNCH_DMA, 1, r | LD(_DATA_TRANSFER_TYPE, _NON_PIPELINED) | LD(_SRC_MEMORY_LAYOUT, _PITCH) |
+                  LD(_DST_MEMORY_LAYOUT, _BLOCKLINEAR) | LD(_MULTI_LINE_ENABLE, _TRUE));
+    }
+    return run(g);
 }
