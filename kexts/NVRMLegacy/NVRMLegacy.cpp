@@ -29,6 +29,7 @@
 #include "nvrml_policy.h"
 #include "nvrml_abi387.h"
 #include "nvrml_vram.h"
+#include "nvrml_status.h"
 static void *nvrml_objs_alloc(size_t n) { return IOMallocZero(n); }
 static void nvrml_objs_free(void *p, size_t n) { IOFree(p, n); }
 #include "nvrml_objs.h"
@@ -230,6 +231,15 @@ public:
     void publishCard(const char *name, NvU32 ramKb);
     bool fNamed = false;         // the card's name is published
     void letDesktopStart();
+    // debug.nvrml_status: a client of its own, so a reader never holds what the desktop waits for. Under fStLock.
+    IOLock *fStLock = nullptr;
+    NvU32 fStClient = 0;
+    uint64_t fStAt = 0;
+    NvrmlStatus fSt = {};
+    bool statusOpenLocked();
+    void statusReadLocked();
+    unsigned status(char *b, unsigned cap);
+    void sysctlsGone();
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                            IOUserClient **handler) override;
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
@@ -468,6 +478,113 @@ void NVRMLegacy::letDesktopStart()
     getResourceService()->adjustBusy(-1);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Status for the control app
+
+enum { kStDevice = 0x4e4c0021, kStSubdevice = 0x4e4c0022, kStatusAgeMs = 200 };
+
+bool NVRMLegacy::statusOpenLocked()
+{
+    if (fStClient) return true;
+    if (!fGpuId) return false;                               // waitForRm() has not had its answer yet
+    NvU32 c = 0;
+    if (NvRmAllocRoot(&c) != NV_OK || !c) return false;
+    NV0000_CTRL_GPU_GET_ID_INFO_PARAMS info = {};
+    info.gpuId = fGpuId;
+    NV0080_ALLOC_PARAMETERS dev = {};
+    NV2080_ALLOC_PARAMETERS sub = {};
+    NV_STATUS st = NvRmControl(c, c, NV0000_CTRL_CMD_GPU_GET_ID_INFO, &info, sizeof info);
+    dev.deviceId = info.deviceInstance;
+    sub.subDeviceId = info.subDeviceInstance;
+    if (st == NV_OK) st = NvRmAlloc(c, c, kStDevice, NV01_DEVICE_0, &dev);
+    if (st == NV_OK) st = NvRmAlloc(c, kStDevice, kStSubdevice, NV20_SUBDEVICE_0, &sub);
+    if (st != NV_OK) { NvRmFree(c, c, c); return false; }
+    fStClient = c;
+    return true;
+}
+
+// The 387 RM's own layouts, found by asking a P100: none of these is in the headers this kext is built with.
+void NVRMLegacy::statusReadLocked()
+{
+    NvrmlStatus s = {};
+    const NvU32 c = fStClient;
+    struct Busy { NvU32 domain, percent, target, hysteresis; };
+    for (int i = 0; i < 2; i++) {                            // one domain a call: a card without one refuses the whole list
+        Busy b = { i ? 0x10u : 1u, 0, 0, 0 };
+        struct { NvU32 n, pad; NvP64 list; NvU32 flags, pad2; NvU64 other; NvU32 us, pad3; } q = { 1, 0, NV_PTR_TO_NvP64(&b), 0, 0, 0, 0, 0 };
+        static_assert(sizeof q == 0x28, "load");
+        if (NvRmControl(c, kStSubdevice, 0x20802094 /* PERF_GET_PERFMON_SAMPLE */, &q, sizeof q) == NV_OK && q.us)
+            nvrml_st_percent(&s, i ? NVRML_ST_MEMLOAD : NVRML_ST_LOAD, b.percent);
+    }
+    for (NvU32 e = 1; e <= 2; e++) {
+        NV2080_CTRL_PERF_GET_VID_ENG_PERFMON_SAMPLE_PARAMS q = {};
+        q.engineType = (NV2080_CTRL_CMD_PERF_VID_ENG)e;
+        if (NvRmControl(c, kStSubdevice, NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE, &q, sizeof q) == NV_OK && q.samplingPeriodUs)
+            nvrml_st_percent(&s, e == 1 ? NVRML_ST_ENC : NVRML_ST_DEC, q.clkPercentBusy);
+    }
+    union { NvU32 w[0x38c / 4]; struct { NvU32 mask, pad, mw, mw2, ma, uv; } a; struct { NvU32 on, now, lo, def, hi; } l; } q;
+    bzero(&q, sizeof q);
+    q.a.mask = 1;                                            // the first channel is the whole board
+    if (NvRmControl(c, kStSubdevice, 0x20802613 /* PMGR_PWR_MONITOR_GET_STATUS */, &q, 0x38c) == NV_OK && q.a.uv)
+        nvrml_st_set(&s, NVRML_ST_MW, q.a.mw);
+    bzero(&q, sizeof q);                                     // "now" in this one never changes; only the limits are used
+    if (NvRmControl(c, kStSubdevice, 0x20802630 /* PMGR power limit range */, &q, 0x284) == NV_OK && q.l.on && q.l.hi && q.l.hi != ~0u) {
+        nvrml_st_set(&s, NVRML_ST_MWMIN, q.l.lo); nvrml_st_set(&s, NVRML_ST_MWDEF, q.l.def); nvrml_st_set(&s, NVRML_ST_MWMAX, q.l.hi);
+    }
+    for (int i = 0; i < 2; i++) {                            // 0x1000: twice the shader clock; 0x10: memory; kHz
+        struct { NvU32 flags, domain, actual, target, source; } k = { 0, i ? 0x10u : 0x1000u, 0, 0, 0 };
+        struct { NvU32 flags, n; NvP64 list; } g = { 0, 1, NV_PTR_TO_NvP64(&k) };
+        if (NvRmControl(c, kStSubdevice, 0x20801002 /* CLK_GET_INFO */, &g, sizeof g) == NV_OK && k.actual)
+            nvrml_st_set(&s, i ? NVRML_ST_MEM : NVRML_ST_GFX, k.actual / (i ? 1000 : 2000));
+    }
+    NvU32 ps = 0;
+    if (NvRmControl(c, kStSubdevice, NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE, &ps, sizeof ps) == NV_OK) nvrml_st_pstate(&s, ps);
+    NV2080_CTRL_FB_INFO ram[2] = {};
+    ram[0].index = NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE;
+    ram[1].index = NV2080_CTRL_FB_INFO_INDEX_HEAP_FREE;
+    NV2080_CTRL_FB_GET_INFO_PARAMS fb = {};
+    fb.fbInfoListSize = 2; fb.fbInfoList = NV_PTR_TO_NvP64(ram);
+    if (NvRmControl(c, kStSubdevice, NV2080_CTRL_CMD_FB_GET_INFO, &fb, sizeof fb) == NV_OK && ram[0].data && ram[1].data <= ram[0].data) {
+        nvrml_st_set(&s, NVRML_ST_VRAM, ram[0].data >> 10); nvrml_st_set(&s, NVRML_ST_VRAMFREE, ram[1].data >> 10);
+    }
+    UInt8 cap = 0;
+    if (fPci->findPCICapability(kIOPCIPCIExpressCapability, &cap) && cap)
+        nvrml_st_link(&s, fPci->configRead32(cap + 0x0c), fPci->configRead16(cap + 0x12));
+    fSt = s;
+}
+
+unsigned NVRMLegacy::status(char *b, unsigned cap)
+{
+    IOLockLock(fStLock);
+    uint64_t now = 0, ns = 0;
+    clock_get_uptime(&now);
+    absolutetime_to_nanoseconds(now - fStAt, &ns);
+    if ((!fStAt || ns > kStatusAgeMs * 1000000ull) && statusOpenLocked()) { statusReadLocked(); clock_get_uptime(&fStAt); }
+    const unsigned n = nvrml_st_print(&fSt, b, cap);
+    IOLockUnlock(fStLock);
+    return n;
+}
+
+static NVRMLegacy *gStatusOf;                                // set before the sysctl is registered, cleared after it is gone
+static int statusSysctl SYSCTL_HANDLER_ARGS
+{
+    char b[320];
+    if (req->newptr) return EPERM;
+    if (!gStatusOf) return ENXIO;
+    return SYSCTL_OUT(req, b, gStatusOf->status(b, sizeof b) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrml_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, statusSysctl, "A",
+            "load, power, clocks, memory and link of the card; see nvrml_status.h");
+
+void NVRMLegacy::sysctlsGone()
+{
+    if (!fSysctl) return;
+    sysctl_unregister_oid(&sysctl__debug_nvrml_hold);
+    sysctl_unregister_oid(&sysctl__debug_nvrml_calls);
+    if (gStatusOf == this) { sysctl_unregister_oid(&sysctl__debug_nvrml_status); gStatusOf = nullptr; }
+    fSysctl = false;
+}
+
 bool NVRMLegacy::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
@@ -477,8 +594,9 @@ bool NVRMLegacy::start(IOService *provider)
     fKLock = IOLockAlloc();
     fCeLock = IOLockAlloc();
     fCeNap = IOLockAlloc();
+    fStLock = IOLockAlloc();
     fT = (Tables *)IOMalloc(sizeof *fT);
-    if (!fLock || !fKLock || !fCeLock || !fCeNap || !fT) return false;
+    if (!fLock || !fKLock || !fCeLock || !fCeNap || !fStLock || !fT) return false;
     bzero(fT, sizeof *fT);
     if (!PE_parse_boot_argn("nvrmlchan", &gChanValve, sizeof gChanValve)) gChanValve = 0;
     if (gChanValve) LOG("nvrmlchan=%u: GPU channels for every account (%s)", gChanValve,
@@ -497,6 +615,7 @@ bool NVRMLegacy::start(IOService *provider)
     PE_parse_boot_argn("nvrmlearly", &early, sizeof early);
     sysctl_register_oid(&sysctl__debug_nvrml_hold);
     sysctl_register_oid(&sysctl__debug_nvrml_calls);
+    if (!gStatusOf) { gStatusOf = this; sysctl_register_oid(&sysctl__debug_nvrml_status); }
     fSysctl = true;
     if (hybrid && accel && early && OSCompareAndSwap(0, 1, &gHold)) { fHolding = true; getResourceService()->adjustBusy(1); }
     thread_t t;
@@ -504,7 +623,7 @@ bool NVRMLegacy::start(IOService *provider)
     retain();
     if (kernel_thread_start(waitThread, this, &t) != KERN_SUCCESS) {
         if (fHolding) { gHold = 0; getResourceService()->adjustBusy(-1); }
-        { sysctl_unregister_oid(&sysctl__debug_nvrml_hold); sysctl_unregister_oid(&sysctl__debug_nvrml_calls); fSysctl = false; }
+        sysctlsGone();
         fWaiting = false; release(); return false;
     }
     thread_deallocate(t);
@@ -563,10 +682,12 @@ void NVRMLegacy::stop(IOService *provider)
         IOLockWakeup(fLock, &fStopping, false);
         while (fWaiting) IOLockSleep(fLock, &fWaiting, THREAD_UNINT);
         IOLockUnlock(fLock);
-        if (fSysctl) { sysctl_unregister_oid(&sysctl__debug_nvrml_hold); sysctl_unregister_oid(&sysctl__debug_nvrml_calls); }
-        fSysctl = false;
+        sysctlsGone();
     }
     fCeUp = false;
+    if (fStClient) NvRmFree(fStClient, fStClient, fStClient);
+    fStClient = 0;
+    if (fStLock) { IOLockFree(fStLock); fStLock = nullptr; }
     if (fKClient) NvRmFree(fKClient, fKClient, fKClient);   // everything under it goes with it
     fKClient = fKSpace = 0;
     while (Grant *g = fGrants) { fGrants = g->next; IOFree(g, sizeof *g); }
