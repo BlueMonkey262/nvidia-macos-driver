@@ -111,7 +111,7 @@ static int measure(int seconds, double minimum, bool byProgram)
         const double fps = (sh - shown0) / (now - at);
         if (fps < minimum) slow++;
         if (mv - moves0 < 20) still++;            // about 90 of 100 looks see a new place while a drag works
-        printf("%4d s  shown %.1f FPS  drawn %.1f  window moves %u%s\n", s, fps, (dn - done0) / (now - at), mv - moves0, fps < minimum ? "  SLOW" : "");
+        printf("%4d s  shown %.1f FPS  drawn %.1f  moved in checks %u%s\n", s, fps, (dn - done0) / (now - at), mv - moves0, fps < minimum ? "  SLOW" : "");
         fflush(stdout); at = now; shown0 = sh; done0 = dn; moves0 = mv;
     }
     const double all = CACurrentMediaTime() - start; const unsigned shown = atomic_load(&gShown) - firstShown;
