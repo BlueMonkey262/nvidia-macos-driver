@@ -17,7 +17,7 @@ case $1 in
 esac'''
 
 
-def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', blank='1', cmd='run', logout=False):
+def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', blank='1', cmd='run', logout=False, term=False):
     with tempfile.TemporaryDirectory() as d:
         t = pathlib.Path(d); (t / 'bin').mkdir(); (t / 'sys').mkdir()
         keep = t / 'root/Library/NullMoth/legacyrm'; keep.mkdir(parents=True); (t / 'root/Library/LaunchDaemons').mkdir()
@@ -28,10 +28,11 @@ def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, cras
         if no_screen: (t / 'no_screen').touch()
         if dock: (t / 'dock').touch()
         if logout: (t / 'logout').touch()
+        if term: (t / 'term').touch()
         if tries is not None: (keep / 'desktop-tries').write_text(tries + '\n')
         (t / 'user').write_text(user + '\n'); (t / 'ws').write_text('100\n')
         kill = 'echo killed >> "$T/kills"; echo 200 > "$T/ws"' + ('; touch "$T/crash"' if crash else '') + ('; touch "$T/dock"' if login_at_kill else '')
-        tools = {'sysctl': SYSCTL, 'sleep': 'if [ -e "$T/logout" ]; then echo root > "$T/user"; [ -e "$T/dock" ] && mv "$T/dock" "$T/gone"; mv "$T/logout" "$T/out"; elif [ -e "$T/dock" ] || [ "$(cat "$T/user")" != root ]; then exec /bin/sleep 0.2; fi; [ -e "$T/crash" ] && echo $RANDOM$RANDOM > "$T/ws"; :', 'logger': ':', 'sync': ':', 'launchctl': ':',
+        tools = {'sysctl': SYSCTL, 'sleep': '[ -e "$T/term" ] && [ "$1" = 15 ] && { kill -TERM $PPID; exec /usr/bin/sleep 3; }; if [ -e "$T/logout" ]; then echo root > "$T/user"; [ -e "$T/dock" ] && mv "$T/dock" "$T/gone"; mv "$T/logout" "$T/out"; elif [ -e "$T/dock" ] || [ "$(cat "$T/user")" != root ]; then exec /bin/sleep 0.2; fi; [ -e "$T/crash" ] && echo $RANDOM$RANDOM > "$T/ws"; :', 'logger': ':', 'sync': ':', 'launchctl': ':',
                  'stat': 'cat "$T/user"', 'killall': kill,
                  'pgrep': 'case $2 in Dock) [ -e "$T/dock" ];; WindowServer) cat "$T/ws";; esac'}
         for n, b in tools.items():
@@ -71,6 +72,8 @@ r = run(sysctls=held); arm('held back: the switches, then the release, and no re
 r = run(sysctls=held, dock=False, frames='0'); arm('held back: a login window without frames is counted', r['kills'] == 0 and r['tries'] == '1', r)
 r = run(sysctls=held, crash=False, tries='2'); arm('held back after two failures: only the release', r['writes'] == ['debug.nvrml_hold=0'] and r['tries'] == '2', r)
 r = run(sysctls=held, no_screen=True); arm('held back and no screen: released, nothing restarted', r['kills'] == 0 and r['writes'][-1] == 'debug.nvrml_hold=0', r)
+r = run(sysctls=held, tries='1', term=True); arm('shut down during the check, with a picture: counts as working', r['tries'] == '0' and 'shut down' in r['out'], r)
+r = run(sysctls=held, tries='1', term=True, frames='1'); arm('shut down during the check, without a picture: stays counted', r['tries'] == '2', r)
 r = run(tries='junk'); arm('an unreadable count is taken as none', r['kills'] == 1, r)
 r = run(tries='2', cmd='retry'); arm('retry clears the count', r['tries'] == '0' and r['kills'] == 0, r)
 r = run(tries='2', cmd='install'); arm('install clears the count, writes the plist and restarts nothing', r['plist'] and r['tries'] == '0' and r['kills'] == 0, r)

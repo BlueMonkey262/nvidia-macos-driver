@@ -23,12 +23,26 @@ logged_in() { [ "$(stat -f %Su "$R/dev/console" 2>/dev/null)" != root ] || pgrep
 
 release() { [ "$(rd nvrml_hold)" = 1 ] && wr nvrml_hold=0; }
 
+# frames with a picture so far
+pictures() { local f b; f=$(rd nvaccel_iop_ok); b=$(rd nvaccel_iop_blank); echo $((${f:-0} - ${b:-0})); }
+
+# a sleep that a signal ends at once
+nap() { sleep "$1" & wait $!; }
+
+# A restart or shutdown during settle: a start that already showed a picture is a good one, or two quick restarts in a row
+# would switch the card off. Without a picture the start keeps counting as failed.
+cut_short() {
+  if pgrep -x WindowServer >/dev/null && [ "$(pictures)" -gt 0 ]; then echo 0 > "$TRIES"; sync; say "shut down while checking, with a picture on the screen; counted as working"; fi
+  exit 0
+}
+
 # waits for a login window that keeps its process and shows a picture; then this start counts as good. Frames alone do not
 # count: nvaccel_iop_blank has the ones that were a single colour, and a black screen consists of those
 settle() {
-  local ws frames blank i
-  sleep 8; ws=$(pgrep -x WindowServer)
-  sleep 15; frames=$(rd nvaccel_iop_ok); blank=$(rd nvaccel_iop_blank); frames=$((${frames:-0} - ${blank:-0}))
+  local ws frames blank
+  trap cut_short TERM
+  nap 8; ws=$(pgrep -x WindowServer)
+  nap 15; frames=$(pictures); blank=$(rd nvaccel_iop_blank)
   if [ -n "$ws" ] && [ "$(pgrep -x WindowServer)" = "$ws" ] && [ "$frames" -gt 0 ]; then
     echo 0 > "$TRIES"; say "the card draws the desktop ($frames frames with a picture so far)"
   elif [ "$1" = restarted ] && logged_in; then echo 0 > "$TRIES"; say "somebody logged in while this was checking; counted as working"
