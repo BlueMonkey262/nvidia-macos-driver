@@ -1,7 +1,7 @@
 // NMGopFB: panel provider for laptops whose built-in screen is wired to an integrated AMD GPU macOS has no driver for
 // (Rembrandt, Phoenix, Hawk Point, Strix and the like), so that the NVIDIA card can draw the desktop and show it there.
 //
-// It writes nothing to the display engine. The firmware (GOP) lit the panel and left the GPU scanning out a plain 32-bit
+// It writes nothing to the display engine, except the mode registers of a virtual machine's display (setMode). The firmware (GOP) lit the panel and left the GPU scanning out a plain 32-bit
 // framebuffer; this driver publishes that framebuffer as head 4 of the NVIDIA accelerator (the same slot NMIntelFB uses),
 // maps it write-combined, and NVAccel copies each composited frame into it (nm_hybrid.h: only the pixels that changed).
 // If anything about the framebuffer is not what it expects, start() fails with the reason logged and the firmware
@@ -37,6 +37,7 @@
 #include "nm_hybrid_abi.h"
 #include "nm_gopfb.h"
 
+#include <architecture/i386/pio.h>
 #define GFBLOG(fmt, ...) IOLog("NMGopFB: " fmt "\n", ##__VA_ARGS__)
 
 #include <mach/kmod.h>
@@ -92,6 +93,15 @@ class NMGopFB : public IOFramebuffer {
         GFBLOG("vbl timer %s", fVblTimer ? "armed (60 Hz)" : "ALLOCATE FAILED");
     }
     bool adoptFirmwareFramebuffer(IOPCIDevice *pci);
+    // A virtual machine's display can change its mode; everything else keeps the firmware's. Mode n is fModes[n - 1].
+    nmgop_mode fModes[NMGOP_MAX_MODES] = {};
+    unsigned fModeCount = 1, fMode = 1;
+    uint64_t fVram = 0;                // bytes of the BAR from the framebuffer on, 0 when the mode cannot be changed
+    static uint16_t vbeRead(uint16_t i) { outw(0x1CE, i); return inw(0x1CF); }
+    static void vbeWrite(uint16_t i, uint16_t v) { outw(0x1CE, i); outw(0x1CF, v); }
+    void findModes(IOPCIDevice *pci);
+    bool setMode(unsigned mode);
+    void publishTiming();
 
 public:
     IOService *probe(IOService *provider, SInt32 *score) override;
@@ -102,34 +112,36 @@ public:
     bool isConsoleDevice() override { return true; }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
-    IOItemCount getDisplayModeCount() override { return 1; }
-    IOReturn getDisplayModes(IODisplayModeID *modes) override { modes[0] = 1; return kIOReturnSuccess; }
+    IOItemCount getDisplayModeCount() override { return fModeCount; }
+    IOReturn getDisplayModes(IODisplayModeID *modes) override { for (unsigned i = 0; i < fModeCount; i++) modes[i] = (IODisplayModeID)(i + 1); return kIOReturnSuccess; }
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override;
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi) override;
-    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { *mode = 1; *depth = 0; return kIOReturnSuccess; }
-    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { return getCurrentDisplayMode(mode, depth); }
+    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { *mode = (IODisplayModeID)fMode; *depth = 0; return kIOReturnSuccess; }
+    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { *mode = 1; *depth = 0; return kIOReturnSuccess; }
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
-        if (mode != 1 || !info) return kIOReturnUnsupportedMode;
+        if (mode < 1 || (unsigned)mode > fModeCount || !info) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
+        uint32_t t[13] = {};
+        if (fTiming[0] && nmgop_vm_timing(fModes[mode - 1].w, fModes[mode - 1].h, t)) t[0] = 0;
         info->appleTimingID = kIOTimingIDInvalid;      // no timing is known: the firmware's, which this driver never reads
-        if (fTiming[0]) {   // a virtual machine's display: without a timing macOS treats the screen as one of 0 Hz
+        if (t[0]) {   // a virtual machine's display: without a timing macOS treats the screen as one of 0 Hz
             info->flags = kIODetailedTimingValid;
             IODetailedTimingInformationV2 &d = info->detailedInfo.v2;
             d.__reservedA[0] = (UInt32)mode;   // detailedTimingModeID
             d.signalConfig = kIODigitalSignal;
-            d.pixelClock = d.minPixelClock = d.maxPixelClock = fTiming[1];
-            d.horizontalActive = fTiming[2]; d.horizontalBlanking = fTiming[5] - fTiming[2];
-            d.horizontalSyncOffset = fTiming[3] - fTiming[2]; d.horizontalSyncPulseWidth = fTiming[4] - fTiming[3];
-            d.verticalActive = fTiming[6]; d.verticalBlanking = fTiming[9] - fTiming[6];
-            d.verticalSyncOffset = fTiming[7] - fTiming[6]; d.verticalSyncPulseWidth = fTiming[8] - fTiming[7];
-            d.horizontalSyncConfig = fTiming[11] ? kIOSyncPositivePolarity : 0;
-            d.verticalSyncConfig = fTiming[12] ? kIOSyncPositivePolarity : 0;
+            d.pixelClock = d.minPixelClock = d.maxPixelClock = t[1];
+            d.horizontalActive = t[2]; d.horizontalBlanking = t[5] - t[2];
+            d.horizontalSyncOffset = t[3] - t[2]; d.horizontalSyncPulseWidth = t[4] - t[3];
+            d.verticalActive = t[6]; d.verticalBlanking = t[9] - t[6];
+            d.verticalSyncOffset = t[7] - t[6]; d.verticalSyncPulseWidth = t[8] - t[7];
+            d.horizontalSyncConfig = t[11] ? kIOSyncPositivePolarity : 0;
+            d.verticalSyncConfig = t[12] ? kIOSyncPositivePolarity : 0;
             d.numLinks = 1;
         }
         return kIOReturnSuccess;
     }
-    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override { return (mode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupported; }
+    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override { return depth == 0 && mode >= 1 && setMode((unsigned)mode) ? kIOReturnSuccess : kIOReturnUnsupported; }
     IOItemCount getConnectionCount() override { return 1; }
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **iref) override {
@@ -169,11 +181,11 @@ public:
         default: return IOFramebuffer::setAttributeForConnection(idx, attribute, value);
         }
     }
-    IOReturn connectFlags(IOIndex, IODisplayModeID, IOOptionBits *flags) override {
-        if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    IOReturn connectFlags(IOIndex, IODisplayModeID mode, IOOptionBits *flags) override {
+        if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
         return kIOReturnSuccess;
     }
-    IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
+    IODeviceMemory *getVRAMRange() override { return fVram ? IODeviceMemory::withRange(fPhys, (IOPhysicalLength)fVram) : getApertureRange(kIOFBSystemAperture); }
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
         if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; return kIOReturnSuccess; }
         return IOFramebuffer::getAttribute(attribute, value);
@@ -232,15 +244,58 @@ bool NMGopFB::adoptFirmwareFramebuffer(IOPCIDevice *pci)
     // asking for write-combining only at map time left such a mapping at a hundredth of the speed. kIOMemoryBufferCacheShift
     // is private to XNU (28).
     const IOOptionBits kCacheShift = 28;
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(g.phys, g.bytes,
+    fPhys = g.phys; fWidth = g.width; fHeight = g.height; fRowBytes = g.pitch;
+    fModes[0].w = (uint16_t)g.width; fModes[0].h = (uint16_t)g.height;
+    if (nmgop_is_vm_display(pci->configRead16(kIOPCIConfigVendorID), pci->configRead16(kIOPCIConfigDeviceID)) && !g.bar_offset) {
+        fVram = bars[g.bar].len; findModes(pci);
+    }
+    uint64_t bytes = g.bytes;          // the largest mode is mapped once, so a frame in flight during a change stays inside
+    for (unsigned i = 0; i < fModeCount; i++) { const uint64_t b = (uint64_t)fModes[i].w * fModes[i].h * 4u; if (b > bytes) bytes = b; }
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(g.phys, bytes,
         kIODirectionInOut | kIOMemoryMapperNone | (kIOWriteCombineCache << kCacheShift), TASK_NULL);
     fSurfMap = md ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
     if (md) md->release();
     if (!fSurfMap) { GFBLOG("the framebuffer would not map write-combined - leaving the firmware screen"); return false; }
-    fPhys = g.phys; fWidth = g.width; fHeight = g.height; fRowBytes = g.pitch;
     GFBLOG("firmware framebuffer %ux%u pitch %u at 0x%llx (BAR%u +0x%llx)", fWidth, fHeight, fRowBytes,
            (unsigned long long)fPhys, g.bar, (unsigned long long)g.bar_offset);
     return true;
+}
+
+// The mode registers are only trusted when they describe exactly the screen the firmware left.
+void NMGopFB::findModes(IOPCIDevice *pci)
+{
+    const uint16_t id = vbeRead(0), w = vbeRead(1), h = vbeRead(2), bpp = vbeRead(3), en = vbeRead(4), virt = vbeRead(6);
+    if ((id & 0xFFF0) != 0xB0C0 || !(en & 1) || w != fWidth || h != fHeight || bpp != 32 || virt * 4u != fRowBytes) {
+        GFBLOG("the mode registers do not describe this screen (id %x %ux%u bpp %u enable %x line %u) - one mode only", id, w, h, bpp, en, virt);
+        fVram = 0; return;
+    }
+    fModeCount = nmgop_vm_modes(fWidth, fHeight, fVram, fModes);
+    GFBLOG("%u display modes in %llu MB", fModeCount, (unsigned long long)(fVram >> 20));
+}
+
+// IOFramebuffer calls this with its lock held. NVAccel asks for the size again with every frame it copies.
+bool NMGopFB::setMode(unsigned mode)
+{
+    if (mode < 1 || mode > fModeCount) return false;
+    if (mode == fMode) return true;
+    const nmgop_mode m = fModes[mode - 1], old = fModes[fMode - 1];
+    auto program = [](nmgop_mode x) {
+        vbeWrite(4, 0); vbeWrite(1, x.w); vbeWrite(2, x.h); vbeWrite(3, 32); vbeWrite(4, 0x41);   // on, linear, cleared
+        vbeWrite(6, x.w); vbeWrite(8, 0); vbeWrite(9, 0);
+        return vbeRead(1) == x.w && vbeRead(2) == x.h && vbeRead(6) == x.w && (vbeRead(4) & 1);
+    };
+    if (!program(m)) { const bool back = program(old); GFBLOG("%ux%u was refused, %ux%u %s", m.w, m.h, old.w, old.h, back ? "is back" : "did NOT come back"); return false; }
+    fMode = mode; fWidth = m.w; fHeight = m.h; fRowBytes = m.w * 4u;
+    publishTiming();
+    GFBLOG("mode %u: %ux%u", mode, fWidth, fHeight);
+    return true;
+}
+
+void NMGopFB::publishTiming()
+{
+    OSData *d = nmgop_vm_timing(fWidth, fHeight, fTiming) == 0 ? OSData::withBytes(fTiming, sizeof fTiming) : nullptr;
+    if (d) { setProperty("NVRMTiming", d); d->release(); }
+    else GFBLOG("no timing published for %ux%u: macOS will find no display pipe", fWidth, fHeight);
 }
 
 bool NMGopFB::start(IOService *provider)
@@ -258,9 +313,7 @@ bool NMGopFB::start(IOService *provider)
         // virtual machine's display is screen 0 of its own group; NVAccel knows it by its class and keeps it as head 4.
         setProperty("IOFBDependentID", 0x4E56524D00000005ull, 64);
         setProperty("IOFBDependentIndex", 0ull, 32);
-        OSData *d = nmgop_vm_timing(fWidth, fHeight, fTiming) == 0 ? OSData::withBytes(fTiming, sizeof fTiming) : nullptr;
-        if (d) { setProperty("NVRMTiming", d); d->release(); }
-        else GFBLOG("no timing published for %ux%u: macOS will find no display pipe", fWidth, fHeight);
+        publishTiming();
     } else {
         setProperty("IOFBDependentID", 0x4E56524D00000001ull, 64);
         setProperty("IOFBDependentIndex", 4ull, 32);
@@ -291,22 +344,22 @@ IODeviceMemory *NMGopFB::getApertureRange(IOPixelAperture aperture)
 
 IOReturn NMGopFB::getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info)
 {
-    if (mode != 1 || !info) return kIOReturnBadArgument;
+    if (mode < 1 || (unsigned)mode > fModeCount || !info) return kIOReturnBadArgument;
     bzero(info, sizeof(*info));
-    info->maxDepthIndex = 0; info->nominalWidth = fWidth; info->nominalHeight = fHeight;
-    info->refreshRate = 60 << 16; info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    info->maxDepthIndex = 0; info->nominalWidth = fModes[mode - 1].w; info->nominalHeight = fModes[mode - 1].h;
+    info->refreshRate = 60 << 16; info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
     return kIOReturnSuccess;
 }
 
 IOReturn NMGopFB::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi)
 {
-    if (mode != 1 || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
+    if (mode < 1 || (unsigned)mode > fModeCount || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
     bzero(pi, sizeof(*pi));
-    pi->bytesPerRow = fRowBytes; pi->bytesPerPlane = 0; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
+    pi->bytesPerRow = (unsigned)mode == fMode ? fRowBytes : fModes[mode - 1].w * 4u; pi->bytesPerPlane = 0; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
     pi->componentCount = 3; pi->bitsPerComponent = 8;
     pi->componentMasks[0] = 0x00FF0000; pi->componentMasks[1] = 0x0000FF00; pi->componentMasks[2] = 0x000000FF;
     strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
-    pi->activeWidth = fWidth; pi->activeHeight = fHeight;
+    pi->activeWidth = fModes[mode - 1].w; pi->activeHeight = fModes[mode - 1].h;
     return kIOReturnSuccess;
 }
 

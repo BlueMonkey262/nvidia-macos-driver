@@ -77,6 +77,17 @@ int main(void)
                   && t[1] == (uint64_t)t[5] * t[9] * 60;
         ARM("a virtual machine display's timing is one NVRMAGDC accepts, at 60 Hz", ok);
         ARM("a size with no timing is refused", nmgop_vm_timing(0, 800, t) && nmgop_vm_timing(16384, 16384, t)); }
+    {   /* display modes of a virtual machine's display */
+        struct nmgop_mode m[NMGOP_MAX_MODES];
+        unsigned n = nmgop_vm_modes(1280, 800, 16u << 20, m), big = 0, twice = 0, odd = 0;
+        for (unsigned i = 0; i < n; i++) {
+            big += (uint64_t)m[i].w * m[i].h * 4u > (16u << 20); odd += (m[i].w & 7) != 0;
+            for (unsigned k = 0; k < i; k++) twice += m[i].w == m[k].w && m[i].h == m[k].h;
+        }
+        ARM("the firmware's mode comes first, eleven others fit in 16 MB", m[0].w == 1280 && m[0].h == 800 && n == 12);
+        ARM("every mode fits, none is listed twice, widths are multiples of 8", !big && !twice && !odd);
+        ARM("an unusual firmware mode is kept, 4 MB offers three others", nmgop_vm_modes(1234, 700, 4u << 20, m) == 4 && m[0].w == 1234);
+    }
     printf("%d failed\n", fails);
     return fails ? 1 : 0;
 }
