@@ -35,5 +35,5 @@ cur = (R / SRC).read_text()
 arm("control: a page-off that unlocks with the resource not held is caught",
     "retain(); holdRes.o = this;" in cur and held(cur.replace("retain(); holdRes.o = this;", "")) is False)
 src = (R / SRC).read_text()
-arm("the switch stays off by default and only root can turn it on", "&gPoUnlocked, 0," in src and "static int gPoUnlocked" in src or "gPoUnlocked = 0" in src)
+arm("the unlocked wait is on by default and has a switch", "static int gPoUnlocked = 1;" in src and "nvaccel_pageoff_unlocked_wait, CTLFLAG_RW" in src)
 print("FAILED" if fails else "PASS"); sys.exit(1 if fails else 0)
