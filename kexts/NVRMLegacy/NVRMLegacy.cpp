@@ -227,6 +227,8 @@ public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void wakeRm();
+    void publishCard(const char *name, NvU32 ramKb);
+    bool fNamed = false;         // the card's name is published
     void letDesktopStart();
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                            IOUserClient **handler) override;
@@ -339,24 +341,43 @@ bool NVRMLegacy::askRm(bool say)
         LOG("RM check: gpu id 0x%x device %u.%u; status info 0x%x device 0x%x subdevice 0x%x arch 0x%x; chip 0x%x+0x%x rev 0x%x",
             found, info.deviceInstance, info.subDeviceInstance, sInfo, sDev, sSub, sArch,
             arch.architecture, arch.implementation, arch.revision);
-        if (sSub == NV_OK) {
-            const NvrmlCtrl *nc = nvrml_ctrl_find(NV2080_CTRL_CMD_GPU_GET_NAME_STRING);
-            char name[132] = {};
-            const NV_STATUS sName = NvRmControl(c, kSub, nc->cmd, name, nc->old);
-            name[4 + 63] = 0;
-            NV2080_CTRL_FB_INFO ram = {};
-            ram.index = NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE;
-            NV2080_CTRL_FB_GET_INFO_PARAMS fb = {};
-            fb.fbInfoListSize = 1; fb.fbInfoList = NV_PTR_TO_NvP64(&ram);
-            const NV_STATUS sFb = NvRmControl(c, kSub, NV2080_CTRL_CMD_FB_GET_INFO, &fb, sizeof fb);
+    }
+    if (sSub == NV_OK && (say || !fNamed)) {
+        const NvrmlCtrl *nc = nvrml_ctrl_find(NV2080_CTRL_CMD_GPU_GET_NAME_STRING);
+        char name[132] = {};
+        const NV_STATUS sName = NvRmControl(c, kSub, nc->cmd, name, nc->old);
+        name[4 + 63] = 0;
+        NV2080_CTRL_FB_INFO ram = {};
+        ram.index = NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE;
+        NV2080_CTRL_FB_GET_INFO_PARAMS fb = {};
+        fb.fbInfoListSize = 1; fb.fbInfoList = NV_PTR_TO_NvP64(&ram);
+        const NV_STATUS sFb = NvRmControl(c, kSub, NV2080_CTRL_CMD_FB_GET_INFO, &fb, sizeof fb);
+        if (say) {
             NV0080_CTRL_GPU_GET_CLASSLIST_PARAMS cl = {};
             const NV_STATUS sCl = NvRmControl(c, kDev, NV0080_CTRL_CMD_GPU_GET_CLASSLIST, &cl, sizeof cl);
             LOG("RM check: name '%s' (0x%x), memory %u KB (0x%x), %u classes (0x%x)",
                 name + 4, sName, ram.data, sFb, cl.numClasses, sCl);
         }
+        publishCard(sName == NV_OK ? name + 4 : "", sFb == NV_OK ? ram.data : 0);
     }
     NvRmFree(c, c, c);
     return ok;
+}
+
+// What About This Mac and System Information show. NVIDIA's own driver leaves "NVIDIA Chip Model" for every card it was not
+// sold with on the Mac, and a memory size that stops at 4 GB. The name is the card's, as its RM gives it.
+void NVRMLegacy::publishCard(const char *name, NvU32 ramKb)
+{
+    if (name[0] && strcmp(name, "Graphics Device") && strcmp(name, "NVIDIA Chip Model")) {
+        char model[80];
+        snprintf(model, sizeof model, "%s%s", strncmp(name, "NVIDIA", 6) ? "NVIDIA " : "", name);
+        fPci->setProperty("model", (void *)model, (unsigned)strlen(model) + 1);
+        fNamed = true;
+    }
+    if (ramKb) {
+        fPci->setProperty("VRAM,totalsize", (UInt64)ramKb * 1024, 64);
+        fPci->setProperty("VRAM,totalMB", (UInt64)ramKb >> 10, 32);
+    }
 }
 
 // 1 while the window server is held back for the card. The boot helper (legacyrm_desktop.sh) switches the display path on
