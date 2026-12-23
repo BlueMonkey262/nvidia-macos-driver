@@ -4234,7 +4234,7 @@ static int nvmtl_keep_verdict(uint32_t s)
                 nvlog("vk: keep witness %u NOT seen after %ld ms (slot holds %u) - pool and pages LEAKED, not reused", s, wait_ms, v);
             return -1;
         }
-        if (us < 1000) sched_yield(); else usleep(50);
+        usleep(us < 1000 ? 20 : 50);   // not sched_yield: XNU may hold the caller back for a 10 ms quantum
     }
 }
 static int g_perf_on = -1;

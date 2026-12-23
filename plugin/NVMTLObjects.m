@@ -291,7 +291,7 @@ static inline int nvmtl_load_keeps(MTLLoadAction a) {
 }
 static void nvmtl_res3_note_use(NVMTLBuffer *b);
 static uint64_t nvmtl_ep_now(void);
-static inline void nvmtl_res3_wait_move(int *rs) { while (__atomic_load_n(rs, __ATOMIC_ACQUIRE) == 2) sched_yield(); }
+static inline void nvmtl_res3_wait_move(int *rs) { while (__atomic_load_n(rs, __ATOMIC_ACQUIRE) == 2) usleep(20); }
 static void nvmtl_res2_kick(int scan);
 static _Atomic int gRes2Scan;
 static Class gNVMTLTexClass;

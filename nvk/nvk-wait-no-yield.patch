@@ -1,0 +1,41 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+@@ -189,7 +189,7 @@
+              : i - 1 < NVRM_GS_N ? __atomic_load_n(&nvrm_gsub_stats[i - 1], __ATOMIC_RELAXED) : 0;
+ }
+ 
+-/* The synchronous flush's back-off (batch 27, measured): pause-spin to 50 us, sched_yield to 1 ms, usleep(50) to
++/* The synchronous flush's back-off (batch 27, measured): pause-spin to 50 us, usleep(20) to 1 ms, usleep(50) to
+  * 20 ms, then usleep(200).  The old tail also polled osEvent, a dup of /dev/null that returns at once on macOS. */
+ void
+ nvkmd_nvrm_wait_backoff(int64_t waited_ns)
+@@ -200,7 +200,10 @@
+ #endif
+       return;
+    }
+-   if (waited_ns < 1000000) { sched_yield(); return; }
++   /* No sched_yield: XNU's swtch_pri drops the caller to the lowest priority for up to a 10 ms quantum, so while an app
++    * starts the waiter often woke 10 ms after the GPU was done. Four app launches, waits of 0.3 ms that took 9.5 ms or
++    * more: 97 with sched_yield, 9 with usleep(20). */
++   if (waited_ns < 1000000) { usleep(20); return; }
+    if (waited_ns < 20000000) { usleep(50); return; }
+    usleep(200);
+ }
+@@ -1367,7 +1370,7 @@
+       // batch 27  — THE WAIT WAS THE SLEEP, NOT THE GPU. A warm Vision optical-flow run spent 5.68 s
+       // of 13.2 s inside the usleep below (sample, 1 ms interval), and poll+usleep(200) measured 445 us MEDIAN per
+       // iteration on the test machine (500 trials) — so every flush paid >= 0.445 ms whether the GPU took 20 us or 20 ms.
+-      // Tiered by time since submit: pause-spin 50 us, sched_yield to 1 ms, usleep(50) (79 us measured) to 20 ms,
++      // Tiered by time since submit: pause-spin 50 us, usleep(20) to 1 ms, usleep(50) (79 us measured) to 20 ms,
+       // then the old poll+usleep(200). The semaphore, fault and deadline checks above still run EVERY iteration.
+       // CPU bound: at most ~1 ms of yielding per flush; a long dispatch costs what it cost before.
+       {
+@@ -1381,7 +1384,7 @@
+          // b73: sleep on the device's graphics completion event (kext selector 6) instead of polling
+          if (nvrm_flush_sleep(ctx, semAdr, ctx->wSeq))
+             continue;
+-         if (waitedUs < 1000) { sched_yield(); continue; }
++         if (waitedUs < 1000) { usleep(20); continue; }   /* not sched_yield: nvkmd_nvrm_wait_backoff */
+          if (waitedUs < 20000) { usleep(50); continue; }
+       }
+       // b73: WAS poll on ctx->osEvent (a /dev/null dup that returned at once); with no per-channel event the fd
