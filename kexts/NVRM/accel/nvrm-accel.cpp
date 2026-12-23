@@ -1910,6 +1910,13 @@ static bool nvSurfIsPending(unsigned int id)
 static int gPoUnlocked = 0;
 static SInt64 gCntPoUnlocked, gCntPoNotOwner;
 static int gPoUnlockedMaxUs;
+// The copy itself without the accelerator lock. A CPU lock of a full-screen picture (a capture app locks every frame) copies
+// 8 MB; on a card in a 4-lane slot that is 3-6 ms in which WindowServer could neither draw nor submit.
+static int gPoUnlockedCopy = 0;
+static SInt64 gCntPoCopied, gCntPoCopyAgain;
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_pageoff_unlocked_copy, CTLFLAG_RW | CTLFLAG_LOCKED, &gPoUnlockedCopy, 0, "1 = a page-off copies without the accelerator lock");
+NVACCEL_CNT(nvaccel_pageoff_unlocked_copies, gCntPoCopied, "page-offs copied without the accelerator lock");
+NVACCEL_CNT(nvaccel_pageoff_copied_again,    gCntPoCopyAgain, "of these, repeated under the lock because the picture changed meanwhile");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_pageoff_unlocked_wait, CTLFLAG_RW | CTLFLAG_LOCKED, &gPoUnlocked, 0, "1 = a page-off waits for the GPU without the accelerator lock");
 NVACCEL_CNT(nvaccel_pageoff_unlocked_waits,   gCntPoUnlocked, "page-offs that waited for the GPU without the accelerator lock");
 NVACCEL_CNT(nvaccel_pageoff_locked_not_owner, gCntPoNotOwner, "page-offs with a pending surface that waited locked because the thread was not the lock's owner at one level");
@@ -2194,6 +2201,7 @@ static unsigned nvAccelSurfDirty(void *cache, NVResource *res, unsigned plane)
     if (type != 0xc0 || (fl & 0x8000) || !valid || plane > 15) return NVRM_SS_NO_CACHE;
     if (!gNVSVPendLock) gNVSVPendLock = IOSimpleLockAlloc();
     if (!nvSVPend(_ZNK9IOSurface12getSurfaceIDEv(*(void *volatile *)((unsigned char *)cache + 0x10)), 1, res)) return NVRM_SS_NO_CACHE;
+    res->fDirtyGen++;
     _ZN20IOSurfaceDeviceCache10setCurrentEv(cache);
     valid[6] |= (unsigned short)(1u << plane);
     valid[0] &= (unsigned short)~(1u << plane);
@@ -2430,6 +2438,19 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     unsigned long long pages = (len + 4095) >> 12;
     bool ok = false; unsigned st = NVRM_SS_OFF; unsigned long long usec = 0, cpuUs = 0;
     bool staged = false;
+    // What the copy reads is taken down first: without the lock the family may change the resource. The memory itself is held
+    // by the copy (NVRMLegacy's grant), the surface and the resource by us.
+    void *const vram = vm->fRmHandle; const unsigned long long cookie = vm->fAllocationCookie; const unsigned gen = fDirtyGen;
+    NVAccel *const ua = gPoUnlockedCopy ? NVAccel::resolve(fAccel) : nullptr;
+    const bool unlocked = ua && ua->mayRelease();
+    NVHold holdSurf; bool relocked = false;
+    if (unlocked) {
+        if (!holdRes.o) { retain(); holdRes.o = this; }
+        if (!holdAccel.o) { ua->retain(); holdAccel.o = ua; }
+        ((OSObject *)surf)->retain(); holdSurf.o = (OSObject *)surf;
+        nvFamUnlock(ua);
+    }
+  again:
     if (IOLock *lk = nvSVStageLock()) {
         IOLockLock(lk);
         IOBufferMemoryDescriptor *sb = nvSVStage(len);
@@ -2439,7 +2460,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         if (spa) {
             for (unsigned long long k = 0; k < pages; k++) spa[k] = sp + k * 4096;
             struct NVRMSurfPageoff q; nvSVZero(&q, sizeof q);
-            q.version = NVRM_SS_RM_VERSION; q.status = NVRM_SS_OFF; q.kapiDevice = h.kapiDevice; q.kapiMemory = vm->fRmHandle;
+            q.version = NVRM_SS_RM_VERSION; q.status = NVRM_SS_OFF; q.kapiDevice = h.kapiDevice; q.kapiMemory = vram;
             q.pages = spa; q.pageCount = pages; q.length = len;
             IOService *nvrm = nvAccelNVRM(fAccel);
             const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEOFF);
@@ -2473,7 +2494,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         }
         if (i == pages) {
             struct NVRMSurfPageoff q; nvSVZero(&q, sizeof q);
-            q.version = NVRM_SS_RM_VERSION; q.status = NVRM_SS_OFF; q.kapiDevice = h.kapiDevice; q.kapiMemory = vm->fRmHandle;
+            q.version = NVRM_SS_RM_VERSION; q.status = NVRM_SS_OFF; q.kapiDevice = h.kapiDevice; q.kapiMemory = vram;
             q.pages = pa; q.pageCount = pages; q.length = len;
             IOService *nvrm = nvAccelNVRM(fAccel);
             const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEOFF);
@@ -2483,6 +2504,24 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
             if (st == 0x65u) mayUnwire = false;
         }
         IOFree(pa, pages * sizeof *pa);
+    }
+    if (holdSurf.o && !relocked) {     // the stage lock is given back by now: never both, in this order
+        nvFamLock(ua, false); relocked = true;
+        OSAddAtomic64(1, &gCntPoCopied);
+        void *const c2 = *(void *volatile *)(r + kNvResCache);
+        NVVidMemory *const v2 = nvres_vidmem(this);
+        const bool same = r[kNvResType] == 0xc0 && c2 && *(void *volatile *)((unsigned char *)c2 + 0x10) == surf && v2 == vm && vm->fRmHandle == vram &&
+                          vm->fAllocationCookie == cookie;
+        if (!same) {                  // the family took the resource apart: what it does then is up to it
+            if (mayUnwire) md->complete(kIODirectionNone);
+            NV_FAM_PAGEOFF(ev, a1, out, a3);
+            return;
+        }
+        if (fDirtyGen != gen && mayUnwire) {   // drawn again while we copied: once more, holding the lock
+            OSAddAtomic64(1, &gCntPoCopyAgain);
+            ok = staged = false; st = NVRM_SS_OFF;
+            goto again;
+        }
     }
     if (mayUnwire) md->complete(kIODirectionNone);
     else ALOG("surfvram pageoff: res %p CE copy TIMED OUT -- surface pages stay wired (%llu B)", this, len);

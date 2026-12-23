@@ -75,6 +75,7 @@ public:
     // before trusting the family bit, so VRAM re-allocated under the same resource counts as unwritten again (a parked
     // allocation that comes back keeps its cookie, and so its record). 0 = never written.
     unsigned long long fPluginWroteCookie = 0;
+    unsigned fDirtyGen = 0;   // GPU writes marked so far: a copy made without the accelerator lock is current only if this did not move
 };
 OSDefineMetaClassAndStructors(NVResource, IOAccelResource2)
 class NVSysMemory : public IOAccelSysMemory {
