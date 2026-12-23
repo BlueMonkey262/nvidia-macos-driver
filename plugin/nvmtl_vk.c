@@ -9460,6 +9460,30 @@ int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_byte
     for (uint32_t y = 0; y < rows; y++) memcpy((uint8_t *)dst + y * row_bytes, src + (size_t)y * cols * bpp, (size_t)cols * bpp);
     return 0;
 }
+// Host buffers for whole-surface uploads, a few kept between uses.
+static nvk_buffer g_surface_stage[4]; static pthread_mutex_t g_surface_stage_mu = PTHREAD_MUTEX_INITIALIZER;
+int nvmtl_vk_surface_stage_get(size_t bytes, nvk_buffer *out)
+{
+    memset(out, 0, sizeof *out);
+    pthread_mutex_lock(&g_surface_stage_mu);
+    for (int i = 0; i < 4; i++) if (g_surface_stage[i].buf && g_surface_stage[i].size >= bytes) { *out = g_surface_stage[i]; memset(&g_surface_stage[i], 0, sizeof g_surface_stage[i]); break; }
+    pthread_mutex_unlock(&g_surface_stage_mu);
+    if (out->buf) return 0;
+    if (nvmtl_vk_buffer_create(bytes, 1, out)) { memset(out, 0, sizeof *out); return -1; }
+    return 0;
+}
+void nvmtl_vk_surface_stage_put(nvk_buffer *b)
+{
+    if (!b->buf) return;
+    nvk_buffer old = *b; memset(b, 0, sizeof *b);
+    pthread_mutex_lock(&g_surface_stage_mu);
+    int at = -1;
+    for (int i = 0; i < 4 && at < 0; i++) if (!g_surface_stage[i].buf) at = i;
+    for (int i = 0; i < 4 && at < 0; i++) if (g_surface_stage[i].size < old.size) at = i;   // the smaller one goes
+    if (at >= 0) { nvk_buffer t = g_surface_stage[at]; g_surface_stage[at] = old; old = t; }
+    pthread_mutex_unlock(&g_surface_stage_mu);
+    if (old.buf) nvmtl_vk_buffer_destroy(&old);
+}
 // The readback counterpart of nvmtl_vk_image_write_host: the GPU copies the image straight into the surface's own
 // pages (imported as a buffer), so a surface without family VRAM (a 256 MB BAR1 that is full refuses whole windows)
 // costs one copy on the GPU instead of a copy into the staging buffer plus a CPU memcpy of every row.
@@ -11608,6 +11632,7 @@ static int image_pool_legacy_rm(void)
     IOObjectRelease(s);
     return 1;
 }
+int nvmtl_vk_legacy_rm(void) { return image_pool_legacy_rm(); }
 /* NVMTL_IMAGE_POOL=1 (0 turns it off; unset, on behind NVRMLegacy only, where every allocation is several slow calls and an
    app launch stalls the window server with them): ordinary optimal colour images of up to NVMTL_POOL_MAX bytes share VRAM blocks of their own, the
    same way. External, linear, placed and dedicated images keep their paths. Returns -1 when the image is to be bound the

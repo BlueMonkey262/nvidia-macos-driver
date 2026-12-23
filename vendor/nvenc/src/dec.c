@@ -29,7 +29,7 @@ int h264dec_open(H264Dec *d, Rm *rm, unsigned maxW, unsigned maxH)
         { &d->setup, 0x10000 }, { &d->bs, d->auCap + 0x10000 }, { &d->offs, 0x2000 }, { &d->status, 0x1000 },
         { &d->coloc, mbs * 256 * DEC_SURFACES }, { &d->hist, 8u << 20 }, { &d->mbhist, 8u << 20 }, { &d->sem, 0x1000 } };
     d->vid = rm->legacy;
-    if (d->vid && gpucopy_open(&d->copy, rm, (d->pitch + 64) * d->maxH * 2)) return -1;
+    if (d->vid && gpucopy_open(&d->copy, rm, (d->pitch + 64) * d->maxH * 2, 1)) return -1;
     for (size_t i = 0; i < sizeof b / sizeof b[0]; i++) {
         const bool v = d->vid && (b[i].m == &d->coloc || b[i].m == &d->hist || b[i].m == &d->mbhist);   // only the engine uses these
         if (rm_mem_alloc(rm, b[i].m, (b[i].size + 0xfff) & ~(size_t)0xfff, 0x1000, !v, !v, true) || (v && gpucopy_clear(&d->copy, b[i].m))) { fprintf(stderr, "dec: alloc failed\n"); return -1; }

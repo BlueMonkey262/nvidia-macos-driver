@@ -217,7 +217,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
             if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
             for (NVMTLTexture *t in part->surfaces) {
                 if (!t->_surf || !t->_vramOn) continue;
-                const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf), plane = (uint32_t)t->_plane;
+                const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf), plane = (uint32_t)nvmtl_vram_plane(t);
                 NSNumber *key = @(((uint64_t)sid << 8) | (plane & 0xffu)), *done = marked[key];
                 if (!done) { done = @(nvmtl_vk_surface_dirty(sid, plane)); marked[key] = done; }
                 if (!done.intValue) [dirtied addObject:t];

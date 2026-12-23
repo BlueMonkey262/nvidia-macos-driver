@@ -122,7 +122,7 @@ typedef struct {
     struct { VTEncoderFrameRef frame; CMTime pts, dur; bool valid; } hid;
     // statistics (NVENCVT_STATS=<file> or the flag file /tmp/nvencvt.stats: a line every 2 s to that file /
     // /tmp/nvencvt-stats.log)
-    FILE *bcFile; int bcX, bcY, bcS; long bcLast; unsigned bcN, bcBack, bcRep, bcSkip; double bcT0; unsigned bcSid, bcSeed, bcSeedPre; double bcPts;
+    FILE *bcFile; int bcX, bcY, bcS; long bcLast; unsigned bcN, bcBack, bcRep, bcSkip; double bcT0; unsigned bcSid, bcSeed, bcSeedPre; bool saidCard; double bcPts;
     struct { unsigned sid, seed; long v; double t, pts; } bcRing[16]; unsigned bcRingN; unsigned bcSeen[32], bcSeenN; int bcAll;   // frame-counter check (diagnostics)
     FILE *statsFile; double statsT0; unsigned sN, sIdr, sFail; double sCall, sCallMax, sTile, sEng, sEngMax, sTotal, sTotalMax, sBytes;
     OSType lastPf;
@@ -673,6 +673,11 @@ static void load_image(State *s, CVPixelBufferRef img)
     bool l10r = pf == kCVPixelFormatType_ARGB2101010LEPacked;
     bool nv24 = pf == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange || pf == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange;
     bool x444 = pf == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange || pf == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
+    s->enc.extInput = 0;
+    if (!enc_load_surface(&s->enc, CVPixelBufferGetIOSurface(img))) {
+        if (!s->saidCard) { s->saidCard = true; LOG("pictures are read from video memory (no copy through the CPU)"); }
+        return;
+    }
     CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
     if (nv24) enc_load_nv24(&s->enc, CVPixelBufferGetBaseAddressOfPlane(img, 0), CVPixelBufferGetBytesPerRowOfPlane(img, 0),
                             CVPixelBufferGetBaseAddressOfPlane(img, 1), CVPixelBufferGetBytesPerRowOfPlane(img, 1));
@@ -784,7 +789,9 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
         LOG("first frame %.4s %zux%zu matrix %s transfer %s", (char *)&be, CVPixelBufferGetWidth(img), CVPixelBufferGetHeight(img), ms, ts); }
     s->lastPf = pf;
     { IOSurfaceRef ps = CVPixelBufferGetIOSurface(img); s->bcSeedPre = ps ? IOSurfaceGetSeed(ps) : 0; }   // diagnostics: the seed before our lock
-    CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+    // Locking brings a picture that lives in video memory back to the CPU: only when something here reads it.
+    bool locked = !enc_surface_ready(&s->enc, CVPixelBufferGetIOSurface(img));
+    if (locked) CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
     if (!s->dumpEs && (s->frames % 30) == 0 && nvencvt_flag("/tmp/nvencvt.dump") == 0) {   // start a dump (diagnostics)
         char p[128]; snprintf(p, sizeof p, "/tmp/nvencvt-dump-%d.es", (int)getpid()); s->dumpEs = nvencvt_out(p, "wb");
         snprintf(p, sizeof p, "/tmp/nvencvt-dump-%d.nv12", (int)getpid()); s->dumpYuv = bgra || p010 || l10r || s->c444 ? NULL : nvencvt_out(p, "wb");
@@ -801,6 +808,7 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
                      if (s->bcFile) fprintf(s->bcFile, "pid %d session %dx%d: checking a counter at %d,%d block %d\n", (int)getpid(), s->width, s->height, s->bcX, s->bcY, s->bcS); }
                  fclose(f); }
     }
+    if (!locked && (s->bcFile || s->dumpYuv)) { CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly); locked = true; }
     if (s->bcFile && s->bcX + 32 * s->bcS <= s->width && s->bcY + s->bcS <= s->height) {
         // BGRA and l10r (packed 10-bit RGB, which Parsec hands over in some modes): the blocks are black / white, so byte 1
         // stands in for luma (BGRA: green; l10r: green bits 0-5 sit in bits 2-7 of byte 1)
@@ -845,7 +853,7 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
         }
         if (--s->dumpYuvLeft == 0) { fclose(s->dumpYuv); s->dumpYuv = NULL; }
     }
-    CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+    if (locked) CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
     bool forceIdr = false;
     if (props) { CFTypeRef k = CFDictionaryGetValue(props, kVTEncodeFrameOptionKey_ForceKeyFrame); forceIdr = k && CFGetTypeID(k) == CFBooleanGetTypeID() && CFBooleanGetValue(k); }
     if (s->bf) {   // reordering (T7.03): anchors wait for nothing, the frames before one wait for it

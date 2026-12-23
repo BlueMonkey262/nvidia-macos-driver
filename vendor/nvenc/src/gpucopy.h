@@ -14,10 +14,14 @@ typedef struct {
 } GpuCopy;
 typedef struct { const RmMem *src; size_t pitch, rows; size_t x, y, width, height; uint8_t *dst; size_t stride; } GpuPlane;   // sizes in bytes and rows
 
-int  gpucopy_open(GpuCopy *g, Rm *rm, size_t stageBytes);        // stageBytes: the largest picture, both planes; 0 = ok
+// stageBytes: the largest picture, both planes; ce: the copy engine by its number; 0 = ok
+int  gpucopy_open(GpuCopy *g, Rm *rm, size_t stageBytes, NvU32 ce);
 void gpucopy_close(GpuCopy *g);
 int  gpucopy_clear(GpuCopy *g, const RmMem *m);                  // fill with zeroes
 int  gpucopy_planes(GpuCopy *g, const GpuPlane *p, int n);       // NVDEC's tiles (gob_height 0) to rows; 0 = ok
+// The other way: rows in video memory to the encoder's tiles. 0 = ok
+typedef struct { NvU64 src; size_t stride, width, height; NvU64 dst; size_t pitch, rows; } GpuTile;   // GPU addresses, sizes in bytes and rows
+int  gpucopy_tile(GpuCopy *g, const GpuTile *p, int n);
 // The next picture's planes lie in this buffer (owner: the CoreFoundation object that keeps it, an IOSurface; it is retained while
 // the GPU knows its pages). gpucopy_planes then has the GPU write there instead of copying with the CPU.
 void gpucopy_target(GpuCopy *g, const void *owner, void *base, size_t size);
