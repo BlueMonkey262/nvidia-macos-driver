@@ -1,0 +1,36 @@
+diff -ruN a/src/nouveau/vulkan/nvk_descriptor_set.c b/src/nouveau/vulkan/nvk_descriptor_set.c
+--- a/src/nouveau/vulkan/nvk_descriptor_set.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set.c
+@@ -863,7 +863,7 @@
+ 
+    struct nvk_descriptor_writer w;
+    nvk_descriptor_writer_init_set(pdev, &w, set);
+-   for (uint32_t b = 0; b < layout->binding_count; b++) {
++   for (uint32_t b = 0; b < layout->immutable_binding_end; b++) {
+       if (layout->binding[b].type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+           layout->binding[b].type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+          continue;
+diff -ruN a/src/nouveau/vulkan/nvk_descriptor_set_layout.c b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+--- a/src/nouveau/vulkan/nvk_descriptor_set_layout.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+@@ -280,6 +280,7 @@
+ 
+       if (binding_has_immutable_samplers(binding)) {
+          layout->binding[b].immutable_samplers = samplers;
++         layout->immutable_binding_end = MAX2(layout->immutable_binding_end, b + 1);
+          samplers += binding->descriptorCount;
+          for (uint32_t i = 0; i < binding->descriptorCount; i++) {
+             VK_FROM_HANDLE(nvk_sampler, sampler, binding->pImmutableSamplers[i]);
+diff -ruN a/src/nouveau/vulkan/nvk_descriptor_set_layout.h b/src/nouveau/vulkan/nvk_descriptor_set_layout.h
+--- a/src/nouveau/vulkan/nvk_descriptor_set_layout.h
++++ b/src/nouveau/vulkan/nvk_descriptor_set_layout.h
+@@ -60,6 +60,9 @@
+    /* Number of bindings in this descriptor set */
+    uint32_t binding_count;
+ 
++   /* 1 + the last binding with immutable samplers, 0 when there is none: what a new set has to look through */
++   uint32_t immutable_binding_end;
++
+    /* Address to the embedded sampler descriptor buffer.
+     *
+     * This is allocated from nvk_device::heap and has the size
