@@ -30,20 +30,29 @@ pictures() { local f b; f=$(rd nvaccel_iop_ok); b=$(rd nvaccel_iop_blank); echo 
 nap() { sleep "$1" & wait $!; }
 
 # A restart or shutdown during settle: a start that already showed a picture is a good one, or two quick restarts in a row
-# would switch the card off. Without a picture the start keeps counting as failed.
+# would switch the card off. macOS ends the login window before this script, so it goes by what settle saw last. Without a
+# picture the start keeps counting as failed.
+seen=0
 cut_short() {
-  if pgrep -x WindowServer >/dev/null && [ "$(pictures)" -gt 0 ]; then echo 0 > "$TRIES"; sync; say "shut down while checking, with a picture on the screen; counted as working"; fi
+  if [ "$seen" = 1 ]; then echo 0 > "$TRIES"; sync; say "shut down while checking, after a picture on the screen; counted as working"
+  else say "shut down while checking, before a picture; counted as failed"; fi
   exit 0
 }
 
 # waits for a login window that keeps its process and shows a picture; then this start counts as good. Frames alone do not
 # count: nvaccel_iop_blank has the ones that were a single colour, and a black screen consists of those
 settle() {
-  local ws frames blank
+  local ws='' now frames blank i=0 crashed=0
   trap cut_short TERM
-  nap 8; ws=$(pgrep -x WindowServer)
-  nap 15; frames=$(pictures); blank=$(rd nvaccel_iop_blank)
-  if [ -n "$ws" ] && [ "$(pgrep -x WindowServer)" = "$ws" ] && [ "$frames" -gt 0 ]; then
+  while [ $i -lt 23 ]; do
+    nap 1; i=$((i + 1)); now=$(pgrep -x WindowServer)
+    [ -n "$now" ] || continue                   # gone: a crash (another one follows) or the end of a shutdown
+    [ -z "$ws" ] || [ "$now" = "$ws" ] || [ $i -le 8 ] || { crashed=1; seen=0; }
+    ws=$now
+    [ $crashed = 0 ] && [ "$(pictures)" -gt 0 ] && seen=1
+  done
+  frames=$(pictures); blank=$(rd nvaccel_iop_blank)
+  if [ $crashed = 0 ] && [ -n "$ws" ] && [ "$(pgrep -x WindowServer)" = "$ws" ] && [ "$frames" -gt 0 ]; then
     echo 0 > "$TRIES"; say "the card draws the desktop ($frames frames with a picture so far)"
   elif [ "$1" = restarted ] && logged_in; then echo 0 > "$TRIES"; say "somebody logged in while this was checking; counted as working"
   else say "the login window did not settle (process ${ws:-none}, frames with a picture $frames of $((frames + ${blank:-0}))); attempt $((tries + 1)) of 2"; fi
