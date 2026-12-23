@@ -108,6 +108,14 @@ struct nmh_stats {
 /* Something else wrote to the scan-out (a flip back to the boot surface, a mode change): the next frame stores it all. */
 static inline void nmh_shadow_invalidate(struct nmh_shadow *sh) { if (sh) sh->valid = 0; }
 
+/* Two pixels at once: a 1920x1080 frame word by word took 40 % of a core at 90 frames a second. */
+static inline int nmh_same2(const volatile uint32_t *a, const uint32_t *b)
+{
+    uint64_t x, y;
+    __builtin_memcpy(&x, (const void *)(uintptr_t)a, 8); __builtin_memcpy(&y, b, 8);
+    return x == y;
+}
+
 /* Returns 0, or -1 when the geometry cannot be presented (nothing is stored). 'spitch' and 'dpitch' are in bytes. A
  * destination row shorter than the source row shows the left part of the frame, as the existing loop did. */
 static inline int nmh_present(struct nmh_shadow *sh, const volatile uint32_t *src, uint32_t w, uint32_t h,
@@ -130,13 +138,15 @@ static inline int nmh_present(struct nmh_shadow *sh, const volatile uint32_t *sr
         uint32_t *shp = (sh && sh->buf && sh->w == w && sh->h == h) ? sh->buf + (uint64_t)y * w : (uint32_t *)0;
         uint32_t x0 = 0, x1 = words;       /* [x0, x1) to store */
         if (usable) {
-            for (x0 = 0; x0 < words && sp[x0] == shp[x0]; x0++) {}
+            while (x0 + 2 <= words && nmh_same2(sp + x0, shp + x0)) x0 += 2;
+            for (; x0 < words && sp[x0] == shp[x0]; x0++) {}
             if (x0 == words) continue;
-            for (x1 = words; x1 > x0 && sp[x1 - 1] == shp[x1 - 1]; x1--) {}
+            while (x1 >= x0 + 2 && nmh_same2(sp + x1 - 2, shp + x1 - 2)) x1 -= 2;
+            for (; x1 > x0 && sp[x1 - 1] == shp[x1 - 1]; x1--) {}
         }
         if (from10) for (x = x0; x < x1; x++) dp[x] = nv_iop_l10r_to_x8r8g8b8(sp[x]);
-        else        for (x = x0; x < x1; x++) dp[x] = sp[x];
-        if (shp) for (x = x0; x < x1; x++) shp[x] = sp[x];
+        else        __builtin_memcpy((void *)(uintptr_t)(dp + x0), (const void *)(uintptr_t)(sp + x0), (uint64_t)(x1 - x0) * 4);
+        if (shp) __builtin_memcpy(shp + x0, (const void *)(uintptr_t)(sp + x0), (uint64_t)(x1 - x0) * 4);
         if (!st->rows) st->first = y;
         st->last = y; st->rows++; st->words += x1 - x0;
     }

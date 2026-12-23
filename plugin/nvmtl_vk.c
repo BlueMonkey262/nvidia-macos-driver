@@ -11564,10 +11564,12 @@ static int private_pool_buffer_create(size_t size, nvk_buffer *out)
     g_buf_made++;
     return 0;
 }
-/* 1 where NVIDIA's old driver runs the card behind NVRMLegacy (Maxwell, Pascal). */
+/* 1 where NVIDIA's old driver runs the card behind NVRMLegacy (Maxwell, Pascal), and on Volta (NVRMNoScreen): its desktop
+   is held up by the same calls into the driver, not by the card. */
 static int image_pool_legacy_rm(void)
 {
     io_service_t s = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVRMLegacy"));
+    if (!s) s = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVRMNoScreen"));
     if (!s) return 0;
     IOObjectRelease(s);
     return 1;

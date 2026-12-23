@@ -1650,7 +1650,7 @@ static uint64_t nvmtl_ic_env_u64(const char *name, uint64_t def)
 static int nvmtl_ic_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_SURF_IMPORT_CACHE"); on = e && *e ? e[0] == '1' : nvmtl_on_legacy_rm();
+    if (on < 0) { const char *e = getenv("NVMTL_SURF_IMPORT_CACHE"); on = e && *e ? e[0] == '1' : nvmtl_on_legacy_rm() || nvmtl_video_external_only();   // and on Volta
                   nvlog("family VRAM import cache %s (NVMTL_SURF_IMPORT_CACHE=%s)", on ? "on" : "off", e ?: "unset"); }
     return on;
 }
