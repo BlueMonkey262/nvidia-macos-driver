@@ -38,6 +38,7 @@ static void nvrml_objs_free(void *p, size_t n) { IOFree(p, n); }
 #include "nvrm_gpuva_abi.h"
 #define NVRM_SS_KERNEL_ABI 1
 #include "nvrm_surfshare_abi.h"
+#include "nvrm_surf_delta.h"
 
 extern "C" {
 #include "nvtypes.h"
