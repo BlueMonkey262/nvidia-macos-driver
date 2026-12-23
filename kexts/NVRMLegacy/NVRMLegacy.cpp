@@ -139,7 +139,7 @@ static NV_STATUS allocMem(NvU32 hClient, NvU32 hParent, NvU32 h, NvU32 cls, NV_M
 }
 
 // One host-memory import: user pages wired and mapped into the kernel for the RM, released on free or close.
-struct HostMem { NvU32 hClient, hMemory; IOMemoryDescriptor *md; IOMemoryMap *map; };
+struct HostMem { NvU32 hClient, hMemory; IOMemoryDescriptor *md; };
 // One CPU mapping the RM made: the user sees only `cookie`.
 struct MapRec { NvU64 cookie; NvU32 hClient, hDevice, hMemory; void *kva; NvU64 len;
                 IOMemoryDescriptor *md; IOMemoryMap *umap;
@@ -1107,7 +1107,6 @@ void NVRMLegacyClient::releaseHostMem(NvU32 hClient, NvU32 hMemory)
     for (unsigned i = 0; i < top; i++) {
         HostMem &h = fOwner->fT->fHost[i];
         if (!h.md || h.hClient != hClient || (hMemory && h.hMemory != hMemory)) continue;
-        if (h.map) h.map->release();
         h.md->complete(); h.md->release();
         h = HostMem{};
     }
@@ -1133,12 +1132,13 @@ IOReturn NVRMLegacyClient::clientClose(void)
 {
     if (OSCompareAndSwap(0, 1, &fClosed) && fOwner) {
         IOLockLock(fOwner->fLock);
-        // Freeing an RM client frees every object under it; drop its CPU mappings and host imports first.
+        // Freeing an RM client frees every object under it; drop its CPU mappings first. Imported
+        // pages are let go last: until the RM has freed them the GPU can still write to them.
         for (NvU32 &h : fClients) {
             if (!h) continue;
             releaseMaps(h, 0);
-            releaseHostMem(h, 0);
             NvRmFree(h, h, h);
+            releaseHostMem(h, 0);
             fObjs.drop(h, 0);
             h = 0;
         }
@@ -1444,35 +1444,39 @@ NV_STATUS NVRMLegacyClient::alloc(NVOS21_PARAMETERS *p)
     return st;
 }
 
-// NVOS02: only host-memory import (OS descriptor) is offered. The user range is wired and mapped into the kernel,
-// and that kernel mapping is what the RM is given.
+// NVOS02: only host-memory import (OS descriptor) is offered. From a kernel client the RM takes the IOMemoryDescriptor
+// itself, not an address: it asks it for its length and its physical pages (an address there is a panic). It keeps no
+// reference, so the wired descriptor stays in fHost until the RM object is freed.
 NV_STATUS NVRMLegacyClient::allocMemory(nv_ioctl_nvos02_parameters_with_fd *w)
 {
     NVOS02_PARAMETERS *p = &w->params;
-    if (!ownsClient(p->hRoot)) return NV_ERR_INVALID_CLIENT;
+    // The import comes through the device node, the RM client was made through the control node: two connections of one
+    // process. The other connection cannot go away here: clientClose takes the lock this call holds.
+    NVRMLegacyClient *holder = ownsClient(p->hRoot) ? this : nullptr;
+    for (NVRMLegacyClient *c : fOwner->fT->fConns) if (!holder && c && c->fTask == fTask && c->ownsClient(p->hRoot)) holder = c;
+    if (!holder) return NV_ERR_INVALID_CLIENT;
     if (p->hClass != NV01_MEMORY_SYSTEM_OS_DESCRIPTOR) return NV_ERR_NOT_SUPPORTED;
     user_addr_t ua = (user_addr_t)NvP64_VALUE(p->pMemory);
     NvU64 len = p->limit + 1;
-    if (!ua || !len || len > (1ULL << 32) || (ua & PAGE_MASK)) return NV_ERR_INVALID_ARGUMENT;
+    if (!ua || !len || len > (1ULL << 32) || (ua & PAGE_MASK) || (len & PAGE_MASK)) return NV_ERR_INVALID_ARGUMENT;
+    if (p->flags & 0x80000) return NV_ERR_NOT_SUPPORTED;   // the RM would map the pages into the kernel as well; never asked for
     HostMem *slot = nullptr;
     unsigned usedHost = 0;
     unsigned &hostTop = fOwner->fT->hostTop;
     for (unsigned i = 0; i < hostTop; i++) { HostMem &h = fOwner->fT->fHost[i]; if (h.md) usedHost++; else if (!slot) slot = &h; }
     if (!slot && hostTop < kMaxHostMem) slot = &fOwner->fT->fHost[hostTop];
     if (!fSystem && userShareFull(usedHost, kMaxHostMem)) return NV_ERR_INSUFFICIENT_RESOURCES;
-    if (!slot || !fObjs.room()) return NV_ERR_INSUFFICIENT_RESOURCES;
+    if (!slot || !holder->fObjs.room()) return NV_ERR_INSUFFICIENT_RESOURCES;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(ua, len, kIODirectionInOut, fTask);
     if (!md) return NV_ERR_NO_MEMORY;
     if (md->prepare() != kIOReturnSuccess) { md->release(); return NV_ERR_INVALID_ADDRESS; }
-    IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
-    if (!map) { md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
-    void *kva = (void *)map->getVirtualAddress();
+    void *object = md;
     NvU64 limit = p->limit;
-    NV_STATUS st = NvRmAllocMemory64(p->hRoot, p->hObjectParent, p->hObjectNew, p->hClass, p->flags, &kva, &limit);
-    if (st != NV_OK) { map->release(); md->complete(); md->release(); return st; }
+    NV_STATUS st = NvRmAllocMemory64(p->hRoot, p->hObjectParent, p->hObjectNew, p->hClass, p->flags, &object, &limit);
+    if (st != NV_OK) { md->complete(); md->release(); return st; }
     if (slot == &fOwner->fT->fHost[hostTop]) hostTop++;
-    *slot = HostMem{ p->hRoot, p->hObjectNew, md, map };
-    fObjs.add(p->hRoot, p->hObjectNew, p->hObjectParent, p->hClass);
+    *slot = HostMem{ p->hRoot, p->hObjectNew, md };
+    holder->fObjs.add(p->hRoot, p->hObjectNew, p->hObjectParent, p->hClass);
     return NV_OK;
 }
 
@@ -1658,15 +1662,19 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
         if (size != sizeof(NVOS00_PARAMETERS)) { r = kIOReturnBadArgument; break; }
         NVOS00_PARAMETERS *p = (NVOS00_PARAMETERS *)data;
         if (!ownsClient(p->hRoot)) { p->status = NV_ERR_INVALID_CLIENT; break; }
-        // Every user mapping and host import that the free can destroy goes first. Memory objects live under a
+        // Every user mapping that the free can destroy goes first; imported pages go after it, and only if it succeeded,
+        // because until then the GPU can still reach them. Memory objects live under a
         // device or subdevice, so freeing the client or one of those tears down all of the client's mappings;
         // freeing anything else tears down the mappings of that object only. Done before the free, and kept done
         // if the free then fails: losing a mapping is safe, a mapping that outlives its pages is not.
         const bool wide = p->hObjectOld == p->hRoot || !isLeaf(p->hRoot, p->hObjectOld);
         releaseMaps(p->hRoot, wide ? 0 : p->hObjectOld);
-        releaseHostMem(p->hRoot, wide ? 0 : p->hObjectOld);
         p->status = NvRmFree(p->hRoot, p->hObjectParent, p->hObjectOld);
         if (p->status == NV_OK) {
+            // Only the client's or device's own free takes every import with it; a subdevice's does not.
+            const NvrmlObj *o = fObjs.find(p->hRoot, p->hObjectOld);
+            const bool all = p->hObjectOld == p->hRoot || (o && o->cls == 0x0080);
+            releaseHostMem(p->hRoot, all ? 0 : p->hObjectOld);
             if (p->hObjectOld == p->hRoot) { fObjs.drop(p->hRoot, 0); dropClient(p->hRoot); }
             else fObjs.drop(p->hRoot, p->hObjectOld);
         }
