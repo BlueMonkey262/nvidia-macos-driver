@@ -1,3 +1,16 @@
+diff -ruN a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -2906,7 +2906,8 @@
+    OPT(nir, nir_opt_load_store_vectorize, &vectorize_opts);
+ 
+    /* speed267: after the vectorizer, so a hoisted b32 pair is already one b64 when it becomes predicated */
+-   if (!raw_pressure && OPT(nir, nak_cg_predload)) {
++   /* a predicated global load exists from SM73 on (has_load_global_bounded); older encoders assert on it */
++   if (nak->sm >= 73 && !raw_pressure && OPT(nir, nak_cg_predload)) {
+       nak_optimize_nir(nir, nak);
+       if (OPT(nir, nak_cg_punroll))
+          nak_optimize_nir(nir, nak);
 diff -ruN a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
