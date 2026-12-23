@@ -2043,6 +2043,9 @@ IOReturn NVRM::go(uint32_t pass)
             // dead fails the GPU at the first timeout instead of the third (see nvrmGspTimeoutFatal). A live heartbeat keeps
             // the RM's own count. Set before nvregdwords so RmGspTimeoutClassification=0 there still wins.
             rm_write_registry_dword(NULL, NULL, "RmGspTimeoutClassification", 1);
+#ifdef NVV_CORE580
+            rm_write_registry_dword(NULL, NULL, "RMDebugRusdPolling", 2);   // the shared status block (class 0xde) is off for Volta otherwise
+#endif
             {   // NVIDIA's registry options, as NVreg_RegistryDwords: nvregdwords=Key=Value;Key2=Value2
                 static char regdw[256];
                 if (PE_parse_boot_argn("nvregdwords", regdw, sizeof regdw) && regdw[0]) {
@@ -2109,6 +2112,9 @@ IOReturn NVRM::go(uint32_t pass)
         fPassDone = 2;
         enableAspmL1();
         rtd3Arm();
+#ifdef NVV_CORE580
+        nvrm_guard_display_up("the card runs; it has no display output that could be lit");
+#endif
         {
             NvU32 ramKb = 0, totalKb = 0, qst = 0;
             if (nvrm_query_vram_kb(nv->gpu_id, &ramKb, &totalKb, &qst) && ramKb) {
