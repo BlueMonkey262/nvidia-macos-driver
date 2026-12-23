@@ -1568,6 +1568,12 @@ static bool nvAccelFlatHeld(NVDisplayPipe *pipe, unsigned head, IOSurface *s);
 static struct nmh_shadow *nvAccelHybridShadow(unsigned head, unsigned w, unsigned h);
 static void nvAccelHybridHome(IOService *fb, unsigned head);
 static void nvAccelIopHome(IOService *fb, unsigned head);
+static int gIopCopyAsync = 1;
+static SInt64 gCntIopFrames, gCntCopyLate, gCntCopyRedrawn;
+static bool nvAccelCopyQueue(IOService *fb, unsigned head, IOSurface *s);
+static void nvAccelCopyDrain(unsigned head);
+static bool nvAccelHybridPresent(IOService *fb, unsigned head, const volatile unsigned int *src, unsigned w, unsigned h, unsigned pitch, bool from10, volatile unsigned int *d, unsigned dpitch);
+static bool nvAccelIopVaried(const volatile unsigned int *src, unsigned w, unsigned h, unsigned spr, unsigned *nonzero);
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
     if (!gNvIop) return (IOReturn)0xe00002c7;
@@ -1580,6 +1586,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     IOSurface *s  = txn->getPlaneIOSurface(0, 0);
     OSObject  *ro = txn->getPlaneResource(0, 0);
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
+    OSAddAtomic64(1, &gCntIopFrames);
 
     const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, from10 = false;
     unsigned srcFmt = NV_IOP_FMT_BGRA;   // the pixel layout of what is copied (nv_iop_pixel.h)
@@ -1619,7 +1626,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     } else if (s && gNmHybrid >= NMH_IMPORT && nvAccelHybridImport(fb, head, s, gNmHybridP2P ? vm : nullptr)) {
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
         return kIOReturnSuccess;
+    } else if (s && nvAccelCopyQueue(fb, head, s)) {
+        return kIOReturnSuccess;         // the helper thread copies it; it counts the frame when it is on the screen
     } else if (s) {
+        nvAccelCopyDrain(head);          // never two copies to one screen at a time, and none that is older after this one
         // A copied frame must come from the surface's newest pixels. Copying while they were still only in VRAM put a
         // stale, one-colour buffer on the panel every other frame: full-screen flicker, 5 of 40 flicker recordings
         // (1.13-1.14.1), nvaccel_iop_blank about half of every copied frame, never on machines whose frames all flip.
@@ -1668,18 +1678,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         OSAddAtomic64(1, &gCntHyOwned);
     } else if (gNmHybrid >= NMH_COPY && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
         && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R)) {
-        // another GPU's panel (nm_hybrid.h): store only the pixels that changed since the previous frame
-        struct nmh_shadow *sh = nvAccelHybridShadow(head, w, h);
-        nvAccelHybridHome(fb, head);
-        struct nmh_stats st;
-        const uint64_t t0 = mach_absolute_time();
-        if (nmh_present(sh, src, w, h, pitch, from10 ? 1 : 0, d, q.pitch, &st))
+        if (!nvAccelHybridPresent(fb, head, src, w, h, pitch, from10, d, q.pitch))
             NVIOP_FAIL(kIOReturnBadArgument, "hybrid: source %ux%u pitch %u cannot be presented to a scanout of pitch %u", w, h, pitch, q.pitch);
-        nvAccelPace(t0, mach_absolute_time());
-        const SInt64 nf = OSAddAtomic64(1, &gCntHyFrames);
-        OSAddAtomic64(st.words, &gCntHyWords);
-        OSAddAtomic64((SInt64)(w < spr ? w : spr) * h - st.words, &gCntHyWordsSkipped);
-        if (nf == 0) ALOG("hybrid: first frame presented by copy (%u rows, %u pixels, head %u)", st.rows, st.words, head);
     } else {
     for (unsigned y = 0; y < h; y++) {
         const volatile unsigned int *sp = src + (unsigned long)y * spr;
@@ -1694,18 +1694,12 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
     const SInt64 nh = OSAddAtomic64(1, &gCntIopOkHead[head]);
-    unsigned nz = 0, varied = 0; const unsigned first = src[0] & 0xffffffu;
-    for (unsigned i = 0; i < 8; i++) for (unsigned j = 0; j < 8; j++) {
-        unsigned sx = (w * (2 * j + 1)) / 16; if (sx >= spr) sx = spr - 1;
-        const unsigned v = src[(unsigned long)((h * (2 * i + 1)) / 16) * spr + sx] & 0xffffffu;
-        if (v) nz++;
-        if (v != first) varied++;
-    }
+    unsigned nz = 0; const bool varied = nvAccelIopVaried(src, w, h, spr, &nz);
     if (!varied) OSAddAtomic64(1, &gCntIopBlank);
     if ((n <= 3 || n == 600 || nh == 0) && gIopK6Logs < 12) {
         OSIncrementAtomic(&gIopK6Logs);
-        ALOG("iop: K6 transaction #%lld (head %u #%lld) on the panel: %ux%u pitch %u from %s — 64 samples: nonzero %u varied %u", (long long)n, head, (long long)nh, w, h, pitch,
-             fromRes ? "our VRAM resource" : "the IOSurface's memory", nz, varied);
+        ALOG("iop: K6 transaction #%lld (head %u #%lld) on the panel: %ux%u pitch %u from %s — 64 samples: nonzero %u, %s", (long long)n, head, (long long)nh, w, h, pitch,
+             fromRes ? "our VRAM resource" : "the IOSurface's memory", nz, varied ? "a picture" : "one colour");
     }
     return kIOReturnSuccess;
 }
@@ -1926,6 +1920,10 @@ NVACCEL_CNT(nvaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited h
 NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfWaitMaxUs, 0, "longest swap wait for a composite, us");
 static SInt64 gCntIopAsync, gCntIopAsyncRefused, gCntIopAsyncDrop;
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_async, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyAsync, 0, "1 = a virtual machine's screen gets its copy from a helper thread, WindowServer does not wait for it; 0 = copied inside the swap");
+NVACCEL_CNT(nvaccel_iop_frames,       gCntIopFrames,   "frames WindowServer handed over, shown or not");
+NVACCEL_CNT(nvaccel_iop_copy_late,    gCntCopyLate,    "frames the helper thread never copied because a newer one was there");
+NVACCEL_CNT(nvaccel_iop_copy_redrawn, gCntCopyRedrawn, "copies taken again because the surface was drawn into meanwhile");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_async, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopAsync, 0, "1 = the swap runs on a thread call and completes through signalTransactionInterrupt (Apple's shape); 0 = the earlier synchronous flip");
 NVACCEL_CNT(nvaccel_iop_async_flips,   gCntIopAsync,        "swaps completed asynchronously");
 NVACCEL_CNT(nvaccel_iop_async_refused, gCntIopAsyncRefused, "async swaps NVKMS refused (that frame stayed off the panel)");
@@ -1969,6 +1967,8 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_refused);
     sysctl_register_oid(&sysctl__debug_nvaccel_crc_head);       sysctl_register_oid(&sysctl__debug_nvaccel_crc);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_hit);   sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_miss);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_async); sysctl_register_oid(&sysctl__debug_nvaccel_iop_frames);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_late); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_redrawn);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_flips);
     { extern struct sysctl_oid sysctl__debug_nvaccel_svdiag; sysctl_register_oid(&sysctl__debug_nvaccel_svdiag); }
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu);    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_on);
@@ -2841,6 +2841,181 @@ static struct nmh_shadow *nvAccelHybridShadow(unsigned head, unsigned w, unsigne
     }
     gHyShadow[head].sh.w = w; gHyShadow[head].sh.h = h;
     return &gHyShadow[head].sh;
+}
+
+// Another GPU's panel (nm_hybrid.h): stores only the pixels that changed since the previous frame.
+static bool nvAccelHybridPresent(IOService *fb, unsigned head, const volatile unsigned int *src, unsigned w, unsigned h, unsigned pitch,
+                                 bool from10, volatile unsigned int *d, unsigned dpitch)
+{
+    struct nmh_shadow *sh = nvAccelHybridShadow(head, w, h);
+    nvAccelHybridHome(fb, head);
+    struct nmh_stats st;
+    const uint64_t t0 = mach_absolute_time();
+    if (nmh_present(sh, src, w, h, pitch, from10 ? 1 : 0, d, dpitch, &st)) return false;
+    nvAccelPace(t0, mach_absolute_time());
+    const SInt64 nf = OSAddAtomic64(1, &gCntHyFrames);
+    OSAddAtomic64(st.words, &gCntHyWords);
+    OSAddAtomic64((SInt64)(w < pitch / 4 ? w : pitch / 4) * h - st.words, &gCntHyWordsSkipped);
+    if (nf == 0) ALOG("hybrid: first frame presented by copy (%u rows, %u pixels, head %u)", st.rows, st.words, head);
+    return true;
+}
+
+// 64 samples: whether they are more than one colour, and how many are not black.
+static bool nvAccelIopVaried(const volatile unsigned int *src, unsigned w, unsigned h, unsigned spr, unsigned *nonzero)
+{
+    unsigned nz = 0, varied = 0; const unsigned first = src[0] & 0xffffffu;
+    for (unsigned i = 0; i < 8; i++) for (unsigned j = 0; j < 8; j++) {
+        unsigned sx = (w * (2 * j + 1)) / 16; if (sx >= spr) sx = spr - 1;
+        const unsigned v = src[(unsigned long)((h * (2 * i + 1)) / 16) * spr + sx] & 0xffffffu;
+        if (v) nz++;
+        if (v != first) varied++;
+    }
+    if (nonzero) *nonzero = nz;
+    return varied != 0;
+}
+
+// ---- a virtual machine's screen (NMGopFB), copied by a helper thread ------------------------------------------------------
+// The copy inside the swap took WindowServer below 60 frames a second as soon as much of the screen changed: the wait for
+// the GPU, the way over PCI Express and the store to the screen came one after the other, the middle one with the
+// accelerator lock held, which WindowServer needs for its next frame. Dragging a browser window at 1920x1080 on a Tesla
+// P100 gave 23 frames a second, and 59 without the copy. The swap now only leaves the newest frame here. The helper
+// thread copies it without that lock, through memory of its own; when it falls behind, this screen skips a frame and
+// WindowServer (and whatever records or streams its frames) does not.
+struct NVCopyHead { IOSurface *next; IOService *fb; bool busy; struct thread_call *call; IOBufferMemoryDescriptor *buf; unsigned long long *pages; unsigned long long pageCount; };
+static NVCopyHead gCopy[kNvMaxFB];
+static IOLock *gCopyLock;
+
+static bool nvAccelCopyBuffer(NVCopyHead *c, unsigned long long len)
+{
+    if (c->buf && c->buf->getLength() >= len) return true;
+    if (c->pages) { IOFree(c->pages, c->pageCount * sizeof *c->pages); c->pages = nullptr; }
+    if (c->buf) { c->buf->complete(); c->buf->release(); c->buf = nullptr; }
+    const unsigned long long want = (len + 0xFFFFFull) & ~0xFFFFFull, n = want / 4096;
+    IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryPhysicallyContiguous, (vm_size_t)want, PAGE_SIZE);
+    if (b && b->prepare() != kIOReturnSuccess) { b->release(); b = nullptr; }
+    IOByteCount got = 0;
+    const addr64_t at = b ? b->getPhysicalSegment(0, &got, kIOMemoryMapperNone) : 0;
+    unsigned long long *pg = at && got >= want ? (unsigned long long *)IOMalloc(n * sizeof *pg) : nullptr;
+    if (!pg) { if (b) { b->complete(); b->release(); } return false; }
+    for (unsigned long long i = 0; i < n; i++) pg[i] = at + i * 4096;
+    c->buf = b; c->pages = pg; c->pageCount = n;
+    return true;
+}
+
+// The surface's newest pixels from video memory into the helper's own buffer. The accelerator lock is only taken to look the memory up
+// and to give it back; the bridge keeps it from being freed during the copy itself.
+static bool nvAccelCopyFetch(NVAccel *a, NVCopyHead *c, IOSurface *s, unsigned long long len)
+{
+    struct NVRMRmHandles h; nvSVZero(&h, sizeof h);
+    if (!nvAccelRmHandles(a, &h) || !nvAccelCopyBuffer(c, len) || !nvFamLock(a, false)) return false;
+    void *cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)a, (void *)s, 0);
+    NVResource *res = OSDynamicCast(NVResource, cache ? *(OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr);
+    NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
+    void *const mem = vm && !vm->fScanout && vm->fBytes >= len && nvAccelResPluginWrote(res) ? vm->fRmHandle : nullptr;
+    if (mem) res->retain();
+    if (cache) ((OSObject *)cache)->release();
+    nvFamUnlock(a);
+    if (!mem) return false;
+    struct NVRMSurfPageoff q; nvSVZero(&q, sizeof q);
+    q.version = NVRM_SS_RM_VERSION; q.status = NVRM_SS_OFF; q.kapiDevice = h.kapiDevice; q.kapiMemory = mem;
+    q.pages = c->pages; q.pageCount = (len + 4095) / 4096; q.length = len;
+    IOService *nvrm = nvAccelNVRM(a);
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEOFF);
+    if (nvrm && sym) nvrm->callPlatformFunction(sym, false, &q, nullptr, nullptr, nullptr);
+    if (sym) sym->release();
+    if (nvFamLock(a, false)) { res->release(); nvFamUnlock(a); } else res->release();
+    if (q.status == 0x65u) {   // the copy engine never answered and may still write there: that memory is given up
+        c->buf = nullptr; c->pages = nullptr; c->pageCount = 0; gIopCopyAsync = 0;
+        ALOG("iop: the helper thread's copy timed out; frames are copied in the swap from now on");
+    }
+    return q.status == 0;
+}
+
+static void nvAccelCopyShow(NVCopyHead *c, unsigned head, IOSurface *s)
+{
+    NVAccel *a = NVAccel::forDisplay();
+    if (!gNvIop || !a) return;
+    const unsigned id = s->getSurfaceID(), w = (unsigned)s->getWidth(), h = (unsigned)s->getHeight(), pitch = (unsigned)s->getBytesPerRow();
+    const unsigned long long len = (unsigned long long)pitch * h;
+    const volatile unsigned int *src = nullptr;
+    for (unsigned i = 0; i < 3; i++) {
+        nvSurfWaitReady(id);
+        if (!nvAccelCopyFetch(a, c, s, len)) { src = nullptr; break; }
+        src = (const volatile unsigned int *)c->buf->getBytesNoCopy();
+        if (!nvSurfIsPending(id)) break;
+        OSAddAtomic64(1, &gCntCopyRedrawn);        // WindowServer draws into it again: this copy may be half of each
+    }
+    IOMemoryDescriptor *md = nullptr; IOMemoryMap *map = nullptr;
+    if (!src) {                                    // its newest pixels are in system memory (or go there now)
+        if (!nvAccelSurfCopyReady(s, head)) return;
+        md = s->getMemoryDescriptor();
+        if (!md || md->getLength() < len || md->prepare(kIODirectionOut) != kIOReturnSuccess) return;
+        map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
+        src = map ? (const volatile unsigned int *)map->getVirtualAddress() : nullptr;
+    }
+    struct NVRMVramRequest q; nvSVZero(&q, sizeof q);
+    q.version = NVRM_VRAM_ABI_VERSION;
+    if (src && a->askFramebufferForScanout(&q, c->fb) == kIOReturnSuccess && q.kva && q.width == w && q.height == h && q.pitch >= 4 * w
+        && !(q.flags & NVRM_VRAM_SCANOUT_30BIT)
+        && nvAccelHybridPresent(c->fb, head, src, w, h, pitch, s->getPixelFormat() == NV_IOP_FMT_L10R, (volatile unsigned int *)q.kva, q.pitch)) {
+        if (!nvAccelIopVaried(src, w, h, pitch / 4, nullptr)) OSAddAtomic64(1, &gCntIopBlank);
+        OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOkHead[head]); OSAddAtomic64(1, &gCntIopOk);
+    }
+    if (map) map->release();
+    if (md) md->complete(kIODirectionOut);
+}
+
+static void nvAccelCopyRun(void *p0, void *)
+{
+    NVCopyHead *c = (NVCopyHead *)p0;
+    for (;;) {
+        IOLockLock(gCopyLock);
+        IOSurface *s = c->next; c->next = nullptr;
+        if (!s) { c->busy = false; IOLockWakeup(gCopyLock, (event_t)c, false); }
+        IOLockUnlock(gCopyLock);
+        if (!s) return;
+        nvAccelCopyShow(c, (unsigned)(c - gCopy), s);
+        ((OSObject *)s)->release();
+    }
+}
+
+// Leaves a frame to the helper thread. False: the caller copies it itself.
+static bool nvAccelCopyQueue(IOService *fb, unsigned head, IOSurface *s)
+{
+    if (!gIopCopyAsync || gNmHybrid != NMH_COPY || head >= kNvMaxFB || !fb->metaCast("NMGopFB")) return false;
+    const unsigned fmt = s->getPixelFormat();
+    const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
+    if ((fmt != NV_IOP_FMT_BGRA && fmt != NV_IOP_FMT_L10R) || !W || !H || W > 16384 || H > 16384 || P < 4 * W || P > 16384ull * 8 || (P & 3)) return false;
+    if (!nvSVPend(s->getSurfaceID(), 2)) return false;      // its newest pixels are not in video memory
+    if (!gCopyLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gCopyLock)) IOLockFree(l); }
+    NVCopyHead *c = &gCopy[head];
+    if (!gCopyLock) return false;
+    if (!c->call && !(c->call = thread_call_allocate(nvAccelCopyRun, c))) return false;
+    if (c->fb != fb) {                                      // the framebuffer is kept: the helper may still use it when it goes away
+        nvAccelCopyDrain(head);
+        fb->retain();
+        if (c->fb) c->fb->release();
+        c->fb = fb;
+    }
+    ((OSObject *)s)->retain();
+    IOLockLock(gCopyLock);
+    IOSurface *old = c->next; c->next = s;
+    const bool start = !c->busy; c->busy = true;
+    IOLockUnlock(gCopyLock);
+    if (old) { OSAddAtomic64(1, &gCntCopyLate); ((OSObject *)old)->release(); }
+    if (start) thread_call_enter(c->call);
+    return true;
+}
+
+static void nvAccelCopyDrain(unsigned head)
+{
+    if (!gCopyLock || head >= kNvMaxFB) return;
+    NVCopyHead *c = &gCopy[head];
+    IOLockLock(gCopyLock);
+    IOSurface *old = c->next; c->next = nullptr;
+    while (c->busy) IOLockSleep(gCopyLock, (event_t)c, THREAD_UNINT);
+    IOLockUnlock(gCopyLock);
+    if (old) ((OSObject *)old)->release();
 }
 
 // import slots: the memory descriptor behind each slot is held (wired, retained) while the other GPU's table maps its pages
