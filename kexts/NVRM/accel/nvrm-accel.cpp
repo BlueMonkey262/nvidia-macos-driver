@@ -1570,6 +1570,7 @@ static void nvAccelHybridHome(IOService *fb, unsigned head);
 static void nvAccelIopHome(IOService *fb, unsigned head);
 static int gIopCopyAsync = 1;
 static int gIopCopyPrio = -4;           // see nvAccelCopyRun
+static int gIopCopyHz = 0;              // most frames a second copied to a virtual machine's screen, 0 = all of them
 static SInt64 gCntIopFrames, gCntCopyLate, gCntCopyRedrawn;
 static bool nvAccelCopyQueue(IOService *fb, unsigned head, IOSurface *s);
 static void nvAccelCopyDrain(unsigned head);
@@ -1929,6 +1930,7 @@ NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composi
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfWaitMaxUs, 0, "longest swap wait for a composite, us");
 static SInt64 gCntIopAsync, gCntIopAsyncRefused, gCntIopAsyncDrop;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_prio, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyPrio, 0, "priority of that helper thread, relative to the kernel's own (81); an ordinary program's is -50");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_hz, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyHz, 0, "most frames a second copied to a virtual machine's screen (0 = all); the newest one always arrives");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_async, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyAsync, 0, "1 = a virtual machine's screen gets its copy from a helper thread, WindowServer does not wait for it; 0 = copied inside the swap");
 NVACCEL_CNT(nvaccel_iop_frames,       gCntIopFrames,   "frames WindowServer handed over, shown or not");
 NVACCEL_CNT(nvaccel_iop_copy_late,    gCntCopyLate,    "frames the helper thread never copied because a newer one was there");
@@ -3049,6 +3051,7 @@ static void nvAccelCopyRun(void *p0, wait_result_t)
 {
     NVCopyHead *c = (NVCopyHead *)p0;
     int prio = 0;
+    uint64_t last = 0;
     for (;;) {
         if (prio != gIopCopyPrio) {
             prio = gIopCopyPrio;
@@ -3061,6 +3064,16 @@ static void nvAccelCopyRun(void *p0, wait_result_t)
             c->busy = false; IOLockWakeup(gCopyLock, (event_t)c, false);
             IOLockSleep(gCopyLock, (event_t)&c->next, THREAD_UNINT);
         }
+        // Each copy takes the whole picture over the bus and reads it all, for a screen nobody may be looking at while the
+        // desktop is streamed. A newer frame replaces the waiting one; a drain takes it away and ends the wait.
+        const int hz = gIopCopyHz;
+        if (hz > 0 && hz < 1000 && last) {
+            uint64_t gap; nanoseconds_to_absolutetime(1000000000ull / (unsigned)hz, &gap);
+            const AbsoluteTime due = last + gap;
+            while (c->next && mach_absolute_time() < due) IOLockSleepDeadline(gCopyLock, (event_t)&c->fb, due, THREAD_UNINT);
+            if (!c->next) { IOLockUnlock(gCopyLock); continue; }
+        }
+        last = mach_absolute_time();
         IOSurface *s = c->next; c->next = nullptr; c->busy = true;
         IOLockUnlock(gCopyLock);
         nvAccelCopyShow(c, (unsigned)(c - gCopy), s);
@@ -3112,6 +3125,7 @@ static void nvAccelCopyDrain(unsigned head)
     NVCopyHead *c = &gCopy[head];
     IOLockLock(gCopyLock);
     IOSurface *old = c->next; c->next = nullptr;
+    IOLockWakeup(gCopyLock, (event_t)&c->fb, true);         // a helper that keeps to nvaccel_iop_copy_hz
     while (c->busy) IOLockSleep(gCopyLock, (event_t)c, THREAD_UNINT);
     IOLockUnlock(gCopyLock);
     if (old) ((OSObject *)old)->release();
