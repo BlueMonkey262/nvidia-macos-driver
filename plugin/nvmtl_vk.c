@@ -2779,7 +2779,7 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
 // in the window server behind NVRMLegacy. An image is parked still counted, view and memory in place, and comes back in
 // the undefined layout, so nothing carries over but its bytes, as with any reused memory.
 #define NVMTL_IP_CAP (192ull << 20)
-#define NVMTL_IP_AGE (2ull * 1000000000ull)
+#define NVMTL_IP_AGE (20ull * 1000000000ull)
 static pthread_mutex_t g_ip_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvmtl_ip g_ip; static nvk_image g_ip_img[NVMTL_IP_SLOTS]; static uint64_t g_ip_hits, g_ip_made;
 static int image_pool_legacy_rm(void);
@@ -2792,8 +2792,11 @@ static int image_park_on(void)
     return on;
 }
 static void image_really_destroy(nvk_image *i);
-static void image_park_expire(void)
+// Each free is a call into the RM of a few milliseconds. WAS: every expired texture was freed by whoever made the next one, so an
+// app that opened after a quiet moment cost the window server's main thread a whole frame or more. Now one at a time, elsewhere.
+static void image_park_expire_run(void *unused)
 {
+    (void)unused;
     for (;;) {
         nvk_image old;
         pthread_mutex_lock(&g_ip_lock);
@@ -2802,7 +2805,17 @@ static void image_park_expire(void)
         pthread_mutex_unlock(&g_ip_lock);
         if (k < 0) return;
         image_really_destroy(&old);
+        usleep(4000);                       // the next frame's own calls get in between
     }
+}
+static void image_park_expire(void)
+{
+    static dispatch_once_t once; static dispatch_queue_t q; static uint64_t next;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("nvmtl.texture-expiry", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t at = __atomic_load_n(&next, __ATOMIC_RELAXED);
+    if (now < at || !__atomic_compare_exchange_n(&next, &at, now + 1000000000ull, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    dispatch_async_f(q, NULL, image_park_expire_run);
 }
 // 1 = parked, the caller's image is empty now.
 static int image_park(nvk_image *i)
@@ -4221,7 +4234,7 @@ static int nvmtl_keep_verdict(uint32_t s)
                 nvlog("vk: keep witness %u NOT seen after %ld ms (slot holds %u) - pool and pages LEAKED, not reused", s, wait_ms, v);
             return -1;
         }
-        if (us < 1000) sched_yield(); else usleep(50);
+        usleep(us < 1000 ? 20 : 50);   // not sched_yield: XNU may hold the caller back for a 10 ms quantum
     }
 }
 static int g_perf_on = -1;
@@ -9320,16 +9333,27 @@ int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t r
 // into every bind of a changed surface: Chromium with CPU raster binds a fresh tile surface per draw and its GPU
 // process spent its scroll frames in these waits. The copy now takes the async region
 // path: it has its own staging buffer, queue order and its SHADER_READ barrier put it before the draw that samples
-// the image, and the handle is finished before a readback, destroy or re-upload. Apps only: WindowServer's surfaces
-// keep the synchronous upload. NVMTL_ASYNC_SURFACE_UPLOAD=0 turns it off.
+// the image, and the handle is finished before a readback, destroy or re-upload. WindowServer waits, except behind
+// NVRMLegacy: an app that opens brings dozens of surfaces, and the desktop stood still for each round trip. A surface
+// whose VRAM other processes share is then marked current for them only once its copy is done (nvmtlSurfaceIn). NVMTL_ASYNC_SURFACE_UPLOAD=0 turns it off, =1 turns it on for every surface.
 static __thread int g_up_force_async;   // set by nvmtl_vk_image_write for one surface upload
+static __thread int g_up_ws;            // set by nvmtlSurfaceIn around one upload: 1 = no other process reads this image, 2 = others do
+static __thread uint64_t g_up_token;    // the ring slot the last such upload is on its way in, 0 = it is complete
+void nvmtl_vk_surface_upload_kind(int kind) { g_up_ws = kind; g_up_token = 0; }
+uint64_t nvmtl_vk_surface_upload_token(void) { return g_up_token; }
+static int image_pool_legacy_rm(void);
 static int nvmtl_async_surface_upload(void)
 {
-    static int on = -1;
+    static int on = -1, ws_on = -1;
+    if (on == 0 && g_up_ws) {
+        if (ws_on < 0) { const char *e = getenv("NVMTL_ASYNC_SURFACE_UPLOAD"); ws_on = !e && image_pool_legacy_rm(); }
+        return ws_on;
+    }
     if (on < 0) {
         const char *e = getenv("NVMTL_ASYNC_SURFACE_UPLOAD"), *me = getprogname();
         on = e ? e[0] == '1' : !(me && !strcmp(me, "WindowServer"));
         nvlog("vk: async surface upload %s (NVMTL_ASYNC_SURFACE_UPLOAD=%s)", on ? "ON" : "OFF", e ? e : "unset");
+        if (!on && g_up_ws) return nvmtl_async_surface_upload();
     }
     return on;
 }
@@ -9550,13 +9574,74 @@ static void nvmtl_asyncup_store(nvk_image *img, uint64_t token)
 }
 // Finish (fence-wait) and free a handle taken from an image. Called OUTSIDE the lock so one image's wait
 // never blocks uploads to another; a no-op on 0 (which is every call on the synchronous path).
+static void nvmtl_upring_finish(uint64_t token);
 static void nvmtl_asyncup_finish(uint64_t token)
 {
     if (!token) return;
+    if (token & 1) { nvmtl_upring_finish(token); return; }   // a surface upload's staging buffer from the ring below
     nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
     nvmtl_vk_submit_finish(&au->infl);
     nvmtl_vk_buffer_destroy(&au->stage);
     free(au);
+}
+/* Staging buffers of asynchronous surface uploads, used again as soon as their copy is done. A new buffer per upload was
+   the larger part of its cost: the CPU fills fresh memory at 1.4 GB/s here and memory it has used before at 7, so a 4K
+   video wallpaper took the window server 19 ms a plane. It also stayed with the texture until the next upload or the end.
+   An image's token names the slot and its use (odd, so never a pointer); one that is no longer current is a finished copy. */
+#define NVMTL_UPRING_N 8
+#define NVMTL_UPRING_BYTES (64u << 20)
+typedef struct { nvmtl_asyncup up; uint64_t use; int busy; } nvmtl_upslot;
+static nvmtl_upslot g_upring[NVMTL_UPRING_N]; static pthread_mutex_t g_upring_lock = PTHREAD_MUTEX_INITIALIZER;
+static void nvmtl_upring_finish(uint64_t token)
+{
+    nvmtl_upslot *s = &g_upring[(token >> 1) % NVMTL_UPRING_N];
+    pthread_mutex_lock(&g_upring_lock);
+    if (s->busy == 2 && s->use == token) { nvmtl_vk_submit_finish(&s->up.infl); s->busy = 0; }
+    pthread_mutex_unlock(&g_upring_lock);
+}
+// 1 while that upload has not reached the image yet.
+int nvmtl_vk_surface_upload_pending(uint64_t token)
+{
+    if (!(token & 1)) return 0;
+    nvmtl_upslot *s = &g_upring[(token >> 1) % NVMTL_UPRING_N];
+    pthread_mutex_lock(&g_upring_lock);
+    const int yes = s->busy == 2 && s->use == token && pvkWaitForFences(g_dev, 1, &s->up.infl.fence, VK_TRUE, 0) == VK_TIMEOUT;
+    pthread_mutex_unlock(&g_upring_lock);
+    return yes;
+}
+// A slot with at least this much room, held (busy 1) until nvmtl_upring_sent; NULL: none is free, the caller makes its own.
+static nvmtl_upslot *nvmtl_upring_get(size_t bytes)
+{
+    const size_t want = (bytes + (1u << 20) - 1) & ~(size_t)((1u << 20) - 1);
+    if (want > NVMTL_UPRING_BYTES / 2) return NULL;
+    nvmtl_upslot *best = NULL, *spare = NULL; size_t held = 0;
+    pthread_mutex_lock(&g_upring_lock);
+    for (int i = 0; i < NVMTL_UPRING_N; i++) {
+        nvmtl_upslot *s = &g_upring[i];
+        if (s->busy == 2 && pvkWaitForFences(g_dev, 1, &s->up.infl.fence, VK_TRUE, 0) == VK_SUCCESS) { nvmtl_vk_submit_finish(&s->up.infl); s->busy = 0; }
+        held += s->up.stage.size;
+        if (s->busy) continue;
+        if (s->up.stage.buf && s->up.stage.size >= bytes) { if (!best || s->up.stage.size < best->up.stage.size) best = s; }
+        else if (!spare || s->up.stage.size < spare->up.stage.size) spare = s;
+    }
+    if (!best && spare && held - spare->up.stage.size + want <= NVMTL_UPRING_BYTES) {
+        if (spare->up.stage.buf) nvmtl_vk_buffer_destroy(&spare->up.stage);
+        memset(&spare->up, 0, sizeof spare->up);
+        if (nvmtl_vk_buffer_create(want, 1, &spare->up.stage)) memset(&spare->up.stage, 0, sizeof spare->up.stage);
+        else best = spare;
+    }
+    if (best) best->busy = 1;
+    pthread_mutex_unlock(&g_upring_lock);
+    return best;
+}
+static uint64_t nvmtl_upring_sent(nvmtl_upslot *s, int ok)
+{
+    static uint64_t uses;
+    pthread_mutex_lock(&g_upring_lock);
+    s->use = (++uses * NVMTL_UPRING_N + (uint64_t)(s - g_upring)) << 1 | 1; s->busy = ok ? 2 : 0;
+    const uint64_t token = s->use;
+    pthread_mutex_unlock(&g_upring_lock);
+    return ok ? token : 0;
 }
 // Public guard for the consumers (readback, surface-out, migration, destroy): finish a pending upload first.
 void nvmtl_vk_image_upload_barrier(nvk_image *img) { nvmtl_asyncup_finish(nvmtl_asyncup_take(img)); }
@@ -9581,14 +9666,18 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     nvmtl_up_state upst = { img->up_token };
     uint64_t finish_first = 0;
     const nvmtl_up_submit mode = nvmtl_up_before_upload(&upst, nvmtl_async_tex_upload() || g_up_force_async, &finish_first);
-    nvmtl_asyncup *au = NULL;
+    nvmtl_asyncup *au = NULL; nvmtl_upslot *slot = NULL;
     nvk_buffer *stageb, stage_sync;
     nvk_cmdbuf local_cb, *c;
     if (mode == NVMTL_UP_SUBMIT_ASYNC) {
         // a prior async upload to THIS image must land before we overwrite the texture or its staging
         if (finish_first) nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
-        au = (nvmtl_asyncup *)calloc(1, sizeof *au);
-        if (!au || nvmtl_vk_buffer_create(bytes, 1, &au->stage)) { free(au); au = NULL; }   // fall back to sync
+        static int in_ws = -1; if (in_ws < 0) { const char *me = getprogname(); in_ws = me && !strcmp(me, "WindowServer"); }
+        const int must_land = in_ws && g_up_ws == 2;             // only a slot can tell when it is done; without one, wait
+        if (g_up_force_async && (slot = nvmtl_upring_get(bytes))) au = &slot->up;
+        else if (!must_land) au = (nvmtl_asyncup *)calloc(1, sizeof *au);
+        if (slot || must_land) ;
+        else if (!au || nvmtl_vk_buffer_create(bytes, 1, &au->stage)) { free(au); au = NULL; }   // fall back to sync
     }
     if (au) { stageb = &au->stage; c = &au->cb; }
     else {
@@ -9596,9 +9685,19 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
         stageb = &stage_sync; c = &local_cb;
     }
     uint8_t *dst = (uint8_t *)stageb->map;
-    for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
-    if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
-    img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+    if (g_up_force_async) for (uint32_t r = 0; r < rows; r++) nvmtl_copy_from_surface(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
+    else for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
+    if (nvmtl_vk_cmd_begin(q, c)) { if (slot) nvmtl_upring_sent(slot, 0); else if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
+    if (g_up_force_async && nvmtl_surfin_ordered_on()) {
+        // a surface's new contents wait for the frames still sampling the old ones (NVMTL_SURFIN_ORDERED). Not through img_to:
+        // that drops the wait when nothing earlier in this command buffer used the image, and those frames are in others.
+        VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            (VkImageLayout)img->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img,
+            { nvmtl_barrier_aspect(img), 0, img->mips ? img->mips : 1, 0, img->layers ? img->layers : 1 } };
+        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toDst);
+        img->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    }
+    else img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), level, img->mtl_type == 7 ? 0u : layer, 1 }, { (int32_t)x, (int32_t)y, img->mtl_type == 7 ? (int32_t)layer : 0 }, { w, h, 1 } };
     pvkCmdCopyBufferToImage(c->cb, (VkBuffer)stageb->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
@@ -9607,7 +9706,9 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     if (au) {
         // submit without waiting; queue order + the SHADER_READ barrier above order the copy before any later
         // draw that samples this image, and the handle is finished before a readback, destroy or re-upload.
-        if (nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async")) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
+        const int sent = nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async");
+        if (slot) { const uint64_t token = nvmtl_upring_sent(slot, !sent); if (sent) return -1; nvmtl_asyncup_store(img, token); g_up_token = token; return 0; }
+        if (sent) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
         nvmtl_asyncup_store(img, (uint64_t)(uintptr_t)au);
         return 0;
     }
@@ -11372,6 +11473,16 @@ static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
     return 0;
 }
 static int pool_buffer_create(size_t size, nvk_buffer *out) { return pool_buffer_create_in(0, size, out); }
+static dispatch_queue_t image_pool_queue(void)
+{
+    static dispatch_once_t once; static dispatch_queue_t q;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("nvmtl.image-blocks", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
+    return q;
+}
+static void image_pool_drop(void *b)
+{
+    pool_block *blk = b; nvmtl_vk_heap_destroy(&blk->heap); free(blk->fr); free(blk);
+}
 static void pool_buffer_release(nvk_buffer *b)
 {
     pool_block *blk = (pool_block *)b->pool; if (!blk) return;
@@ -11384,7 +11495,9 @@ static void pool_buffer_release(nvk_buffer *b)
         if (empties > NVMTL_POOL_KEEP) {
             pool_block **pp = head; while (*pp && *pp != blk) pp = &(*pp)->next;
             if (*pp) { *pp = blk->next; const size_t hs = blk->heap.size; const int v = blk->vram;
-                nvmtl_vk_heap_destroy(&blk->heap); free(blk->fr); free(blk); g_pool_blocks--;
+                g_pool_blocks--;
+                if (v == 3) dispatch_async_f(image_pool_queue(), blk, image_pool_drop);      // unmapping 32 MiB is no work for a frame
+                else { nvmtl_vk_heap_destroy(&blk->heap); free(blk->fr); free(blk); }
                 if (v == 1) { g_vpool_blocks--; g_bar1_bytes -= hs; } }
         }
     }
@@ -11463,6 +11576,35 @@ static int image_pool_legacy_rm(void)
    app launch stalls the window server with them): ordinary optimal colour images of up to NVMTL_POOL_MAX bytes share VRAM blocks of their own, the
    same way. External, linear, placed and dedicated images keep their paths. Returns -1 when the image is to be bound the
    usual way. */
+/* The window server's next block of images, made and cleared before it is needed. WAS: the texture that no block could hold any
+   more allocated 32 MiB and waited for the GPU to clear it, on the thread that was drawing the frame. */
+static int g_image_spare_busy;   /* under g_pool_lock */
+static void image_pool_make_spare(void *unused)
+{
+    (void)unused;
+    pool_block *fresh = calloc(1, sizeof *fresh);
+    if (fresh && nvmtl_vk_heap_create(NVMTL_POOL_BLOCK, 0, &fresh->heap)) { free(fresh); fresh = NULL; }
+    if (fresh) nvmtl_vk_heap_zero(&fresh->heap, "spare image");
+    pthread_mutex_lock(&g_pool_lock);
+    if (fresh) {
+        fresh->vram = 3; pool_block **tail = pool_head(3); while (*tail) tail = &(*tail)->next;   /* last, so the others fill up first */
+        *tail = fresh; g_pool_blocks++;
+    }
+    g_image_spare_busy = 0;
+    pthread_mutex_unlock(&g_pool_lock);
+}
+static void image_pool_want_spare(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *me = getprogname(); on = me && !strcmp(me, "WindowServer") && image_pool_legacy_rm(); }
+    if (!on) return;
+    pthread_mutex_lock(&g_pool_lock);
+    int need = !g_image_spare_busy;
+    for (pool_block *b = *pool_head(3); b && need; b = b->next) if (!b->nlive) need = 0;
+    if (need) g_image_spare_busy = 1;
+    pthread_mutex_unlock(&g_pool_lock);
+    if (need) dispatch_async_f(image_pool_queue(), NULL, image_pool_make_spare);
+}
 static int image_pool_bind(nvk_image *out)
 {
     static int on = -1;
@@ -11486,6 +11628,7 @@ static int image_pool_bind(nvk_image *out)
     out->mem = blk->heap.mem; out->alloc = (size_t)mr->size; out->placed = 1; out->pool = blk; out->poff = off; out->poollen = reserved;
     out->hz_off = bound; out->hz_len = (size_t)mr->size;
     out->sysmem = !(g_memp.memoryTypes[blk->heap.memtype].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    image_pool_want_spare();
     return 0;
 }
 static void image_pool_release(nvk_image *out)

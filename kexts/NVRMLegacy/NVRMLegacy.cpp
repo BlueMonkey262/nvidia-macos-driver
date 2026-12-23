@@ -211,6 +211,8 @@ public:
         return 0;
     }
     IOReturn esc(uint32_t cmd, void *data, uint32_t size);
+    static IOService *copyAccel();
+    static const OSSymbol *gSurfFn;        // set once copyAccel() has returned an accelerator
     IOReturn surface(uint32_t cmd, struct NVRMSurfShareEsc *p);
     NV_STATUS control(NVOS54_PARAMETERS *p, void *userParams);
     NV_STATUS alloc(NVOS21_PARAMETERS *p);
@@ -291,7 +293,7 @@ public:
     NV_STATUS ceMap(NvU32 hMemory, NvU64 len, bool system, NvU32 *hVirt, NvU64 *va);
     NV_STATUS ceSysmem(NvU64 len, uint8_t **kva, NvU64 *va, NvU32 *h);
     NvU32 ceSend(NvU64 src, NvU64 dst, NvU32 bytes);
-    bool ceWait(NvU32 seq);
+    bool ceWait(NvU32 seq, unsigned looks = 20);
     bool ceClear(NvU64 va, NvU64 len);
 };
 
@@ -923,11 +925,11 @@ NvU32 NVRMLegacy::ceSend(NvU64 src, NvU64 dst, NvU32 bytes)
 }
 
 // A piece takes about 0.1 ms on 16 lanes and 0.3 ms on 4: a short look first, then naps, so that waiting for a whole
-// picture does not keep a processor busy.
-bool NVRMLegacy::ceWait(NvU32 seq)
+// picture does not keep a processor busy. looks: how often to look, 2 us apart, before the first nap.
+bool NVRMLegacy::ceWait(NvU32 seq, unsigned looks)
 {
     volatile NvU32 *sem = (volatile NvU32 *)(fCeCtl + kCeSem);
-    for (unsigned i = 0; i < 20; i++) { if (nvrml_ce_reached(*sem, seq)) return true; IODelay(2); }
+    for (unsigned i = 0; i < looks; i++) { if (nvrml_ce_reached(*sem, seq)) return true; IODelay(2); }
     for (unsigned i = 0; i < 40; i++) {
         uint64_t until = 0;
         clock_interval_to_deadline(100, kMicrosecondScale, &until);
@@ -953,7 +955,8 @@ bool NVRMLegacy::ceClear(NvU64 va, NvU64 len)
         if (last - first >= kCePieces) ok = ceWait(last - kCePieces + 1);
         if (ok) { last = ceSend(0, va + o, n); o += n; }
     }
-    if (ok) ok = ceWait(last);
+    // WindowServer's main thread waits here for each new surface, and macOS stretches a 0.1 ms nap to as much as 1 ms
+    if (ok) ok = ceWait(last, 150);
     IOLockUnlock(fCeLock);
     return ok;
 }
@@ -1737,6 +1740,28 @@ IOReturn NVRMLegacyClient::clientMemoryForType(UInt32, IOOptionBits *, IOMemoryD
 // ---------------------------------------------------------------------------------------------------------------
 // Escape dispatch
 
+// NVAccel, retained for the caller. The window server marks every surface it draws, so the search through the registry is
+// made once, not for each mark; an accelerator that is going away is looked for again.
+const OSSymbol *NVRMLegacyClient::gSurfFn;
+IOService *NVRMLegacyClient::copyAccel()
+{
+    static IOLock *volatile lock;
+    static IOService *kept;
+    if (!lock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&lock)) IOLockFree(l);
+        if (!lock) return nullptr;
+    }
+    IOLockLock(lock);
+    if (kept && kept->isInactive()) { kept->release(); kept = nullptr; }
+    if (!kept) if (OSDictionary *m = IOService::serviceMatching("NVAccel")) { kept = IOService::copyMatchingService(m); m->release(); }
+    if (!gSurfFn) gSurfFn = OSSymbol::withCStringNoCopy(NVACCEL_SS_FN);
+    IOService *accel = gSurfFn ? kept : nullptr;
+    if (accel) accel->retain();
+    IOLockUnlock(lock);
+    return accel;
+}
+
 // A surface's video memory for the caller's RM client, or the mark that it was just drawn into: NVAccel answers both.
 // Without fLock: NVAccel takes the accelerator family's lock, and its holders call back into this kext.
 IOReturn NVRMLegacyClient::surface(uint32_t cmd, struct NVRMSurfShareEsc *p)
@@ -1752,12 +1777,10 @@ IOReturn NVRMLegacyClient::surface(uint32_t cmd, struct NVRMSurfShareEsc *p)
         // that is slower than the plugin's own copy, so the mark is refused then.
         if (!fOwner->fCeUp) return kIOReturnSuccess;
     }
-    OSDictionary *m = IOService::serviceMatching("NVAccel");
-    IOService *accel = m ? IOService::copyMatchingService(m) : nullptr;
-    if (m) m->release();
-    const OSSymbol *fn = accel ? OSSymbol::withCStringNoCopy(NVACCEL_SS_FN) : nullptr;
-    if (fn) { accel->callPlatformFunction(fn, false, p, (void *)fTask, (void *)(uintptr_t)cmd, nullptr); fn->release(); }
-    if (accel) accel->release();
+    if (IOService *accel = copyAccel()) {
+        accel->callPlatformFunction(gSurfFn, false, p, (void *)fTask, (void *)(uintptr_t)cmd, nullptr);
+        accel->release();
+    }
     return kIOReturnSuccess;
 }
 

@@ -42,6 +42,10 @@ static int rc_np(const Enc *e)
 // NVENC 8.2, 0xB4B70006 for NVENC 6.6 = the GTX 1650's TU117); the setup layout is the same for every version
 static NvU32 enc_magic(Enc *e) { const NvU32 c = rm_class(&e->rm, RM_CLS_NVENC); return c ? (c << 16) | 0x0006u : NV_NVENC_DRV_MAGIC_VALUE; }
 
+// HEVC as NVENC 6.6 (GTX 1650, 0xb4b7) does it: no B pictures, history for the whole frame, references by DPB slot. Pascal
+// (0xc1b7, 0xc2b7) is the same: the third picture faulted at address 0 with references by list position.
+static bool hevc_older_nvenc(Rm *rm) { const NvU32 c = rm_class(rm, RM_CLS_NVENC); return c == 0xb4b7 || c == 0xc3b7 || c == 0xc2b7 || c == 0xc1b7; }
+
 int enc_open(Enc *e, const EncConfig *cfg)
 {
     memset(e, 0, sizeof *e);
@@ -83,7 +87,7 @@ int enc_open(Enc *e, const EncConfig *cfg)
     if (cfg->chroma444 && !av1) e->rSlot = (3 * e->rLuma + 0xffff) & ~(size_t)0xffff;   // 4:4:4: chroma twice the luma plane
     if (hevc || av1) e->rSlot += 0x10000;   // nullmoth's HEVC slots are 64 KB larger than the planes (T6.03); what goes there is unknown
     // NVENC 6.6 (GTX 1650) has no HEVC B pictures (NVIDIA's driver refuses hevc_nvenc -bf on it): P only there
-    if (hevc && e->cfg.bframes > 0 && rm_class(rm, RM_CLS_NVENC) == 0xb4b7) e->cfg.bframes = 0;
+    if (hevc && e->cfg.bframes > 0 && hevc_older_nvenc(rm)) e->cfg.bframes = 0;
     int slots = e->cfg.num_refs + 1;
     if (e->cfg.bframes > 0) { if (e->cfg.num_refs < 2) e->cfg.num_refs = 2; slots = e->cfg.num_refs + 2; e->bSlot = slots - 1; }
     e->nSlots = slots; e->av1LastShown = -1; e->av1HidDisp = -1;
@@ -95,7 +99,7 @@ int enc_open(Enc *e, const EncConfig *cfg)
     // NVENC 6.6 (GTX 1650, class 0xb4b7) keeps HEVC history for the whole frame: 768 bytes per CTB plus half a row
     // (NVIDIA's Linux driver: 27648 / 1589760 / 6312960 at 256x128 / 1080p / 4K; docs/traces/gtx1650-linux). With Ada's
     // size the second P picture faulted (MMU fault)
-    if (hevc && rm_class(rm, RM_CLS_NVENC) == 0xb4b7) {
+    if (hevc && hevc_older_nvenc(rm)) {
         const size_t cw = ((size_t)W + 31) / 32, ch = ((size_t)H + 31) / 32;
         histSz = (768 * cw * ch + 384 * cw + 0xffff) & ~(size_t)0xffff;
     }
@@ -493,8 +497,11 @@ static void setup_hevc(Enc *e, RmMem *setup, RmMem *bs, bool idr, int nRefs, boo
       if (e->cfg.aq && e->aqValid[slot]) { r->aqMode = 3; ps->pic_control.act_stat_offset = 0x10000 + (NvU32)(slot * e->aqStride); } }
     const int qp_b = e->cfg.qp_p + 2 > 51 ? 51 : e->cfg.qp_p + 2;   // B pictures (not references) 2 above P
     r->QP[0] = (unsigned char)e->cfg.qp_p; r->QP[1] = (unsigned char)qp_b; r->QP[2] = (unsigned char)e->cfg.qp_i;
-    // 10-bit extends the QP range down by 6 * (bit_depth - 8): nullmoth's sets minQP -12
-    for (int i = 0; i < 3; i++) { r->minQP[i] = (unsigned char)(e->cfg.bit_depth > 8 ? -12 : 0); r->maxQP[i] = 51; r->rhopbi[i] = 256; }
+    // 10-bit extends the QP range down by 6 * (bit_depth - 8): nullmoth's sets minQP -12. Pascal takes that for the
+    // finest step of all and ignores the bitrate (377 Mbit/s for 20)
+    const NvU32 cls = rm_class(&e->rm, RM_CLS_NVENC);
+    const int minQp = e->cfg.bit_depth > 8 && cls != 0xc1b7 && cls != 0xc2b7 ? -12 : 0;
+    for (int i = 0; i < 3; i++) { r->minQP[i] = (unsigned char)minQp; r->maxQP[i] = 51; r->rhopbi[i] = 256; }
     r->framerate = e->cfg.fps; r->gop_length = e->cfg.idr_period > 0 ? (unsigned)e->cfg.idr_period : 0xffffffffu;
     if (e->cfg.rc_mode) {   // as the H.264 path (M3, T3.06-T3.08): NAL HRD, fixed-point rate per pixel and frame
         double pixels = (double)W * H, perFrame = (double)e->cfg.bitrate / e->cfg.fps;
@@ -980,7 +987,7 @@ methods:;
             // NVENC 6.6 (GTX 1650, 0xb4b7) indexes HEVC references by DPB slot as H.264 does (NVIDIA's Linux driver: the
             // reference of l0[0] = 2 in REF_PIC1; docs/traces/gtx1650-linux): by list position the second P picture read an
             // unset REF_PIC and faulted
-            const bool bySlot = !hevc || rm_class(&e->rm, RM_CLS_NVENC) == 0xb4b7;
+            const bool bySlot = !hevc || hevc_older_nvenc(&e->rm);
             NvU32 n = bySlot ? (NvU32)es : (NvU32)i;
             NvU64 ra = e->recon.gpu + (NvU64)es * e->rSlot;
             chan_mthd(c, 0, NVC9B7_SET_IN_REF_PIC0_LUMA + 4 * n, 1, (NvU32)(ra >> 8));

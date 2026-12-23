@@ -291,7 +291,7 @@ static inline int nvmtl_load_keeps(MTLLoadAction a) {
 }
 static void nvmtl_res3_note_use(NVMTLBuffer *b);
 static uint64_t nvmtl_ep_now(void);
-static inline void nvmtl_res3_wait_move(int *rs) { while (__atomic_load_n(rs, __ATOMIC_ACQUIRE) == 2) sched_yield(); }
+static inline void nvmtl_res3_wait_move(int *rs) { while (__atomic_load_n(rs, __ATOMIC_ACQUIRE) == 2) usleep(20); }
 static void nvmtl_res2_kick(int scan);
 static _Atomic int gRes2Scan;
 static Class gNVMTLTexClass;
@@ -1708,7 +1708,7 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     }
     if (![r nvmtlSurfaceCopyable]) return;
     { uint32_t now = IOSurfaceGetSeed(r->_surf);
-      if (r->_vramOn && nvmtl_vram_tag_current(r->_surf, r->_plane, now)) {
+      if (r->_vramOn && (nvmtl_vram_tag_current(r->_surf, r->_plane, now) || nvmtl_coming_has(r->_surf, r->_plane, now))) {
           r->_surfSeed = now; r->_surfSynced = YES; g_surfin_skip++;
           static unsigned ns; if (ns++ < 6 || ns % 2000 == 0) nvlog("item 7: surface-in SKIPPED (shared VRAM current at seed %u): %llu skipped, %llu copied", now, g_surfin_skip, g_surfin_copy);
           return; } }
@@ -1723,12 +1723,17 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
         rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
         nvmtl_vk_host_pages_key(0, 0);
     }
+    nvmtl_vk_surface_upload_kind(r->_vramOn ? 2 : 1);
     if (rc) rc = (base && row) ? nvmtl_vk_image_write(r->_q, &r->_i, base, row) : -1;
+    const uint64_t coming = r->_vramOn ? nvmtl_vk_surface_upload_token() : 0;
+    nvmtl_vk_surface_upload_kind(0);
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
     if (rc) { nvlog("G13 surface-in: upload FAILED (%ux%u) — retried at the next use", r->_i.w, r->_i.h); return; }
     r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = vgen;
-    g_surfin_copy++; if (r->_vramOn) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
+    g_surfin_copy++;
+    if (coming) nvmtl_coming_mark(r->_surf, r->_plane, seed, coming, nvmtl_surface_sync(r));
+    else if (r->_vramOn) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
     static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-in #%u: %ux%u surface %p seed %u uploaded", n, r->_i.w, r->_i.h, (void *)r->_surf, seed);
     }
 }

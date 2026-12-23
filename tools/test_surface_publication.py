@@ -53,6 +53,8 @@ static int nvmtl_vk_image_read_host(void *q, Image *img, void *base, size_t row,
 static uint32_t nvmtl_vram_gen(IOSurfaceRef s, NSUInteger p) { return 1; }
 static int nvmtl_vram_tag_current(IOSurfaceRef s, NSUInteger p, unsigned seed) { return gpu_seed == seed; }
 static void nvmtl_vram_tag_set(IOSurfaceRef s, NSUInteger p, unsigned seed) { gpu_seed=seed; }
+static BOOL nvmtl_coming_has(IOSurfaceRef s, NSUInteger p, uint32_t seed) { return NO; }
+static void nvmtl_coming_mark(IOSurfaceRef s, NSUInteger p, uint32_t seed, uint64_t token, id sync) {}
 static unsigned nvmtl_vram_tag_bump(IOSurfaceRef s, NSUInteger p, unsigned seed) { return 1; }
 // the kernel's VRAM mark: dirtyAnswer for the blocking one (1 = refused, the copy path), tryAnswer for the try that never
 // waits for the accelerator lock (1 = the lock was taken, -1 = refused); each call counted
@@ -76,6 +78,9 @@ static void nvmtl_frame_dump(const char *tag, void *base, size_t row, unsigned w
 static BOOL nvmtl_ws_kernel_waits(void){return NO;}
 static void nvmtl_ws_mark(uint32_t sid,BOOL pending){(void)sid;(void)pending;}
 static void nvtrace(const char *f,...){(void)f;}
+static void nvmtl_vk_surface_upload_kind(int kind) {}
+static uint64_t nvmtl_vk_surface_upload_token(void) { return 0; }
+static int nvmtl_vk_surface_upload_pending(uint64_t token) { return 0; }
 static int nvmtl_vk_image_write(void *q, Image *i, void *base, size_t row) {
     memcpy(i->gpu,base,4); uploads++; return 0;
 }

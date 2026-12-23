@@ -72,7 +72,7 @@ static FILE *gLogF;   // NVENCVT_LOG: stderr; flag file /tmp/nvencvt.log (apps s
 enum { VT_MAX_B = 3 };
 // The GPUs the codecs register on. GPU_BLACKWELL (RTX 50) and GPU_TURING (TU10x and TU116: RTX 20, GTX 1660) get
 // decoders only: this library has no encoder setup for their NVENC classes (0xcfb7, 0xc4b7).
-enum { GPU_NONE = 0, GPU_ADA = 1, GPU_TU117 = 2, GPU_AMPERE = 3, GPU_BLACKWELL = 4, GPU_TURING = 5, GPU_PASCAL = 6 };   // Pascal: H.264 encoding only (through NVRMLegacy)
+enum { GPU_NONE = 0, GPU_ADA = 1, GPU_TU117 = 2, GPU_AMPERE = 3, GPU_BLACKWELL = 4, GPU_TURING = 5, GPU_PASCAL = 6 };   // Pascal: H.264 and HEVC encoding, no decoding (through NVRMLegacy)
 extern int gNvencvtGpu;                               // which of them (set by NVEncVT_Register)
 
 typedef struct {
@@ -496,15 +496,15 @@ static OSStatus open_encoder(State *s)
     // Not real time also gets NVIDIA's slower ME / MD controls (H.264 quality preset, ~+0.6 dB)
     s->bf = s->reorder && !s->realTime && !s->c444 && (s->hevc || s->av1 || s->h264Profile != 66)
           ? (getenv("NVENCVT_BFRAMES") ? atoi(getenv("NVENCVT_BFRAMES")) : 2) : 0;
-    if (gNvencvtGpu == GPU_PASCAL) s->bf = 0;   // B pictures are not tried there yet
+    if (gNvencvtGpu == GPU_PASCAL) s->bf = 0;   // H.264 B pictures are not tried there yet; its HEVC has none
     s->bf = s->bf < 0 ? 0 : s->bf > VT_MAX_B ? VT_MAX_B : s->bf;
     if (s->bf && refs < 2) refs = 2;
     c.num_refs = refs; c.bframes = s->bf; c.quality = !s->realTime && !s->speed && !getenv("NVENCVT_FAST");
     {   // the quality controls only where they keep up: their cost per 1080p frame (HEVC NVIDIA's p7 with 8x8 CUs 5.6 ms, H.264
         // 2.7, AV1 2.2) scaled by the picture size must stay under 80 % of the frame period (HEVC 4K: 22 ms, so not at 60 fps)
-        const double ms = (s->hevc ? 5.6 : s->av1 ? 2.2 : gNvencvtGpu == GPU_PASCAL ? 4.0 : 2.7) * s->width * s->height / (1920.0 * 1080.0), fps = s->fps > 0 ? s->fps : 60;
+        const double ms = (s->hevc ? (gNvencvtGpu == GPU_PASCAL ? 11.0 : 5.6) : s->av1 ? 2.2 : gNvencvtGpu == GPU_PASCAL ? 4.0 : 2.7) * s->width * s->height / (1920.0 * 1080.0), fps = s->fps > 0 ? s->fps : 60;
         // HEVC: without 8x8 coding units the p7 controls cost 2.5 ms per 1080p frame (10 at 4K) for most of the gain (T7.10)
-        const double msMid = 2.5 * s->width * s->height / (1920.0 * 1080.0);
+        const double msMid = (gNvencvtGpu == GPU_PASCAL ? 11.0 : 2.5) * s->width * s->height / (1920.0 * 1080.0);
         if (c.quality && ms * fps > 800 && s->hevc && msMid * fps <= 800 && !getenv("NVENCVT_QUALITY")) { c.no_cu8 = true; LOG("quality controls without 8x8 CUs: %.1f ms per frame at %.0f fps", msMid, fps); }
         else if (c.quality && ms * fps > 800 && !getenv("NVENCVT_QUALITY")) { c.quality = false; LOG("quality controls off: %.1f ms per frame at %.0f fps", ms, fps); }
         // GTX 1650 (NVENC 6.6): H.264 with B pictures (they always get NVIDIA's p4 controls) costs ~5.4 ms per 1080p frame, 21 at
@@ -1189,7 +1189,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
     if (gpu == GPU_AMPERE && !encoders) LOG("GA10x (RTX 30): the decoders only (NVENCVT_AMPERE_ENC=1 registers the encoders too)");
     if (gpu == GPU_BLACKWELL || gpu == GPU_TURING) LOG("%s: the decoders only (no encoder setup for this NVENC class)", gpu == GPU_BLACKWELL ? "Blackwell" : "Turing");
     OSStatus st = encoders ? register_one(kCMVideoCodecType_H264, CFSTR(ENCODER_ID), na, rating) : kVTCouldNotFindVideoEncoderErr;
-    OSStatus sh = !NV_HEVC_HDR || !encoders || gpu == GPU_PASCAL || getenv("NVENCVT_NO_HEVC") ? kVTCouldNotFindVideoEncoderErr
+    OSStatus sh = !NV_HEVC_HDR || !encoders || getenv("NVENCVT_NO_HEVC") ? kVTCouldNotFindVideoEncoderErr
                 : register_one(kCMVideoCodecType_HEVC, CFSTR(ENCODER_ID_HEVC), nh, rating);
     CFStringRef n1 = CFStringCreateWithCString(NULL, nameAv1, kCFStringEncodingUTF8);
     // AV1: Ada only (NVENC 6.6 has none)

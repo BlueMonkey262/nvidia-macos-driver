@@ -1554,6 +1554,34 @@ static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t see
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
 }
+// Uploads into VRAM that other processes share, still on their way: current for this process, whose draws follow them on
+// the same queue, and marked current for everyone when they land. The surface is held until then, so its id stays its own.
+#define NVMTL_COMING_N 32
+static struct { uint32_t sid, plane, seed; uint64_t token; } g_coming[NVMTL_COMING_N];
+static os_unfair_lock g_coming_lock = OS_UNFAIR_LOCK_INIT;
+static BOOL nvmtl_coming_has(IOSurfaceRef surf, NSUInteger plane, uint32_t seed) {
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(surf); BOOL yes = NO;
+    os_unfair_lock_lock(&g_coming_lock);
+    for (int i = 0; i < NVMTL_COMING_N && !yes; i++) yes = g_coming[i].token && g_coming[i].sid == sid && g_coming[i].plane == plane && g_coming[i].seed == seed;
+    os_unfair_lock_unlock(&g_coming_lock);
+    return yes;
+}
+static void nvmtl_coming_mark(IOSurfaceRef surf, NSUInteger plane, uint32_t seed, uint64_t token, id sync) {
+    static dispatch_queue_t queue; static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("nvmtl.surface-arrived", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
+    int at = -1;
+    os_unfair_lock_lock(&g_coming_lock);
+    for (int i = 0; i < NVMTL_COMING_N && at < 0; i++) if (!g_coming[i].token) at = i;
+    if (at >= 0) { g_coming[at].sid = (uint32_t)IOSurfaceGetID(surf); g_coming[at].plane = (uint32_t)plane; g_coming[at].seed = seed; g_coming[at].token = token; }
+    os_unfair_lock_unlock(&g_coming_lock);
+    CFRetain(surf);
+    dispatch_async(queue, ^{
+        while (nvmtl_vk_surface_upload_pending(token)) usleep(200);
+        @synchronized (sync) { if (IOSurfaceGetSeed(surf) == seed) nvmtl_vram_tag_set(surf, plane, seed); }
+        if (at >= 0) { os_unfair_lock_lock(&g_coming_lock); g_coming[at].token = 0; os_unfair_lock_unlock(&g_coming_lock); }
+        CFRelease(surf);
+    });
+}
 typedef struct { uint32_t magic, done; uint64_t stamp_ns, seq; int32_t pid; uint32_t pad; } nvmtl_busy_tag;
 #define NVMTL_BUSY_MAGIC 0x4255535au
 #define NVMTL_BUSY_WAIT_NS  (10ull * 1000 * 1000)
@@ -2750,7 +2778,27 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
           s->_sb[0], s->_sb[1], s->_sb[2], s->_sb[3], s->_sb[4], s->_sb[5]);
     return s; }
 
+// A sampler never changes once made, so equal requests share one: CoreAnimation asks for the same few again for every filter
+// it sets up. One with a label is made anew, since the label is the caller's. NVMTL_NO_SAMPLER_CACHE=1: always anew.
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)sd {
+    static NSMutableDictionary<NSData *, id<MTLSamplerState>> *known; static dispatch_once_t once;
+    dispatch_once(&once, ^{ if (!getenv("NVMTL_NO_SAMPLER_CACHE")) known = [NSMutableDictionary new]; });
+    if (!known || !sd || sd.label) return [self nvmtlNewSampler:sd];
+    struct { uint32_t f[10]; float lo, hi; } k = { { (uint32_t)sd.normalizedCoordinates, (uint32_t)sd.minFilter, (uint32_t)sd.magFilter, (uint32_t)sd.mipFilter,
+        (uint32_t)sd.sAddressMode, (uint32_t)sd.tAddressMode, (uint32_t)sd.rAddressMode, (uint32_t)sd.compareFunction, (uint32_t)sd.maxAnisotropy,
+        (uint32_t)NVMTL_SINCE(10.12, NSUInteger, sd.borderColor, 0) }, sd.lodMinClamp, sd.lodMaxClamp };
+    NSData *key = [NSData dataWithBytes:&k length:sizeof k];
+    @synchronized (known) { id<MTLSamplerState> have = known[key]; if (have) return have; }
+    id<MTLSamplerState> made = [self nvmtlNewSampler:sd];
+    if (!made) return nil;
+    @synchronized (known) {
+        id<MTLSamplerState> have = known[key];
+        if (have) return have;
+        if (known.count < 256) known[key] = made;
+    }
+    return made;
+}
+- (id<MTLSamplerState>)nvmtlNewSampler:(MTLSamplerDescriptor *)sd {
     if (nvmtl_vk_init()) return nil;
     NVMTLSamplerState *s = [NVMTLSamplerState new];
     s->_label = [sd.label copy];

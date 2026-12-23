@@ -11,9 +11,9 @@
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) { fprintf(stderr, "usage: %s FILE.264 [WIDTH HEIGHT FRAMES KBITS]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: [ENC_HEVC=1] %s FILE [WIDTH HEIGHT FRAMES KBITS]\n", argv[0]); return 2; }
     const int W = argc > 3 ? atoi(argv[2]) : 640, H = argc > 3 ? atoi(argv[3]) : 368, N = argc > 4 ? atoi(argv[4]) : 30, K = argc > 5 ? atoi(argv[5]) : 0;
-    EncConfig cfg = { .codec = ENC_H264, .width = W, .height = H, .qp_i = 24, .qp_p = 26, .num_refs = 1, .depth = getenv("ENC_DEPTH") ? atoi(getenv("ENC_DEPTH")) : 1, .engine = getenv("ENC_ENGINE") ? atoi(getenv("ENC_ENGINE")) : 0, .fps = getenv("ENC_FPS") ? atoi(getenv("ENC_FPS")) : 60, .cabac = true,
+    EncConfig cfg = { .codec = getenv("ENC_HEVC") ? ENC_HEVC : ENC_H264, .width = W, .height = H, .qp_i = 24, .qp_p = 26, .num_refs = 1, .depth = getenv("ENC_DEPTH") ? atoi(getenv("ENC_DEPTH")) : 1, .engine = getenv("ENC_ENGINE") ? atoi(getenv("ENC_ENGINE")) : 0, .fps = getenv("ENC_FPS") ? atoi(getenv("ENC_FPS")) : 60, .cabac = true,
                       .h264_profile = 100, .verbose = getenv("ENC_VERBOSE") != NULL,
                       .quality = getenv("ENC_QUALITY") != NULL, .no_boost = getenv("ENC_NOBOOST") != NULL };
     if (K) { cfg.rc_mode = 2; cfg.bitrate = K * 1000; cfg.vbv_bits = K * 1000 / 4; }
