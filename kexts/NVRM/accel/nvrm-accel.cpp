@@ -1989,7 +1989,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_refused);
     sysctl_register_oid(&sysctl__debug_nvaccel_crc_head);       sysctl_register_oid(&sysctl__debug_nvaccel_crc);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_hit);   sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_miss);
-    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_prio); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_async); sysctl_register_oid(&sysctl__debug_nvaccel_iop_frames);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_prio); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_hz); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_async); sysctl_register_oid(&sysctl__debug_nvaccel_iop_frames);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_late); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_redrawn);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_flips);
     { extern struct sysctl_oid sysctl__debug_nvaccel_svdiag; sysctl_register_oid(&sysctl__debug_nvaccel_svdiag); }
@@ -1997,6 +1997,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_marks); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_waits);
+    sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_copy); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_copies); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_copied_again);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_locked_not_owner); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_refused); sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_drop);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late);
