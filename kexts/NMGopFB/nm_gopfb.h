@@ -133,18 +133,25 @@ static inline int nmgop_geometry(uint64_t base_raw, uint64_t width, uint64_t hei
 }
 
 /* Timing of a virtual machine's display, in the words NVRMAGDC reads (NVRMTiming, nvrm-agdc-k5.h). Such a display has no
- * real timing, but macOS builds its display pipe from one, so this is a plain 60 Hz raster with reduced blanking.
+ * real timing, but macOS builds its display pipe from one, so this is a plain raster with reduced blanking. It runs at 120 Hz unless nmgophz says otherwise:
+ * the screen is only looked at through a stream or a console, and every step on the way there (drawing, capture) waits for
+ * the next refresh, so a shorter one means less delay between the mouse and the picture.
  * Returns 0, or 1 when the size cannot be described. */
-static inline int nmgop_vm_timing(uint32_t w, uint32_t h, uint32_t t[13])
+#define NMGOP_VM_HZ 120u
+#define NMGOP_VM_HZ_MIN 60u
+#define NMGOP_VM_HZ_MAX 240u
+// The rate asked for with the boot-arg nmgophz=N; anything outside the range (0 = not given) is the default.
+static inline uint32_t nmgop_vm_hz(uint32_t asked) { return asked >= NMGOP_VM_HZ_MIN && asked <= NMGOP_VM_HZ_MAX ? asked : NMGOP_VM_HZ; }
+static inline int nmgop_vm_timing(uint32_t w, uint32_t h, uint32_t hz, uint32_t t[13])
 {
-    if (!w || !h || w > 16384 || h > 16384) return 1;
+    if (!w || !h || w > 16384 || h > 16384 || hz < NMGOP_VM_HZ_MIN || hz > NMGOP_VM_HZ_MAX) return 1;
     const uint32_t htot = w + 160, vtot = h + 40;
-    const uint64_t clock = (uint64_t)htot * vtot * 60u;
+    const uint64_t clock = (uint64_t)htot * vtot * hz;
     if (clock > 0xFFFFFFFFull) return 1;
     t[0] = 0x4b350001u; t[1] = (uint32_t)clock;
     t[2] = w; t[3] = w + 48; t[4] = w + 80; t[5] = htot;
     t[6] = h; t[7] = h + 3;  t[8] = h + 9;  t[9] = vtot;
-    t[10] = 60000u; t[11] = 1; t[12] = 0;
+    t[10] = hz * 1000u; t[11] = 1; t[12] = 0;
     return 0;
 }
 
