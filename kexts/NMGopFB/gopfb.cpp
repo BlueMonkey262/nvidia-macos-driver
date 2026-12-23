@@ -78,13 +78,20 @@ class NMGopFB : public IOFramebuffer {
     // pacing timer runs at 60 Hz, as NVRMFB's fallback does.
     static constexpr uint64_t kFrameNs = 16666667ull;
 
+    // IOFramebuffer publishes the moment its handler ran as the time of the refresh, and WindowServer and the display links
+    // compute the next one from it. This timer runs up to a few milliseconds late; a time that late made display links
+    // fire at uneven moments (34 times a minute, now once). So the time published is the one the refresh was due, on an even grid.
     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
         NMGopFB *me = (NMGopFB *)p0;
         if (me->fStopping) return;
         if (me->fVbl.proc) me->fVbl.proc(me->fVbl.target, me->fVbl.ref);
         uint64_t period; nanoseconds_to_absolutetime(kFrameNs, &period);
-        uint64_t now = mach_absolute_time();
-        me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
+        const uint64_t now = mach_absolute_time();
+        uint64_t due = me->fVblNext;
+        if (now > due) due += (now - due) / period * period;   // refreshes missed altogether: the latest one, on the same grid
+        StdFBShmem_t *shared = me->priv;
+        if (shared && due <= now) __atomic_store_n((uint64_t *)&shared->vblTime, due, __ATOMIC_RELEASE);
+        me->fVblNext = due + period;
         thread_call_enter_delayed(me->fVblTimer, me->fVblNext);
     }
     void armVbl() {
