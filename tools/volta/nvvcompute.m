@@ -42,7 +42,7 @@ kernel void check(device const uint *m [[buffer(0)]], constant uint &seed [[buff
 )MSL";
 
 static id<MTLDevice> dev; static id<MTLCommandQueue> q; static id<MTLLibrary> lib; static unsigned long failed;
-static id<MTLComputePipelineState> pipe(NSString *n)
+static id<MTLComputePipelineState> kernelNamed(NSString *n)
 {
     NSError *e = nil; id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:n] error:&e];
     if (!p) { fprintf(stderr, "nvvcompute: %s: %s\n", n.UTF8String, e.localizedDescription.UTF8String); exit(2); }
@@ -74,11 +74,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!soak && !(argc == 2 && !strcmp(argv[1], "clock"))) { fprintf(stderr, "usage: nvvcompute clock | soak MINUTES\n"); return 2; }
     for (id<MTLDevice> d in MTLCopyAllDevices()) if ([d.name containsString:@"NVIDIA"] || [d.name containsString:@"Tesla"]) dev = d;
     if (!dev) { fprintf(stderr, "nvvcompute: no NVIDIA card in Metal\n"); return 2; }
-    MTLCompileOptions *o = [MTLCompileOptions new]; o.fastMathEnabled = NO; NSError *e = nil;
+    MTLCompileOptions *o = [MTLCompileOptions new]; o.mathMode = MTLMathModeSafe; NSError *e = nil;
     lib = [dev newLibraryWithSource:kSource options:o error:&e]; q = [dev newCommandQueue];
     if (!lib) { fprintf(stderr, "nvvcompute: %s\n", e.localizedDescription.UTF8String); return 2; }
     printf("card %s\n", dev.name.UTF8String);
-    id<MTLComputePipelineState> chain = pipe(@"chain");
+    id<MTLComputePipelineState> chain = kernelNamed(@"chain");
     id<MTLBuffer> small = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
     if (!soak) {
         double best = 0;
@@ -86,7 +86,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         printf("best %.0f\nfailed %lu\n", best, failed);
         return failed || best <= 0;
     }
-    id<MTLComputePipelineState> hash = pipe(@"hash"), mat = pipe(@"matmul"), fill = pipe(@"fill"), check = pipe(@"check");
+    id<MTLComputePipelineState> hash = kernelNamed(@"hash"), mat = kernelNamed(@"matmul"), fill = kernelNamed(@"fill"), check = kernelNamed(@"check");
     enum { kN = 1 << 22, kM = 512 * 512 }; const NSUInteger big = 1ull << 30;
     id<MTLBuffer> h = [dev newBufferWithLength:kN * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> A = [dev newBufferWithLength:kM * 4 options:MTLResourceStorageModeShared], B = [dev newBufferWithLength:kM * 4 options:MTLResourceStorageModeShared],
