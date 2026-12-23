@@ -1631,8 +1631,9 @@ static bool nvmtl_surfout_import(void) {
     if (on < 0) { const char *u = getenv("NVMTL_SURFOUT_READBACK"); on = !(u && !strcmp(u, "cpu")); }
     return on;
 }
-// Own-write tracking across the planes of one IOSurface (nvmtl_plane_seed.h). OFF unless NVMTL_PLANE_SEED=1 until it has
-// been measured on a card with screen capture running; the seed behaviour it relies on (a read-write lock moves the seed by
+// Own-write tracking across the planes of one IOSurface (nvmtl_plane_seed.h). OFF unless NVMTL_PLANE_SEED=1: on a Tesla P100
+// streaming its screen at 1080p it helps while only the pointer moves (pictures over 25 ms apart: 37 -> 8 in 12 s), but makes
+// it worse while a browser window is dragged (5-16 -> 42-48 in 6 s, three runs each). The seed behaviour it relies on (a read-write lock moves the seed by
 // exactly one, unlock reports the same value) is measured on macOS.
 #include "nvmtl_plane_seed.h"
 static nvmtl_ps g_ps;
