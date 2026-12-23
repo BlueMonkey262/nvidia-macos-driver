@@ -1,4 +1,4 @@
-// enccard.c: pictures that never leave video memory (Pascal through NVRMLegacy). The Metal plugin draws a two-plane video surface
+// enccard.c: pictures that never leave video memory (Pascal through NVRMLegacy, and Volta). The Metal plugin draws a two-plane video surface
 // in video memory that every process holding the surface can share. Read back for the CPU and uploaded for the engine, a 1080p
 // picture crosses the bus twice, which took a third of a frame at 120 Hz on a card in a 4-lane slot.
 #include "enc.h"
@@ -26,9 +26,11 @@ static bool newest(IOSurfaceRef s)
     return t.magic == 0x564d5634u && t.seed == IOSurfaceGetSeed(s);
 }
 
+static bool card_takes_it(const Enc *e) { return e->rm.legacy || rm_class((Rm *)&e->rm, RM_CLS_NVENC) == 0xc3b7; }
+
 bool enc_surface_ready(const Enc *e, IOSurfaceRef s)
 {
-    if (!s || !e->rm.legacy || e->bps != 1 || e->cfg.chroma444 || e->cfg.aq || (e->card && e->card->refused)) return false;
+    if (!s || !card_takes_it(e) || e->bps != 1 || e->cfg.chroma444 || e->cfg.aq || (e->card && e->card->refused)) return false;
     const OSType f = IOSurfaceGetPixelFormat(s);
     if ((f != '420v' && f != '420f') || IOSurfaceGetPlaneCount(s) != 2) return false;
     if (IOSurfaceGetWidth(s) < (size_t)e->cfg.width || IOSurfaceGetHeight(s) < (size_t)e->cfg.height) return false;

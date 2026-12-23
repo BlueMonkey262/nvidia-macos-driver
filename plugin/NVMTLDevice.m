@@ -1755,13 +1755,13 @@ static int nvmtl_ic_put(nvk_buffer *b)
 // A two-plane video picture in one block of shared VRAM: plane 0's family allocation is as large as the whole surface and the
 // kernel copies it back whole, so both planes live in it at the offsets they have in the surface, and "plane 0" stands for the
 // picture in every mark, tag and lock. Decided by the layout alone: one plane shared and the other private would overwrite
-// each other. On behind NVRMLegacy, whose encoder reads the picture there (vendor/nvenc/src/enccard.c): two trips over the bus
+// each other. On behind NVRMLegacy and on Volta, whose encoder reads the picture there (vendor/nvenc/src/enccard.c): two trips over the bus
 // less for every streamed picture. NVMTL_SURFACE_PLANES=0/1 forces it.
 static BOOL g_planar_refused;   // the card would not take such an image: every later surface is private, both planes alike
 static BOOL nvmtl_planar_shared(IOSurfaceRef surf)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_SURFACE_PLANES"); on = e && *e ? e[0] == '1' : nvmtl_on_legacy_rm(); nvlog("two-plane surfaces %s (NVMTL_SURFACE_PLANES=%s)", on ? "live in shared VRAM" : "are copied", e ?: "unset"); }
+    if (on < 0) { const char *e = getenv("NVMTL_SURFACE_PLANES"); on = e && *e ? e[0] == '1' : nvmtl_on_legacy_rm() || nvmtl_video_external_only(); nvlog("two-plane surfaces %s (NVMTL_SURFACE_PLANES=%s)", on ? "live in shared VRAM" : "are copied", e ?: "unset"); }
     if (!on || g_planar_refused || IOSurfaceGetPlaneCount(surf) != 2) return NO;
     const OSType f = IOSurfaceGetPixelFormat(surf);
     if (f != '420v' && f != '420f') return NO;
