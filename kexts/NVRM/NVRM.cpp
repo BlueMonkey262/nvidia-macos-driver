@@ -758,6 +758,12 @@ IOService *NVRM::probe(IOService *provider, SInt32 *score)
     const NvU16 vendor   = pci->configRead16(0x00), device   = pci->configRead16(0x02);
     const NvU16 ssVendor = pci->configRead16(0x2C), ssDevice = pci->configRead16(0x2E);
     LOG("probe %04x:%04x class %02x.%02x subsystem %04x:%04x", vendor, device, cls, subclass, ssVendor, ssDevice);
+#ifdef NVV_CORE580
+    // The core is not in the kernel yet (nvv_loader.cpp reads it when a card starts), so the ids decide here: GV100 is 1d80-1dff.
+    if (vendor != 0x10de || (device & 0xff80) != 0x1d80 || cls != 0x03) { nvrmNoteProbe(provider, "refused: not a Volta card"); return NULL; }
+    nvrmNoteProbe(provider, "accepted");
+    return res;
+#endif
     if (!rm_is_supported_pci_device(cls, subclass, vendor, device, ssVendor, ssDevice, NV_TRUE)) {
         LOG("rm_is_supported_pci_device says NO — not claiming %04x:%04x", vendor, device);
         nvrmNoteProbe(provider, "refused: NVIDIA's RM does not support this device");
@@ -810,6 +816,13 @@ bool NVRM::startGPU(IOService *provider)
         return false;
     }
     if (!nvrm_kernel_supported()) return false;
+#ifdef NVV_CORE580
+    if (const int core = nvv_core_load()) {
+        nvrmNoteProbe(provider, "no start: the driver core could not be loaded (see NVRM-volta in the kernel log)");
+        LOG("the driver core did not load (0x%x): the card stays untouched", core);
+        return false;
+    }
+#endif
     nvrmNoteProbe(provider, "start began (a start that stops here failed before claiming the card)");
     nvrm_guard_count_start();
     if (!super::start(provider)) return false;
@@ -862,7 +875,11 @@ bool NVRM::startGPU(IOService *provider)
         const UInt16 cmd0 = fPCI->configRead16(0x04);
         if (cmd0 & 0x4) { fPCI->configWrite16(0x04, (UInt16)(cmd0 & ~0x4u)); LOG("bus mastering was on from firmware (command 0x%04x): off until the RM starts the card", cmd0); }
     }
+#ifdef NVV_CORE580
+    const bool bar1Placed = true;    // a V100 is never the boot screen: its windows stay where the firmware put them
+#else
     const bool bar1Placed = placeLargeBar1();
+#endif
     fBar1Placed = bar1Placed;
     readBARs();
     publishBarFacts();
@@ -1850,6 +1867,7 @@ void NVRM::publishGpuProfile()
     }
     const char *gen = "unknown", *pfx = "";
     switch (arch) {
+        case 0x140: gen = "Volta"; pfx = "GV"; break;
         case 0x160: gen = (impl == 7 || impl == 8) ? "Turing GTX 16" : "Turing"; pfx = "TU"; break;
         case 0x170: gen = "Ampere"; pfx = "GA"; break;
         case 0x180: gen = "Hopper"; pfx = "GH"; break;

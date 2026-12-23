@@ -1749,12 +1749,14 @@ extern "C" void nv_xnu_put_client(void *priv);
 extern "C" void nv_xnu_note_map_len(NvU64 bytes);
 // NVIDIA 620 dropped the control/device argument: every caller now checks it with nv_verify_nvfp_control_or_put
 // (nv.h), which asks nv_get_state_ptr_from_nvfp and drops the reference on a mismatch.
+#ifndef NVV_CORE580   // branch 580 still has the argument: kexts/NVRMVolta/nvv_port580.cpp
 nv_file_private_t *NV_API_CALL nv_get_file_private(NvS32 fd, void **os_private)
 {
     TRC; NvBool isCtl = NV_FALSE; nv_file_private_t *fp = nv_xnu_lookup_fd(fd, os_private, &isCtl);
     if (!fp) { kprintf("NVRM-xnu: nv_get_file_private(fd %d) -> none\n", fd); return NULL; }
     return fp;
 }
+#endif
 extern "C" IOMemoryDescriptor *nv_xnu_alloc_md(void *priv, NvU64 *bytes, NvU32 *cache)
 {
     nv_xnu_alloc *a = (nv_xnu_alloc *)priv; if (!a) return NULL;

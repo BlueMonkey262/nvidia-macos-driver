@@ -54,3 +54,6 @@ struct NvXnuPmUse {
     explicit NvXnuPmUse(bool use = true) : counted(use ? nv_xnu_pm_enter() : 0) {}
     ~NvXnuPmUse() { nv_xnu_pm_exit(counted); }
 };
+#ifdef NVV_CORE580
+#include "nvv_core.h"   // the Volta build: NVIDIA's closed core instead of the open one (kexts/NVRMVolta)
+#endif
