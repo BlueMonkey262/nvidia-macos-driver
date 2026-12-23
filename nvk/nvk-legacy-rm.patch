@@ -550,3 +550,27 @@ diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvrm_xnu.h b/src/nouveau/vulkan/nvkmd/
  int   nvrm_xnu_ioctl(int fd, uint32_t cmd, void *data, uint32_t size);   /* 0 or an errno */
  void *nvrm_xnu_mmap(int fd, size_t length);                              /* MAP_FAILED on error */
  void *nvrm_xnu_mmap_wc(int fd, size_t length, int writeCombine);         /* patch_nvk_wc.py: kIOMapWriteCombineCache */
+diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
+@@ -30,7 +30,10 @@
+  *: VRAM placement is now OPT-IN (NVK_LOCAL_MAP_SYSMEM=0). With it on, WindowServer's GFX channel stalled in its
+  * own submission (no fault, err 0x0) within 35-130 s under every other r3 bisect arm; with system RAM it held 180 s
+  * + the 10 min confirm, and GB7 still scored 81k. Apple's own WindowServer (dtrace on a reference Mac) makes ~1,584 textures per
+- * 15 s and keeps that CPU-written churn system-side; NVK's descriptor heap under that churn must not sit behind BAR1 WC. */
++ * 15 s and keeps that CPU-written churn system-side; NVK's descriptor heap under that churn must not sit behind BAR1 WC.
++ * Legacy RM (Pascal): VRAM is the default. The card fetched every texture descriptor over PCIe otherwise: a small textured
++ * pass took 60 us instead of 9 and glass windows filled a Tesla P100. The channel's control page is mapped as registers there
++ * (legacyUserD), so USERD does not move behind BAR1 with the rest. NVK_LOCAL_MAP_SYSMEM=1 puts it all back in system RAM. */
+ static bool
+ nvrm_local_map_stays_vram(struct nvkmd_nvrm_pdev *pdev)
+ {
+@@ -38,7 +41,7 @@
+    if (on < 0) {
+       const char *e = nvmtl_cfg_getenv("NVK_LOCAL_MAP_SYSMEM");
+       const bool bar_covers_vram = pdev->base.dev_info.bar_size_B >= pdev->base.dev_info.vram_size_B;
+-      on = (e && e[0] == '0') && bar_covers_vram;
++      on = (e && *e ? e[0] == '0' : nvrm_xnu_is_legacy()) && bar_covers_vram;
+       if (nvkmd_nvrm_diag_on()) fprintf(stderr, "nvrm: LOCAL+mapped memory -> %s (BAR1 %llu MB, VRAM %llu MB%s)\n",
+               on ? "VRAM through BAR1" : "system RAM",
+               (unsigned long long)(pdev->base.dev_info.bar_size_B >> 20),
