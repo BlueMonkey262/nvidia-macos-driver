@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared host-page leases (NVMTL_HOST_PAGES_SHARE=1): wrappers of one surface share an import of its pages. The table
+"""Shared host-page leases (NVMTL_HOST_PAGES_SHARE): wrappers of one surface share an import of its pages. The table
 rules (reuse, stale cookie, idle expiry, eviction, busy entries) are proven by tools/test_import_cache.c; these arms prove
 the wiring: off by default, keyed by surface and cookie, checked against the mapped address, and every lease given back."""
 import pathlib, sys
@@ -13,7 +13,7 @@ def check(name, ok):
 def func(src, head):
     i = src.find(head)
     return src[i:src.index('\n}\n', i)] if i >= 0 else ''
-check('sharing is off unless NVMTL_HOST_PAGES_SHARE=1', "getenv(\"NVMTL_HOST_PAGES_SHARE\"); on = e && e[0] == '1'" in vk)
+check('NVMTL_HOST_PAGES_SHARE decides; unset, only NVRMLegacy shares', "getenv(\"NVMTL_HOST_PAGES_SHARE\"); on = e && *e ? e[0] == '1' : image_pool_legacy_rm()" in vk)
 lease = func(vk, 'static int nvmtl_hp_lease(')
 check('a lease is found by surface id, size and cookie', 'nvmtl_ic_acquire(&g_hp_ic, t_hp_key.sid, bytes, t_hp_key.cookie' in lease)
 check('a lease is used only when the pages are mapped where the lease was made', 'tmp->map == base' in lease)
@@ -21,8 +21,11 @@ check('a moved page range hands the lease back before importing again', 'nvmtl_i
 check('a surface with no cookie never leases', 't_hp_key.set' in lease)
 check('a very large surface is imported per copy as before', '64u << 20' in lease)
 check('the copy uses a lease before the private cache', func(vk, 'static nvk_buffer *nvmtl_host_pages(').index('nvmtl_hp_lease') < func(vk, 'static nvk_buffer *nvmtl_host_pages(').index('cache->buf'))
-done = func(vk, 'static void nvmtl_host_pages_done(')
+done = func(vk, 'static void nvmtl_host_pages_release(nvk_buffer *hb, int leased)\n{')
 check('a leased buffer is given back, never destroyed under its other users', 'nvmtl_ic_release(' in done and done.index('nvmtl_ic_release') < done.index('nvmtl_vk_buffer_destroy(hb)'))
 check('both host copies name their surface and clear the key afterwards', ob.count('nvmtl_vk_host_pages_key(0, 0);') == 2 and ob.count('nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID') == 2)
-check('the default path never reads or writes the surface cookie', 'return on ? nvmtl_plane_cookie(s, YES) : 0;' in ob)
+check('the default path never reads or writes the surface cookie', 'return nvmtl_hp_share_on() ? nvmtl_plane_cookie(s, YES) : 0;' in ob)
+up = func(vk, 'int nvmtl_vk_image_write_host(')
+check('a plane is copied from its offset in an import of the whole surface', 'VkBufferImageCopy bic = { off,' in up and 'nvmtl_host_pages(cache, base, bytes' in up and ob.count('IOSurfaceGetBaseAddress(r->_surf), off, row, IOSurfaceGetAllocSize(r->_surf)') == 2)
+check('a copy left in flight keeps its pages until it is finished', func(vk, 'static void nvmtl_asyncup_finish(').index('nvmtl_vk_submit_finish') < func(vk, 'static void nvmtl_asyncup_finish(').index('nvmtl_host_pages_release'))
 sys.exit(1 if fails else 0)
