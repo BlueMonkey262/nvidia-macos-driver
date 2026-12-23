@@ -33,6 +33,8 @@ lrc=$?
 if [ $lrc -ne 0 ]; then echo "LINK FAILED (rc=$lrc)"; head -12 "$OUT/$NAME.link.err"; exit 1; fi
 bash "$SRC/../../build/warn_ceiling.sh" nmgopfb-link "$(grep -c 'warning' "$OUT/$NAME.link.err")" "$OUT/$NAME.link.err" || exit 4
 cp "$SRC/Info.plist" "$K/Contents/Info.plist"
+# NM_VM_CLASS=NMGopNVDAFB: for a virtual machine whose NVIDIA card has no framebuffers (see gopfb.cpp)
+[ -z "${NM_VM_CLASS:-}" ] || /usr/libexec/PlistBuddy -c "Set :IOKitPersonalities:NMGopFB-VM:IOClass $NM_VM_CLASS" "$K/Contents/Info.plist" || exit 1
 echo "$(shasum -a 256 "$K/Contents/MacOS/$NAME" | cut -c1-16)  $(stat -f %z "$K/Contents/MacOS/$NAME") B"
 echo "kmod_info:    $(nm "$K/Contents/MacOS/$NAME" | grep -c "_kmod_info")"
 echo "metaclasses:  $(nm "$K/Contents/MacOS/$NAME" | grep -c "gMetaClass")"
