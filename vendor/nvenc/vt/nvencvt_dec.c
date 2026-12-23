@@ -582,6 +582,9 @@ static void out_copy(DState *s, OutJob *j)
     CVPixelBufferLockBaseAddress(pb, 0);
     uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
     const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    IOSurfaceRef io = CVPixelBufferGetIOSurface(pb);
+    GpuCopy *gc = s->codec == kCMVideoCodecType_HEVC ? &s->hevc->copy : s->codec == kCMVideoCodecType_H264 ? &s->dec.copy : NULL;
+    if (gc && io) gpucopy_target(gc, io, IOSurfaceGetBaseAddress(io), IOSurfaceGetAllocSize(io));   // Pascal: the GPU writes the picture there
     if (s->codec == CODEC_VP9) vp9dec_read_nv12(s->vp9, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == CODEC_AV1) av1dec_read_nv12(s->av1, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == kCMVideoCodecType_HEVC) hevcdec_read_nv12(s->hevc, j->surf, y, ys, uv, uvs, j->w, j->h, j->cx, j->cy);
@@ -992,6 +995,9 @@ OSStatus NVDecVT_Register(int rating)
     // the methods of class 0xcfb0 and these two decoders have not run on a card yet
     const bool blackwellAv1 = nvdec_blackwell_optin(getenv("NVENCVT_BLACKWELL_AV1DEC"));
     const bool h264Only = gNvencvtGpu == 4;   // the other codecs stay out: they untile every plane as Turing's
+    // Pascal (6): H.264 and HEVC, compared picture by picture with ffmpeg on a Tesla P100. The other codecs have not run there
+    const bool onPascal = gNvencvtGpu == 6;
+    if (onPascal && nvdec_class() != 0xc1b0 && nvdec_class() != 0xc2b0) { DLOG("Pascal without a usable NVDEC: not registering"); return kVTCouldNotFindVideoDecoderErr; }
     typedef OSStatus (*RegFn)(FourCharCode, CFDictionaryRef, void *);
     RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo");
     if (!reg) { DLOG("VTRegisterVideoDecoderWithInfo not found"); return kVTCouldNotFindVideoDecoderErr; }
@@ -1013,7 +1019,7 @@ OSStatus NVDecVT_Register(int rating)
         CFRelease(ih);
         DLOG("registered %s -> %d (rating %d)", DECODER_ID_HEVC, (int)sh, rating);
     }
-    if ((!h264Only || blackwellAv1) && !getenv("NVENCVT_NO_VP9DEC")) {
+    if ((!h264Only || blackwellAv1) && !getenv("NVENCVT_NO_VP9DEC") && !onPascal) {
         const void *v9[] = { CFSTR(DECODER_ID_VP9), CFSTR("NVDEC - VP9 - mickys/nvenc"), nr, kCFBooleanTrue };
         CFDictionaryRef i9 = CFDictionaryCreate(NULL, k, v9, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         OSStatus s9 = reg(CODEC_VP9, i9, (void *)NVDecVT_CreateInstance);
@@ -1043,7 +1049,7 @@ OSStatus NVDecVT_Register(int rating)
         SuppFn supp = (SuppFn)dlsym(RTLD_DEFAULT, "VTRegisterSupplementalVideoDecoderIfAvailable");
         if (supp && !getenv("NVENCVT_NO_VP9SUPP")) { supp(CODEC_AV1); DLOG("opted in to AV1 decoding for this process"); }
     }
-    if (!av1Vp9Only && !h264Only && !getenv("NVENCVT_NO_MPEG2DEC")) {   // MPEG-1 / MPEG-2 and MPEG-4 Part 2 (M14): above Apple's software decoders
+    if (!av1Vp9Only && !h264Only && !getenv("NVENCVT_NO_MPEG2DEC") && !onPascal) {   // MPEG-1 / MPEG-2 and MPEG-4 Part 2 (M14): above Apple's software decoders
         const struct { FourCharCode c; const char *id, *name; } m[] = {
             { kCMVideoCodecType_MPEG2Video, DECODER_ID_MPEG2, "NVDEC - MPEG-2 - mickys/nvenc" },
             { kCMVideoCodecType_MPEG1Video, DECODER_ID_MPEG1, "NVDEC - MPEG-1 - mickys/nvenc" },

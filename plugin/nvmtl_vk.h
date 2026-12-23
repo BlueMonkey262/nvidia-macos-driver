@@ -349,9 +349,10 @@ int  nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t 
 void nvmtl_vk_surface_upload_kind(int kind);     // for this thread's next surface upload: 1 = no other process reads the image, 2 = others do; 0 after it
 uint64_t nvmtl_vk_surface_upload_token(void);    // not 0: that upload is on its way
 int  nvmtl_vk_surface_upload_pending(uint64_t token);
-int  nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache);
-int  nvmtl_vk_image_read_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache);
+int  nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t off, size_t row_bytes, size_t bytes, nvk_buffer *cache);
+int  nvmtl_vk_image_read_host(nvk_queue *q, nvk_image *img, void *base, size_t off, size_t row_bytes, size_t bytes, nvk_buffer *cache);
 void nvmtl_vk_host_pages_drop(nvk_buffer *cache);
+int  nvmtl_hp_share_on(void);
 /* The surface and cookie the next host-page copy on this thread belongs to (cookie 0 = none): lets wrappers of one surface share an import (NVMTL_HOST_PAGES_SHARE=1). */
 void nvmtl_vk_host_pages_key(uint32_t surface_id, uint64_t cookie);
 int  nvmtl_vk_copy_buffer(nvk_queue *q, nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t dstOff, size_t size);

@@ -1658,13 +1658,11 @@ static uint64_t nvmtl_plane_cookie(IOSurfaceRef s, BOOL create)
     return v;
 }
 static unsigned long long g_surfin_plane_skip;
-// The cookie that lets wrappers of one surface share an import of its pages (NVMTL_HOST_PAGES_SHARE=1); 0 when sharing is off,
+// The cookie that lets wrappers of one surface share an import of its pages (NVMTL_HOST_PAGES_SHARE); 0 when sharing is off,
 // so the default path never touches the surface's attachments.
 static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
 {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_HOST_PAGES_SHARE"); on = e && e[0] == '1'; }
-    return on ? nvmtl_plane_cookie(s, YES) : 0;
+    return nvmtl_hp_share_on() ? nvmtl_plane_cookie(s, YES) : 0;
 }
 // A 4:2:2 texture wrapping an IOSurface plane (video frames): the surface's packed rows are copied and decoded whenever the
 // surface has changed since the last use (the surface seed), by the CPU. The surface is never written back.
@@ -1717,13 +1715,13 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     int rc = -1;
+    nvmtl_vk_surface_upload_kind(r->_vramOn ? 2 : 1);
     if (base && row && nvmtl_surfin_import()) {
         const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
         nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
-        rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
+        rc = nvmtl_vk_image_write_host(r->_q, &r->_i, IOSurfaceGetBaseAddress(r->_surf), off, row, IOSurfaceGetAllocSize(r->_surf), &r->_hostPages);
         nvmtl_vk_host_pages_key(0, 0);
     }
-    nvmtl_vk_surface_upload_kind(r->_vramOn ? 2 : 1);
     if (rc) rc = (base && row) ? nvmtl_vk_image_write(r->_q, &r->_i, base, row) : -1;
     const uint64_t coming = r->_vramOn ? nvmtl_vk_surface_upload_token() : 0;
     nvmtl_vk_surface_upload_kind(0);
@@ -1794,7 +1792,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     if (base && row && nvmtl_surfout_import()) {
         const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
         nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
-        rc = nvmtl_vk_image_read_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
+        rc = nvmtl_vk_image_read_host(r->_q, &r->_i, IOSurfaceGetBaseAddress(r->_surf), off, row, IOSurfaceGetAllocSize(r->_surf), &r->_hostPages);
         nvmtl_vk_host_pages_key(0, 0);
     }
     if (rc) rc = (base && row) ? nvmtl_vk_image_read(r->_q, &r->_i, base, row) : -1;

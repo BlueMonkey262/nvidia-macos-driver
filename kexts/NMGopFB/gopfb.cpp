@@ -76,10 +76,10 @@ class NMGopFB : public IOFramebuffer {
     int fHyLevel = 0;
     uint32_t fTiming[13] = {};   // nmgop_vm_timing, a virtual machine's display only; [0] is 0 when there is none
     // The firmware does not tell the panel's refresh rate and this driver does not read the display engine, so the
-    // pacing timer runs at 60 Hz, as NVRMFB's fallback does. A virtual machine's display has no panel, only this timer, so it
-    // can have another rate: NMRefreshHz in the personality, or the boot-arg nmgophz, which goes first.
-    uint32_t fHz = 60;
-    uint64_t frameNs() const { return (1000000000ull + fHz / 2) / fHz; }
+    // pacing timer runs at 60 Hz, as NVRMFB's fallback does. A virtual machine's display has the rate of its made-up timing.
+    uint32_t fHz = NMGOP_VM_HZ;  // boot-arg nmgophz
+    uint32_t refreshHz() const { return fTiming[0] ? fHz : 60u; }
+    uint64_t frameNs() const { return (1000000000ull + refreshHz() / 2) / refreshHz(); }
 
     // IOFramebuffer publishes the moment its handler ran as the time of the refresh, and WindowServer and the display links
     // compute the next one from it. This timer runs up to a few milliseconds late; a time that late made display links
@@ -100,7 +100,7 @@ class NMGopFB : public IOFramebuffer {
     void armVbl() {
         fVblTimer = thread_call_allocate(vblFire, this);
         if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(frameNs() / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
-        GFBLOG("vbl timer %s (%u Hz)", fVblTimer ? "armed" : "ALLOCATE FAILED", fHz);
+        GFBLOG("vbl timer %s (%u Hz)", fVblTimer ? "armed" : "ALLOCATE FAILED", refreshHz());
     }
     // A virtual machine's screen has a pointer of its own (nm_cursor.h). macOS calls setCursorState with locks of its own held, so
     // that only notes the place; fCurCall draws. fCurLock covers the image, the drawn pointer and the screen while
@@ -327,6 +327,8 @@ bool NMGopFB::setMode(unsigned mode)
 
 void NMGopFB::publishTiming()
 {
+    uint32_t asked = 0;
+    PE_parse_boot_argn("nmgophz", &asked, sizeof asked); fHz = nmgop_vm_hz(asked);
     OSData *d = nmgop_vm_timing(fWidth, fHeight, fHz, fTiming) == 0 ? OSData::withBytes(fTiming, sizeof fTiming) : nullptr;
     if (d) { setProperty("NVRMTiming", d); d->release(); }
     else GFBLOG("no timing published for %ux%u: macOS will find no display pipe", fWidth, fHeight);
@@ -347,9 +349,6 @@ bool NMGopFB::start(IOService *provider)
         // virtual machine's display is screen 0 of its own group; NVAccel knows it by its class and keeps it as head 4.
         setProperty("IOFBDependentID", 0x4E56524D00000005ull, 64);
         setProperty("IOFBDependentIndex", 0ull, 32);
-        uint32_t hz = 0; if (OSNumber *n = OSDynamicCast(OSNumber, getProperty("NMRefreshHz"))) hz = n->unsigned32BitValue();
-        PE_parse_boot_argn("nmgophz", &hz, sizeof hz);
-        if (hz >= NMGOP_HZ_MIN && hz <= NMGOP_HZ_MAX) fHz = hz;
         publishTiming();
         pointerInit();
     } else {
@@ -455,7 +454,7 @@ IOReturn NMGopFB::getInformationForDisplayMode(IODisplayModeID mode, IODisplayMo
     if (mode < 1 || (unsigned)mode > fModeCount || !info) return kIOReturnBadArgument;
     bzero(info, sizeof(*info));
     info->maxDepthIndex = 0; info->nominalWidth = fModes[mode - 1].w; info->nominalHeight = fModes[mode - 1].h;
-    info->refreshRate = fHz << 16; info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
+    info->refreshRate = refreshHz() << 16; info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
     return kIOReturnSuccess;
 }
 

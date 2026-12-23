@@ -7,6 +7,7 @@
 #include "rm.h"
 #include "channel.h"
 #include "hevcparse.h"
+#include "gpucopy.h"
 
 enum { HEVC_SURFACES = 16 };      // picture slots: the engine's reference arrays have 16 entries
 
@@ -18,6 +19,7 @@ typedef struct {
     RmMem setup, bs, scaling, tiles, filter, coloc, intra, slinfo, status, sem;
     size_t colmv_size, flt_sao, flt_bsd, flt_above, flt_sao_above, flt_edge;
     RmMem luma[HEVC_SURFACES], chroma[HEVC_SURFACES];
+    bool vid; GpuCopy copy;         // Pascal: the pictures are in video memory, read through the copy engine
     // per surface
     int poc[HEVC_SURFACES];
     int ref[HEVC_SURFACES];         // 0 unused for reference, 1 short-term, 2 long-term
@@ -26,7 +28,7 @@ typedef struct {
     bool first_pic, after_eos, skip_rasl;
     NvU32 semval;
     bool verbose;
-    bool turing;                    // NVDEC 0xc4b0 (GTX 1650): no SET_INTRA_TOP_BUF_OFFSET
+    bool turing;                    // NVDEC 0xc4b0 (GTX 1650) and Pascal's 0xc1b0, 0xc2b0: no SET_INTRA_TOP_BUF_OFFSET
     // the picture just decoded
     int cur_surf, cur_poc, cur_w, cur_h, cur_crop[4];   // crop: left, right, top, bottom (luma samples)
     bool cur_output;                // pic_output_flag (and not a skipped RASL picture)

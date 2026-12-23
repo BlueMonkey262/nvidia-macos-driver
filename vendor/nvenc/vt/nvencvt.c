@@ -72,7 +72,7 @@ static FILE *gLogF;   // NVENCVT_LOG: stderr; flag file /tmp/nvencvt.log (apps s
 enum { VT_MAX_B = 3 };
 // The GPUs the codecs register on. GPU_BLACKWELL (RTX 50) and GPU_TURING (TU10x and TU116: RTX 20, GTX 1660) get
 // decoders only: this library has no encoder setup for their NVENC classes (0xcfb7, 0xc4b7).
-enum { GPU_NONE = 0, GPU_ADA = 1, GPU_TU117 = 2, GPU_AMPERE = 3, GPU_BLACKWELL = 4, GPU_TURING = 5, GPU_PASCAL = 6, GPU_VOLTA = 7 };   // Pascal: H.264 and HEVC encoding, no decoding (through NVRMLegacy)
+enum { GPU_NONE = 0, GPU_ADA = 1, GPU_TU117 = 2, GPU_AMPERE = 3, GPU_BLACKWELL = 4, GPU_TURING = 5, GPU_PASCAL = 6, GPU_VOLTA = 7 };   // Pascal: H.264 and HEVC, encoding and decoding (through NVRMLegacy)
 extern int gNvencvtGpu;                               // which of them (set by NVEncVT_Register)
 
 typedef struct {
@@ -1173,7 +1173,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
         if (inCreate && !getenv("NVENCVT_LATE") && !hardware_only_client(getprogname())) {
             LOG("loaded inside VTCompressionSessionCreate (%s): not registering the encoders", getprogname());
             extern OSStatus NVDecVT_Register(int rating);
-            if (gpu != GPU_PASCAL) NVDecVT_Register(rating);
+            NVDecVT_Register(rating);
             return kVTCouldNotFindVideoEncoderErr;
         }
     }
@@ -1204,7 +1204,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
     if (!s1) { ids[nreg] = ENCODER_ID_AV1; names[nreg] = nameAv1; codecs[nreg++] = "AV1"; }
     rename_encoders(ids, names, codecs, nreg);
     extern OSStatus NVDecVT_Register(int rating);   // vt/nvencvt_dec.c: the H.264 decoder (NVDEC), same rating
-    if (gpu != GPU_PASCAL) NVDecVT_Register(rating);
+    NVDecVT_Register(rating);
     return st;
 }
 
@@ -1218,7 +1218,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_RegisterDecoders(int rat
         LOG("GPU is not one this library knows (Ada, Ampere GA10x, Turing, Blackwell): no decoders to register");
         return kVTCouldNotFindVideoDecoderErr;
     }
-    if (gpu == GPU_PASCAL) return kVTCouldNotFindVideoDecoderErr;   // its NVDEC is not driven through NVRMLegacy yet
+    if (gpu == GPU_PASCAL && gpu_nvenc_kind() != GPU_PASCAL) return kVTCouldNotFindVideoDecoderErr;   // NVRMLegacy does not run
     gNvencvtGpu = gpu;
     extern OSStatus NVDecVT_Register(int rating);
     return NVDecVT_Register(rating);

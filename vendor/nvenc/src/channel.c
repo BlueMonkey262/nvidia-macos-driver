@@ -48,7 +48,9 @@ static NV_STATUS chan_create_legacy(Rm *rm, Chan *c, NvU32 nth, NvU32 objClass, 
     c->hChannel = rm_handle(rm);
     CHK(rm_alloc(rm, rm->device, c->hChannel, rm_class(rm, RM_CLS_CHANNEL), &cp));
     c->hObject = rm_handle(rm);
-    CHK(rm_alloc(rm, c->hChannel, c->hObject, objClass, objParams));
+    // the 387 RM's decoder block is two words, without engineInstance, and it refuses any other size (0x1f)
+    NvU32 dec[2] = { sizeof dec, 0 };
+    CHK(rm_alloc(rm, c->hChannel, c->hObject, objClass, (objClass & 0xff) == 0xb0 ? dec : objParams));
     NVA06F_CTRL_BIND_PARAMS bp = { .engineType = engine };
     CHK(rm_ctrl(rm, c->hChannel, NVA06F_CTRL_CMD_BIND, &bp, sizeof bp));
     NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS sp = { .bEnable = NV_TRUE };
@@ -63,7 +65,8 @@ NV_STATUS chan_create(Rm *rm, Chan *c, NvU32 engineType, NvU32 objClass, void *o
 {
     memset(c, 0, sizeof *c); c->rm = rm; c->entries = 0x8000;
     c->usermodeMap.fd = -1;
-    if (rm->legacy) return chan_create_legacy(rm, c, engineType > NV2080_ENGINE_TYPE_NVENC0 && engineType <= NV2080_ENGINE_TYPE_NVENC2 ? engineType - NV2080_ENGINE_TYPE_NVENC0 : 0, objClass, objParams);
+    if (rm->legacy) return chan_create_legacy(rm, c, engineType > NV2080_ENGINE_TYPE_NVENC0 && engineType <= NV2080_ENGINE_TYPE_NVENC2 ? engineType - NV2080_ENGINE_TYPE_NVENC0
+                                                         : (objClass & 0xff) == 0xb5 ? engineType - NV2080_ENGINE_TYPE_COPY0 : 0, objClass, objParams);
     // doorbell page (usermode class): writing a channel's work-submit token there makes the host fetch GPPut
     c->hUsermode = rm_handle(rm);
     CHK(rm_alloc(rm, rm->subdevice, c->hUsermode, rm_class(rm, RM_CLS_USERMODE), NULL));   // Turing / Ampere / Ada: same page layout

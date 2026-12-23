@@ -7,6 +7,7 @@
 #include "rm.h"
 #include "channel.h"
 #include "h264parse.h"
+#include "gpucopy.h"
 
 enum { DEC_SURFACES = 17 };
 
@@ -28,6 +29,7 @@ typedef struct {
     size_t pitch;
     RmMem setup, bs, offs, status, coloc, hist, mbhist, sem;
     RmMem luma[DEC_SURFACES], chroma[DEC_SURFACES];
+    bool vid; GpuCopy copy;         // Pascal: the pictures are in video memory, read through the copy engine
     bool busy[DEC_SURFACES];        // held by the caller until h264dec_release (decoded, not yet output)
     int x0[DEC_SURFACES], y0[DEC_SURFACES];   // each surface's crop origin (applied by the read functions)
     DecRef dpb[16]; int ndpb;

@@ -451,6 +451,7 @@ static int g_mutable_layout;
 static PFN_vkCreateBufferView pvkCreateBufferView; static PFN_vkDestroyBufferView pvkDestroyBufferView;
 static void *g_dummyTexAlias, *g_dummyTexView;
 static void nvmtl_spirv_texel_mask(const void *p, size_t n, uint64_t out[4]);
+static int image_pool_legacy_rm(void);
 static int g_host_import; static size_t g_host_align;
 static int g_linmod;
 static PFN_vkGetMemoryHostPointerPropertiesEXT pvkGetMemoryHostPointerPropertiesEXT;
@@ -1579,6 +1580,12 @@ static int nvmtl_vk_initialize(void)
             !pvkGetAccelerationStructureDeviceAddressKHR) { nvlog("vk: ray tracing entry points missing — ray tracing OFF"); g_rt = 0; }
     }
     nvlog("vk: ray tracing %s", g_rt ? "AVAILABLE (acceleration structures + ray queries on NVK's software BVH)" : "ABSENT on this NVK");
+    if (g_host_import && image_pool_legacy_rm()) {
+        // NVRMLegacy: with every process importing pages, decoded video came out wrong and a channel teardown hung the
+        // desktop (Tesla P100). Off until the cause is known; NVK_HOST_IMPORT=1 in the environment is for finding it.
+        const char *e = getenv("NVK_HOST_IMPORT");
+        if (!(e && e[0] == '1')) g_host_import = 0;
+    }
     if (g_host_import) {
         pvkGetMemoryHostPointerPropertiesEXT = (PFN_vkGetMemoryHostPointerPropertiesEXT)
             pvkGetDeviceProcAddr(g_dev, "vkGetMemoryHostPointerPropertiesEXT");
@@ -9213,17 +9220,19 @@ void nvmtl_vk_host_pages_drop(nvk_buffer *cache)
 // wraps the same surfaces in a new texture every frame and each new texture's private cache starts empty, so each frame
 // imported the pages again (two resource-manager calls each way). A lease is found by surface id, size and the cookie
 // the caller keeps in the surface, and by the address the pages are mapped at; it outlives its last user by two seconds.
-// OFF by default until it has been measured with screen capture running.
+// On by default behind NVRMLegacy, where a 4K video wallpaper is 24 MB a picture; elsewhere OFF until it has been measured
+// with screen capture running.
 #include "nvmtl_import_cache.h"
 static nvmtl_ic g_hp_ic;
 static pthread_mutex_t g_hp_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread struct { int set; uint32_t sid; uint64_t cookie; } t_hp_key;
 static __thread void *t_hp_leased;   // the buffer pointer of the lease this thread's current copy holds, else NULL
 void nvmtl_vk_host_pages_key(uint32_t sid, uint64_t cookie) { t_hp_key.set = cookie != 0; t_hp_key.sid = sid; t_hp_key.cookie = cookie; }
-static int nvmtl_hp_share_on(void)
+static int image_pool_legacy_rm(void);
+int nvmtl_hp_share_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_HOST_PAGES_SHARE"); on = e && e[0] == '1'; nvlog("host pages: shared leases %s (NVMTL_HOST_PAGES_SHARE=%s)", on ? "on" : "off", e ?: "unset"); }
+    if (on < 0) { const char *e = getenv("NVMTL_HOST_PAGES_SHARE"); on = e && *e ? e[0] == '1' : image_pool_legacy_rm(); nvlog("host pages: shared leases %s (NVMTL_HOST_PAGES_SHARE=%s)", on ? "on" : "off", e ?: "unset"); }
     return on;
 }
 static void nvmtl_hp_expire(void)
@@ -9258,6 +9267,7 @@ static int nvmtl_hp_lease(void *base, size_t bytes, nvk_buffer *tmp)
     if (kept) t_hp_leased = tmp->buf;
     return 1;
 }
+static void nvmtl_host_pages_release(nvk_buffer *hb, int leased);
 static nvk_buffer *nvmtl_host_pages(nvk_buffer *cache, void *base, size_t bytes, nvk_buffer *tmp)
 {
     if (nvmtl_hp_lease(base, bytes, tmp)) return tmp;
@@ -9275,8 +9285,14 @@ static nvk_buffer *nvmtl_host_pages(nvk_buffer *cache, void *base, size_t bytes,
 static void nvmtl_host_pages_done(nvk_buffer *cache, nvk_buffer *hb)
 {
     if (!hb || hb == cache) return;
-    if (t_hp_leased && hb->buf == t_hp_leased) {   // a lease: give it back, the table destroys it when idle
-        unsigned char gone[NVMTL_IC_PAYLOAD]; t_hp_leased = NULL;
+    const int leased = t_hp_leased && hb->buf == t_hp_leased;
+    if (leased) t_hp_leased = NULL;
+    nvmtl_host_pages_release(hb, leased);
+}
+static void nvmtl_host_pages_release(nvk_buffer *hb, int leased)
+{
+    if (leased) {   // give it back, the table destroys it when idle
+        unsigned char gone[NVMTL_IC_PAYLOAD];
         pthread_mutex_lock(&g_hp_lock);
         const int r = nvmtl_ic_release(&g_hp_ic, (uintptr_t)hb->buf, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), gone);
         pthread_mutex_unlock(&g_hp_lock);
@@ -9303,14 +9319,22 @@ static int nvmtl_copy_into_multisample(const char *who, const nvk_image *img)
     if (atomic_fetch_add(&said, 1) < 8) nvlog("%s: %ux%u image has %u samples - a buffer is not copied into a multisample image, refused", who, img->w, img->h, img->samples);
     return 1;
 }
-int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache)
+// base and bytes are the whole surface, off where the plane starts in it: macOS begins each plane of a video surface 32 bytes
+// into a page, which an import of the plane alone refuses, so every video picture was copied by the CPU instead.
+static int nvmtl_async_surface_upload(void);
+static int nvmtl_host_upload_async(void);
+static int nvmtl_host_upload_send(nvk_image *img, nvk_cmdbuf *c, nvk_buffer *hb, int leased);
+int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t off, size_t row_bytes, size_t bytes, nvk_buffer *cache)
 {
     if (nvmtl_copy_into_multisample("image_write_host", img)) return -1;
     const size_t bpp = img->bpp ? img->bpp : 4;
     // bufferRowLength counts texels, so the row pitch has to be a whole number of them
     if (img->bw > 1 || img->bh > 1 || !row_bytes || row_bytes % bpp || row_bytes < (size_t)img->w * bpp) return -1;
     if (g_host_align) bytes = (bytes + g_host_align - 1) & ~(g_host_align - 1);
-    if ((size_t)img->h * row_bytes > bytes) return -1;
+    if (off % bpp || off % 4 || off > bytes || (size_t)img->h * row_bytes > bytes - off) return -1;
+    const int async = nvmtl_host_upload_async();
+    if (async) cache = NULL;   // the pages belong to the copy until it has landed
+    nvmtl_vk_image_upload_barrier(img);
     nvk_buffer tmp, *hp = nvmtl_host_pages(cache, base, bytes, &tmp);
     if (!hp) return -1;
     nvk_buffer hb = *hp;
@@ -9321,7 +9345,7 @@ int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t r
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
     pvkCmdPipelineBarrier(c.cb, nvmtl_surfin_ordered_on() ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toDst);
-    VkBufferImageCopy bic = { 0, (uint32_t)(row_bytes / bpp), 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+    VkBufferImageCopy bic = { off, (uint32_t)(row_bytes / bpp), 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
     pvkCmdCopyBufferToImage(c.cb, (VkBuffer)hb.buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
     VkImageMemoryBarrier toRead = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
@@ -9329,6 +9353,7 @@ int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t r
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
     pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
     img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (async) { const int leased = t_hp_leased && hb.buf == t_hp_leased; if (leased) t_hp_leased = NULL; return nvmtl_host_upload_send(img, &c, &hb, leased); }
     const int rc = nvmtl_vk_submit_wait_at(&c, "surface upload (imported pages)");
     nvmtl_host_pages_done(cache, hp);
     return rc;
@@ -9443,12 +9468,12 @@ int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_byte
 // The readback counterpart of nvmtl_vk_image_write_host: the GPU copies the image straight into the surface's own
 // pages (imported as a buffer), so a surface without family VRAM (a 256 MB BAR1 that is full refuses whole windows)
 // costs one copy on the GPU instead of a copy into the staging buffer plus a CPU memcpy of every row.
-int nvmtl_vk_image_read_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache)
+int nvmtl_vk_image_read_host(nvk_queue *q, nvk_image *img, void *base, size_t off, size_t row_bytes, size_t bytes, nvk_buffer *cache)
 {
     const size_t bpp = img->bpp ? img->bpp : 4;
     if (img->bw > 1 || img->bh > 1 || !row_bytes || row_bytes % bpp || row_bytes < (size_t)img->w * bpp) return -1;
     if (g_host_align) bytes = bytes & ~(g_host_align - 1);   // never import past the surface's allocation
-    if (!img->h || (size_t)(img->h - 1) * row_bytes + (size_t)img->w * bpp > bytes) return -1;
+    if (off % bpp || off % 4 || off > bytes || !img->h || (size_t)(img->h - 1) * row_bytes + (size_t)img->w * bpp > bytes - off) return -1;
     nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
     nvk_buffer tmp, *hp = nvmtl_host_pages(cache, base, bytes, &tmp);
     if (!hp) return -1;
@@ -9463,7 +9488,7 @@ int nvmtl_vk_image_read_host(nvk_queue *q, nvk_image *img, void *base, size_t ro
     pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 0, NULL, 0, NULL, 1, &toSrc);
     img->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    VkBufferImageCopy bic = { 0, (uint32_t)(row_bytes / bpp), 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+    VkBufferImageCopy bic = { off, (uint32_t)(row_bytes / bpp), 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
     pvkCmdCopyImageToBuffer(c.cb, img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, hb.buf, 1, &bic);
     // the CPU reads these pages after the fence: make the transfer writes visible to host reads
     VkMemoryBarrier toHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
@@ -9556,7 +9581,7 @@ static int nvmtl_async_tex_upload(void)
     }
     return on;
 }
-typedef struct { nvmtl_inflight infl; nvk_buffer stage; nvk_cmdbuf cb; } nvmtl_asyncup;
+typedef struct { nvmtl_inflight infl; nvk_buffer stage; nvk_cmdbuf cb; int pages, leased; } nvmtl_asyncup;   // pages: stage is a surface's own memory
 static pthread_mutex_t g_asyncup_mutex = PTHREAD_MUTEX_INITIALIZER;
 // Atomically read and clear an image's pending async-upload handle (the consume/finish-first decision).
 static uint64_t nvmtl_asyncup_take(nvk_image *img)
@@ -9586,8 +9611,19 @@ static void nvmtl_asyncup_finish(uint64_t token)
     if (token & 1) { nvmtl_upring_finish(token); return; }   // a surface upload's staging buffer from the ring below
     nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
     nvmtl_vk_submit_finish(&au->infl);
-    nvmtl_vk_buffer_destroy(&au->stage);
+    if (au->pages) nvmtl_host_pages_release(&au->stage, au->leased); else nvmtl_vk_buffer_destroy(&au->stage);
     free(au);
+}
+// Only an image no other process reads (kind 1): shared video memory is marked current by a ring slot's token.
+static int nvmtl_host_upload_async(void) { return g_up_ws == 1 && nvmtl_async_surface_upload(); }
+static int nvmtl_host_upload_send(nvk_image *img, nvk_cmdbuf *c, nvk_buffer *hb, int leased)
+{
+    nvmtl_asyncup *au = calloc(1, sizeof *au);
+    if (!au) { const int rc = nvmtl_vk_submit_wait_at(c, "surface upload (imported pages)"); nvmtl_host_pages_release(hb, leased); return rc; }
+    au->cb = *c; au->stage = *hb; au->pages = 1; au->leased = leased;
+    if (nvmtl_vk_submit_begin_at(&au->cb, &au->infl, "surface upload (imported pages)")) { nvmtl_host_pages_release(&au->stage, leased); free(au); return -1; }
+    nvmtl_asyncup_store(img, (uint64_t)(uintptr_t)au);
+    return 0;
 }
 /* Staging buffers of asynchronous surface uploads, used again as soon as their copy is done. A new buffer per upload was
    the larger part of its cost: the CPU fills fresh memory at 1.4 GB/s here and memory it has used before at 7, so a 4K

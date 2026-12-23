@@ -65,7 +65,7 @@ CATALOG = [
     S("app-profiles", "Performance", "Built-in per-application profiles", "conf", "NVMTL_APP_PROFILE", "bool",
       "On by default; off turns every shipped per-application profile off.", effect="relaunch the application"),
     S("local-map-sysmem", "Performance", "Keep CPU-written memory in system RAM", "conf", "NVK_LOCAL_MAP_SYSMEM", "bool",
-      "On by default for stability; off places it in video memory (faster in some games, unsafe for the desktop).", effect="restart"),
+      "On by default for stability; off places it in video memory (faster in some games, unsafe for the desktop). On Pascal cards it is off by default.", effect="restart"),
 ]
 BY_ID = {s["id"]: s for s in CATALOG}
 

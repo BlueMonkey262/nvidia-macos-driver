@@ -35,6 +35,8 @@ arm("the gob layout comes from the class and the element size (1 or 2 bytes luma
 arm("registration: Blackwell stays H.264-only unless NVENCVT_BLACKWELL_AV1DEC is set, and then adds AV1 and VP9 only",
     'const bool h264Only = gNvencvtGpu == 4;' in reg and '(!h264Only || blackwellAv1) && !getenv("NVENCVT_NO_VP9DEC")' in reg
     and 'nvdec_class_av1(nvcls, blackwellAv1)' in reg)
+arm("registration: Pascal gets H.264 and HEVC only, and only where its NVDEC class is listed",
+    reg.count("&& !onPascal) {") == 2 and "nvdec_class() != 0xc1b0 && nvdec_class() != 0xc2b0" in reg)
 arm("NEG: HEVC, MPEG and the other codecs are still gated by h264Only", reg.count('!h264Only') >= 3)
 print("""NOT PROVEN offline (needs an RTX 50 card): (1) that class 0xcfb0 accepts the c9b0 method offsets the AV1 and VP9 setups
 write (no public header lists 0xcfb0 methods; vendor/nvenc/vt/nvencvt_dec.c:977); (2) that the picture-setup structs of
