@@ -24,13 +24,20 @@ int hevcdec_open(HevcDec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth
                 bit_depth > 12 ? "bit depth > 12" : "a picture over 8192");
         return -1;
     }
+    // Pascal decodes 4:2:0 only, the Tesla P100 (0xc1b0) up to 4096x4096 (NVIDIA's decoder support matrix)
+    const NvU32 pcls = rm_class(rm, RM_CLS_NVDEC);
+    if ((pcls == 0xc1b0 || pcls == 0xc2b0) && (chroma_format != 1 || (pcls == 0xc1b0 && (maxW > 4096 || maxH > 4096)))) {
+        fprintf(stderr, "hevcdec: Pascal decodes 4:2:0 up to 4096x4096\n"); return -1;
+    }
     d->rm = rm; d->maxW = (maxW + 63) & ~63u; d->maxH = (maxH + 63) & ~63u;
     d->bit_depth = bit_depth; d->bps = bit_depth > 8 ? 2 : 1; d->chroma_format = chroma_format;
     d->pitch = (size_t)d->maxW * (size_t)d->bps;
     d->first_pic = true; d->after_eos = true;
     NV_NVDEC_ALLOCATION_PARAMETERS dp = { .size = sizeof dp, .prohibitMultipleInstances = 0, .engineInstance = 0 };
-    d->turing = rm_class(rm, RM_CLS_NVDEC) == 0xc4b0;
+    { const NvU32 c = rm_class(rm, RM_CLS_NVDEC); d->turing = c == 0xc4b0 || c == 0xc1b0 || c == 0xc2b0; }
     if (chan_create(rm, &d->chan, NV2080_ENGINE_TYPE_NVDEC0, rm_class(rm, RM_CLS_NVDEC), &dp)) { fprintf(stderr, "hevcdec: channel failed\n"); return -1; }
+    d->vid = rm->legacy;
+    if (d->vid && gpucopy_open(&d->copy, rm, (d->pitch + 64) * d->maxH * (chroma_format == 3 ? 3 : 2))) return -1;
     const size_t b16 = (size_t)(d->maxW / 16) * (d->maxH / 16);
     // co-located MVs: 128 bytes per 16x16 block per picture (generous; the headers give no size)
     d->colmv_size = NVDEC_ALIGN(b16 * 128);
@@ -61,14 +68,16 @@ int hevcdec_open(HevcDec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth
         { &d->filter, flt }, { &d->coloc, d->colmv_size * HEVC_SURFACES }, { &d->intra, (size_t)d->maxW * 8 * (size_t)d->bps },
         { &d->slinfo, 0x10000 }, { &d->status, 0x1000 }, { &d->sem, 0x1000 } };
     for (size_t i = 0; i < sizeof b / sizeof b[0]; i++) {
-        if (rm_mem_alloc(rm, b[i].m, (b[i].size + 0xfff) & ~(size_t)0xfff, 0x1000, true, true, true)) { fprintf(stderr, "hevcdec: alloc failed\n"); return -1; }
-        memset(b[i].m->cpu, 0, b[i].m->size);
+        const bool v = d->vid && (b[i].m == &d->filter || b[i].m == &d->coloc || b[i].m == &d->intra);   // only the engine uses these
+        if (rm_mem_alloc(rm, b[i].m, (b[i].size + 0xfff) & ~(size_t)0xfff, 0x1000, !v, !v, true)) { fprintf(stderr, "hevcdec: alloc failed\n"); return -1; }
+        if (!v) memset(b[i].m->cpu, 0, b[i].m->size); else if (gpucopy_clear(&d->copy, b[i].m)) return -1;
     }
     const size_t ch = chroma_format == 1 ? d->maxH / 2 : d->maxH;
     const size_t luma = nvenc_in_plane_size(d->pitch, d->maxH) + 65536, chroma = nvenc_in_plane_size(d->pitch * (chroma_format == 3 ? 2 : 1), ch) + 65536;
     for (int i = 0; i < HEVC_SURFACES; i++)
-        if (rm_mem_alloc(rm, &d->luma[i], (luma + 0xfff) & ~(size_t)0xfff, 0x1000, true, true, true) ||
-            rm_mem_alloc(rm, &d->chroma[i], (chroma + 0xfff) & ~(size_t)0xfff, 0x1000, true, true, true)) { fprintf(stderr, "hevcdec: surface alloc failed\n"); return -1; }
+        if ((d->vid ? rm_mem_alloc_tiled(rm, &d->luma[i], luma) : rm_mem_alloc(rm, &d->luma[i], (luma + 0xfff) & ~(size_t)0xfff, 0x1000, true, true, true)) ||
+            (d->vid ? rm_mem_alloc_tiled(rm, &d->chroma[i], chroma) : rm_mem_alloc(rm, &d->chroma[i], (chroma + 0xfff) & ~(size_t)0xfff, 0x1000, true, true, true)) ||
+            (d->vid && (gpucopy_clear(&d->copy, &d->luma[i]) || gpucopy_clear(&d->copy, &d->chroma[i])))) { fprintf(stderr, "hevcdec: surface alloc failed\n"); return -1; }
     chan_mthd(&d->chan, 0, NVC56F_SET_OBJECT, 1, rm_class(rm, RM_CLS_NVDEC));
     return 0;
 }
@@ -76,6 +85,7 @@ int hevcdec_open(HevcDec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth
 void hevcdec_close(HevcDec *d)
 {
     chan_destroy(&d->chan);
+    gpucopy_close(&d->copy);
     RmMem *m[] = { &d->setup, &d->bs, &d->scaling, &d->tiles, &d->filter, &d->coloc, &d->intra, &d->slinfo, &d->status, &d->sem };
     for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) rm_mem_free(d->rm, m[i]);
     for (int i = 0; i < HEVC_SURFACES; i++) { rm_mem_free(d->rm, &d->luma[i]); rm_mem_free(d->rm, &d->chroma[i]); }
@@ -95,6 +105,13 @@ void hevcdec_read_nv12(HevcDec *d, int surf, uint8_t *y, size_t ystride, uint8_t
 {
     const size_t b = (size_t)d->bps, cp = d->chroma_format == 3 ? 2 * d->pitch : d->pitch;
     const unsigned cw = d->chroma_format == 3 ? w : (w + 1) / 2, ch = d->chroma_format == 3 ? h : (h + 1) / 2;
+    if (d->vid) {
+        const size_t f = d->chroma_format == 3 ? 1 : 2;
+        const GpuPlane p[2] = { { &d->luma[surf], d->pitch, d->maxH, x0 * b, y0, w * b, h, y, ystride },
+                                { &d->chroma[surf], cp, d->maxH / f, 2 * (x0 / f) * b, y0 / f, 2 * cw * b, ch, uv, uvstride } };
+        gpucopy_planes(&d->copy, p, 2);
+        return;
+    }
     if (!x0 && !y0) {
         nvenc_in_untile_plane(y, ystride, d->luma[surf].cpu, w * b, h, d->pitch);
         nvenc_in_untile_plane(uv, uvstride, d->chroma[surf].cpu, 2 * cw * b, ch, cp);
@@ -111,6 +128,7 @@ void hevcdec_read_nv12(HevcDec *d, int surf, uint8_t *y, size_t ystride, uint8_t
 void hevcdec_read_yuv(HevcDec *d, int surf, uint8_t *dst, const int crop[4], unsigned w, unsigned h)
 {
     const uint8_t *L = d->luma[surf].cpu, *C = d->chroma[surf].cpu;
+    if (d->vid) return;                                        // hevcdec_read_nv12 only
     const int sx = d->chroma_format == 3 ? 0 : 1, sy = d->chroma_format == 1 ? 1 : 0;
     const unsigned cw = (w + (unsigned)sx) >> sx, ch = (h + (unsigned)sy) >> sy, x0 = (unsigned)crop[0], y0 = (unsigned)crop[2];
     const int b = d->bps, sh = b == 2 ? 16 - d->bit_depth : 0;   // 10/12-bit samples MSB-aligned (like P010)
@@ -360,7 +378,7 @@ static int decode_pending(HevcDec *d)
     const double t0 = now_ms();
     memset(d->status.cpu, 0, sizeof(nvdec_status_s));
     chan_submit(c);
-    while (sv[0] != val && now_ms() - t0 < 1000) { }
+    if (d->vid) gpu_wait32(sv, val); else while (sv[0] != val && now_ms() - t0 < 1000) { }
     d->engine_ms = now_ms() - t0;
     d->auN = 0;
     if (sv[0] != val) { fprintf(stderr, "hevcdec: no completion (error notifier 0x%x)\n", chan_error(c)); return -1; }

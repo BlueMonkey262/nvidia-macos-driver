@@ -19,6 +19,7 @@
 #include "class/cl90f1.h"
 #include "class/cl0002.h"
 #include "class/cl0070.h"
+#include "class/cl0071.h"
 #include "nv-unix-nvos-params-wrappers.h"
 
 enum { SEL_ESC = 1, SEL_BINDFD = 3, SEL_EVWAIT = 6 };
@@ -175,12 +176,38 @@ void rm_unmap_cpu(Rm *rm, RmConn *conn)
     rm_conn_close(conn);
 }
 
-NV_STATUS rm_mem_alloc(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem, bool cpuMap, bool gpuMap)
+// give m->hPhys a GPU address
+static NV_STATUS map_gpu(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem, NvU32 attr)
+{
+    NV_STATUS st;
+    NV_MEMORY_ALLOCATION_PARAMS v = { .owner = rm->client, .type = NVOS32_TYPE_IMAGE,
+        .flags = NVOS32_ALLOC_FLAGS_VIRTUAL | (align ? NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE : 0),
+        .size = size, .alignment = align, .hVASpace = rm->vaspace, .attr = attr };
+    if (rm->legacy) { v.flags |= NVOS32_ALLOC_FLAGS_USE_BEGIN_END; v.rangeLo = 0x200000000ull; v.rangeHi = 0xffffffffffull; }   // as NVK
+    m->hVirt = rm_handle(rm);
+    if ((st = rm_alloc(rm, rm->device, m->hVirt, NV50_MEMORY_VIRTUAL, &v))) { m->hVirt = 0; return st; }
+    NVOS46_PARAMETERS d = { .hClient = rm->client, .hDevice = rm->device, .hDma = m->hVirt, .hMemory = m->hPhys,
+        .offset = 0, .length = size,
+        .flags = DRF_DEF(OS46, _FLAGS, _PAGE_KIND, _VIRTUAL) |
+                 (sysmem ? DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE) : DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _DISABLE)) };
+    if (rm_esc(rm, rm->ctl, NV_ESC_RM_MAP_MEMORY_DMA, &d, sizeof d) || d.status) {
+        if (rm->verbose) fprintf(stderr, "rm: map dma -> 0x%x\n", d.status);
+        return d.status ? d.status : NV_ERR_GENERIC;
+    }
+    // hDma is a virtual memory object, so RM returns the absolute GPU address in dmaOffset (== the object's offset
+    // for a mapping at its start)
+    m->gpu = d.dmaOffset;
+    if (rm->verbose) fprintf(stderr, "rm: %s %llu KB at GPU 0x%llx (virtual object at 0x%llx)\n", sysmem ? "sysmem" : "vidmem",
+                             (unsigned long long)(size >> 10), (unsigned long long)d.dmaOffset, (unsigned long long)v.offset);
+    return NV_OK;
+}
+
+static NV_STATUS mem_alloc(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem, bool cpuMap, bool gpuMap, NvU32 attr)
 {
     memset(m, 0, sizeof *m); m->map.fd = -1;
     size = (size + 0xfff) & ~0xfffull; m->size = size; m->sysmem = sysmem;
     NV_MEMORY_ALLOCATION_PARAMS p = { .owner = rm->client, .type = NVOS32_TYPE_IMAGE,
-        .flags = align ? NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE : 0, .attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB),
+        .flags = align ? NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE : 0, .attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB) | attr,
         .size = size, .alignment = align };
     if (sysmem) p.attr |= DRF_DEF(OS32, _ATTR, _LOCATION, _PCI) | DRF_DEF(OS32, _ATTR, _COHERENCY, _CACHED);
     else { p.attr |= DRF_DEF(OS32, _ATTR, _LOCATION, _VIDMEM) | DRF_DEF(OS32, _ATTR, _COHERENCY, _UNCACHED); p.flags |= NVOS32_ALLOC_FLAGS_PERSISTENT_VIDMEM; }
@@ -188,28 +215,31 @@ NV_STATUS rm_mem_alloc(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem, b
     NV_STATUS st = rm_alloc(rm, rm->device, m->hPhys, sysmem ? NV01_MEMORY_SYSTEM : NV01_MEMORY_LOCAL_USER, &p);
     if (st) { m->hPhys = 0; return st; }
     if (cpuMap && (st = rm_map_cpu(rm, rm->device, m->hPhys, size, sysmem, &m->map, &m->cpu))) return st;
-    if (gpuMap) {
-        NV_MEMORY_ALLOCATION_PARAMS v = { .owner = rm->client, .type = NVOS32_TYPE_IMAGE,
-            .flags = NVOS32_ALLOC_FLAGS_VIRTUAL | (align ? NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE : 0),
-            .size = size, .alignment = align, .hVASpace = rm->vaspace };
-        if (rm->legacy) { v.flags |= NVOS32_ALLOC_FLAGS_USE_BEGIN_END; v.rangeLo = 0x200000000ull; v.rangeHi = 0xffffffffffull; }   // as NVK
-        m->hVirt = rm_handle(rm);
-        if ((st = rm_alloc(rm, rm->device, m->hVirt, NV50_MEMORY_VIRTUAL, &v))) { m->hVirt = 0; return st; }
-        NVOS46_PARAMETERS d = { .hClient = rm->client, .hDevice = rm->device, .hDma = m->hVirt, .hMemory = m->hPhys,
-            .offset = 0, .length = size,
-            .flags = DRF_DEF(OS46, _FLAGS, _PAGE_KIND, _VIRTUAL) |
-                     (sysmem ? DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE) : DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _DISABLE)) };
-        if (rm_esc(rm, rm->ctl, NV_ESC_RM_MAP_MEMORY_DMA, &d, sizeof d) || d.status) {
-            if (rm->verbose) fprintf(stderr, "rm: map dma -> 0x%x\n", d.status);
-            return d.status ? d.status : NV_ERR_GENERIC;
-        }
-        // hDma is a virtual memory object, so RM returns the absolute GPU address in dmaOffset (== the object's offset
-        // for a mapping at its start)
-        m->gpu = d.dmaOffset;
-        if (rm->verbose) fprintf(stderr, "rm: %s %llu KB at GPU 0x%llx (virtual object at 0x%llx)\n", sysmem ? "sysmem" : "vidmem",
-                                 (unsigned long long)(size >> 10), (unsigned long long)d.dmaOffset, (unsigned long long)v.offset);
-    }
-    return NV_OK;
+    return gpuMap ? map_gpu(rm, m, size, align, sysmem, attr) : NV_OK;
+}
+
+NV_STATUS rm_mem_alloc(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem, bool cpuMap, bool gpuMap)
+{
+    return mem_alloc(rm, m, size, align, sysmem, cpuMap, gpuMap, 0);
+}
+
+NV_STATUS rm_mem_alloc_tiled(Rm *rm, RmMem *m, NvU64 size)
+{
+    return mem_alloc(rm, m, size, 0x10000, false, false, true, DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR));
+}
+
+NV_STATUS rm_mem_import(Rm *rm, RmMem *m, void *cpu, NvU64 size)
+{
+    memset(m, 0, sizeof *m); m->map.fd = -1; m->size = size; m->sysmem = true;
+    nv_ioctl_nvos02_parameters_with_fd w = { .params = { .hRoot = rm->client, .hObjectParent = rm->device, .hObjectNew = rm_handle(rm),
+        .hClass = NV01_MEMORY_SYSTEM_OS_DESCRIPTOR, .pMemory = cpu, .limit = size - 1,
+        .flags = DRF_DEF(OS02, _FLAGS, _LOCATION, _PCI) | DRF_DEF(OS02, _FLAGS, _MAPPING, _NO_MAP) | DRF_DEF(OS02, _FLAGS, _COHERENCY, _CACHED) |
+                 DRF_DEF(OS02, _FLAGS, _PHYSICALITY, _NONCONTIGUOUS) }, .fd = -1 };   // as NVK's host pointer import
+    if (rm_esc(rm, rm->dev, NV_ESC_RM_ALLOC_MEMORY, &w, sizeof w) || w.params.status) return w.params.status ? w.params.status : NV_ERR_GENERIC;
+    m->hPhys = w.params.hObjectNew;
+    const NV_STATUS st = map_gpu(rm, m, size, 0x1000, true, 0);
+    if (st) rm_mem_free(rm, m);
+    return st;
 }
 
 void rm_mem_free(Rm *rm, RmMem *m)
@@ -262,7 +292,7 @@ NvU32 rm_class(Rm *rm, int kind)
             // Blackwell's classes are the ones open-gpu-kernel-modules names: clcfb7.h, clcfb0.h, clc96f.h. Its RM lists
             // no older channel class, so without 0xc96f no channel could be made there at all.
             { 0xcfb7, 0xc9b7, 0xc7b7, 0xc5b7, 0xc4b7, 0xb4b7, 0xc3b7, 0xc2b7, 0xc1b7 },     // NVENC: Blackwell, Ada, Ampere, Turing, TU117 (Volta's), Volta, Pascal
-            { 0xcfb0, 0xc9b0, 0xc7b0, 0xc6b0, 0xc5b0, 0xc4b0, 0xc3b0 },     // NVDEC
+            { 0xcfb0, 0xc9b0, 0xc7b0, 0xc6b0, 0xc5b0, 0xc4b0, 0xc3b0, 0xc2b0, 0xc1b0 },     // NVDEC (the last two Pascal's)
             { 0xc96f, 0xc56f, 0xc46f, 0xc36f, 0xc06f },                             // GPFIFO: Blackwell, Ampere, Turing, Volta, Pascal
             { 0xc561, 0xc461, 0xc361 } };                                   // usermode (doorbell page)
         static NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS cl; memset(&cl, 0, sizeof cl);

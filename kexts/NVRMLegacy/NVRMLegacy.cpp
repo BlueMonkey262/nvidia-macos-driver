@@ -1512,6 +1512,7 @@ static int allocParamsSize(NvU32 cls)
     case 0x0040: case 0x003e: case 0x50a0: return 128;  // local / system / virtual memory (NV_MEMORY_ALLOCATION_PARAMS)
     case 0xa0b5: case 0xb0b5: case 0xc0b5: case 0xc1b5: return 8;     // copy engines
     case 0xa0b7: case 0xc0b7: case 0xd0b7: case 0xc1b7: case 0xc2b7: return 12;   // video encoders (NV_NVENC_ALLOCATION_PARAMETERS)
+    case 0xc1b0: case 0xc2b0: return 12;   // video decoders, Pascal (NV_NVDEC_ALLOCATION_PARAMETERS; this RM wants its size word to say 8)
     // engine objects with no parameters: 2D, M2MF, 3D and compute for Kepler..Pascal
     case 0x902d: case 0xa040: case 0xa140:
     case 0xa097: case 0xa197: case 0xb097: case 0xb197: case 0xc097: case 0xc197:

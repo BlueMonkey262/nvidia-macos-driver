@@ -59,6 +59,10 @@ typedef struct {
 } RmMem;
 NV_STATUS rm_va_init(Rm *rm);                                            // FERMI_VASPACE_A for our objects
 NV_STATUS rm_mem_alloc(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem, bool cpuMap, bool gpuMap);
+// Video memory marked as block-linear: every engine then reads and writes the tiles of a picture in the same order.
+NV_STATUS rm_mem_alloc_tiled(Rm *rm, RmMem *m, NvU64 size);
+// Give the GPU this process's own memory (whole pages). m->cpu stays NULL; the memory must outlive m.
+NV_STATUS rm_mem_import(Rm *rm, RmMem *m, void *cpu, NvU64 size);
 void rm_mem_free(Rm *rm, RmMem *m);
 // CPU-map any RM object that supports it (memory, usermode doorbell page) through a fresh connection
 NV_STATUS rm_map_cpu(Rm *rm, NvHandle parent, NvHandle obj, NvU64 size, bool sysmem, RmConn *conn, void **cpu);

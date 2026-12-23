@@ -600,7 +600,7 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
     const char *me = getprogname();
     if (!nvmtl_is_decode_service(me)) return;
     nvmtl_conf_settle();   // nvrm610.conf's NVMTL_NO_NVDEC and NVMTL_NVENCVT apply here as in every other process
-    if (getenv("NVMTL_NO_NVDEC") || nvmtl_on_legacy_rm()) return;
+    if (getenv("NVMTL_NO_NVDEC")) return;
     // Off the loader's thread: the registration dlopens the decoder library. Not a utility queue: a client that opens its
     // first decode session while the machine is busy would find no hardware decoder and keep Apple's software one.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -626,8 +626,10 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
         else g_video_blackwell = dev >= 0x2b00 && dev < 0x3000;   // no profile (older NVRM): the GB20x device-id block
         nvlog("nvdec: decode service, GPU 10de:%04x (%s): registering the decoders at load", dev,
               g_video_blackwell ? "Blackwell" : "before Blackwell");
-        nvmtl_nvdec_register();
-        nvmtl_nvdec_hevc_register();
+        if (!nvmtl_on_legacy_rm()) {   // Pascal: libnvencvt's decoders are the only ones
+            nvmtl_nvdec_register();
+            nvmtl_nvdec_hevc_register();
+        }
         // Safari's GPU process, QuickTime and FaceTime decode here. Our own H.264 decoder hands out buffers with fixed
         // attributes, and in these clients the picture comes out green; libnvencvt reads the client's attributes. It is
         // rated above ours, so where it applies it is the one chosen.
