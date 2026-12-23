@@ -497,8 +497,11 @@ static void setup_hevc(Enc *e, RmMem *setup, RmMem *bs, bool idr, int nRefs, boo
       if (e->cfg.aq && e->aqValid[slot]) { r->aqMode = 3; ps->pic_control.act_stat_offset = 0x10000 + (NvU32)(slot * e->aqStride); } }
     const int qp_b = e->cfg.qp_p + 2 > 51 ? 51 : e->cfg.qp_p + 2;   // B pictures (not references) 2 above P
     r->QP[0] = (unsigned char)e->cfg.qp_p; r->QP[1] = (unsigned char)qp_b; r->QP[2] = (unsigned char)e->cfg.qp_i;
-    // 10-bit extends the QP range down by 6 * (bit_depth - 8): nullmoth's sets minQP -12
-    for (int i = 0; i < 3; i++) { r->minQP[i] = (unsigned char)(e->cfg.bit_depth > 8 ? -12 : 0); r->maxQP[i] = 51; r->rhopbi[i] = 256; }
+    // 10-bit extends the QP range down by 6 * (bit_depth - 8): nullmoth's sets minQP -12. Pascal takes that for the
+    // finest step of all and ignores the bitrate (377 Mbit/s for 20)
+    const NvU32 cls = rm_class(&e->rm, RM_CLS_NVENC);
+    const int minQp = e->cfg.bit_depth > 8 && cls != 0xc1b7 && cls != 0xc2b7 ? -12 : 0;
+    for (int i = 0; i < 3; i++) { r->minQP[i] = (unsigned char)minQp; r->maxQP[i] = 51; r->rhopbi[i] = 256; }
     r->framerate = e->cfg.fps; r->gop_length = e->cfg.idr_period > 0 ? (unsigned)e->cfg.idr_period : 0xffffffffu;
     if (e->cfg.rc_mode) {   // as the H.264 path (M3, T3.06-T3.08): NAL HRD, fixed-point rate per pixel and frame
         double pixels = (double)W * H, perFrame = (double)e->cfg.bitrate / e->cfg.fps;
