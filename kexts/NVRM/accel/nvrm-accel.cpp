@@ -742,11 +742,12 @@ public:
         if (fFB || !gNmHybrid || !fFBs[4] || !fFBs[4]->metaCast("NMGopFB")) return nullptr;
         return vramSource() ? fFBs[4] : nullptr;
     }
-    // Who hands out video memory: the NVIDIA framebuffer, or NVRMLegacy on cards whose framebuffer is NVIDIA's own.
+    // Who hands out video memory: the NVIDIA framebuffer; NVRMLegacy on cards whose framebuffer is NVIDIA's own; or NVRM itself
+    // on a Tesla V100, which has no display engine at all (nvrm-vram-source).
     IOService *vramSource() {
         if (fFB) return fFB;
         IOService *rm = locateNVRM();
-        return rm && !strcmp(rm->getMetaClass()->getClassName(), "NVRMLegacy") ? rm : nullptr;
+        return rm && (rm->getProperty("nvrm-vram-source") == kOSBooleanTrue || !strcmp(rm->getMetaClass()->getClassName(), "NVRMLegacy")) ? rm : nullptr;
     }
     IOReturn askFramebufferForVram(struct NVRMVramRequest *r, bool alloc) {
         IOService *src = vramSource();

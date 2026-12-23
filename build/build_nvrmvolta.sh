@@ -22,7 +22,7 @@ for rel in ("src/common/inc/nvVer.h", "src/common/inc/nvUnixVersion.h"):
 PY
 CXX_SOURCES=( NVRM/NVRM.cpp NVRM/nv_xnu_power.cpp NVRM/nv_xnu_stubs.cpp NVRM/nvrm_fbinfo.cpp NVRM/nvrm_gpuva.cpp NVRM/nvrm_power.cpp
               NVRM/nvrm_surfshare.cpp NVRM/os-xnu.cpp NVRM/os-xnu2.cpp NVRM/nv_rtd3.cpp NVRM/nvrm_ddc.cpp
-              NVRMVolta/nvv_loader.cpp NVRMVolta/nvv_port580.cpp )
+              NVRMVolta/nvv_loader.cpp NVRMVolta/nvv_port580.cpp NVRMVolta/nvv_kernside.cpp )
 SDK=$(xcrun --show-sdk-path); KHDR="$SDK/System/Library/Frameworks/Kernel.framework/Headers"; NV="$OGKM/src/nvidia"
 INC=( -I"$KHDR" -I"$SRC/NVRM" -I"$SRC/NVRMVolta" -I"$IMG"
   -I"$NV/arch/nvalloc/unix/include" -I"$NV/arch/nvalloc/common/inc" -I"$NV/arch/nvalloc/common/inc/gsp"

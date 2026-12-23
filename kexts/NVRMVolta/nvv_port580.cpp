@@ -136,12 +136,9 @@ void  *nvkms_xnu_kapi_table(void) { return NULL; }
 void   nvkms_xnu_suspend(NvU32) {}
 void   nvkms_xnu_resume(NvU32, NvBool) {}
 NvBool nvkms_xnu_backlight(NvBool, NvU32 *) { return NV_FALSE; }
-unsigned int nvrm_kapi_mem_handle(const void *) { return 0; }
-int    nvrm_kapi_dev_handles(const void *, unsigned int *, unsigned int *, unsigned int *) { return 0; }
 
-// These two reach into the core's own objects, which only its open source has.
+// This reaches into the core's own objects, which only its open source has. (The page-off, which did too, is in nvv_kernside.cpp.)
 NV_STATUS nvrm_pmgr_configure_tgp(nv_state_t *, NvU8) { return NV_ERR_NOT_SUPPORTED; }
 volatile unsigned long long nvrm_pageoff_last_runs, nvrm_pageoff_last_pages, nvrm_pageoff_coalesced, nvrm_pageoff_perpage;
-NV_STATUS nvrm_ce_copy_to_pages(void *, NvU32, NvU32, const NvU64 *, NvU64, NvU64, NvU64 *) { return NV_ERR_NOT_SUPPORTED; }
 
 }

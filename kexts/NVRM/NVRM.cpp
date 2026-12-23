@@ -47,6 +47,10 @@ static bool nvrm_kernel_supported(void) { return version_major == 24 || version_
 #include "nvrm_gpuva_abi.h"
 #define NVRM_SS_KERNEL_ABI 1
 #include "nvrm_surfshare_abi.h"
+#ifdef NVV_CORE580
+#include "nvrm_vram_abi.h"
+extern "C" { void nvv_side_init(NvU32 gpuId, NvU64 bar1); void *nvv_side_device(void); int nvv_vram_alloc(struct NVRMVramRequest *); int nvv_vram_free(struct NVRMVramRequest *); }
+#endif
 extern "C" int nvrm_surfshare_rm(struct NVRMSurfShareRm *);
 extern "C" int nvrm_surfshare_pageoff(struct NVRMSurfPageoff *, void *nv);
 extern "C" task_t current_task(void);
@@ -2114,6 +2118,8 @@ IOReturn NVRM::go(uint32_t pass)
         rtd3Arm();
 #ifdef NVV_CORE580
         nvrm_guard_display_up("the card runs; it has no display output that could be lit");
+        nvv_side_init(nv->gpu_id, nv->fb->size);
+        setProperty("nvrm-vram-source", kOSBooleanTrue);     // NVAccel asks this service for video memory
 #endif
         {
             NvU32 ramKb = 0, totalKb = 0, qst = 0;
@@ -2718,6 +2724,19 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
                          || fn->isEqualTo(NVRM_SS_FN_RM) || fn->isEqualTo(NVRM_SS_FN_PAGEOFF);
         NvXnuPmUse pmUse(rmCall);
         struct NVRMGpuVaRequest *g = (struct NVRMGpuVaRequest *)p1;
+#ifdef NVV_CORE580
+        // no display engine, so no framebuffer kext that hands out video memory: this does (kexts/NVRMVolta/nvv_kernside.cpp)
+        if (fn->isEqualTo(NVRM_VRAM_FN_ALLOC) || fn->isEqualTo(NVRM_VRAM_FN_FREE) || fn->isEqualTo(NVRM_GPUVA_FN_HANDLES)) {
+            NvXnuPmUse use(true);
+            if (fPassDone < 2) return kIOReturnNotReady;
+            if (fn->isEqualTo(NVRM_VRAM_FN_ALLOC)) return nvv_vram_alloc((struct NVRMVramRequest *)p1) ? kIOReturnNoMemory : kIOReturnSuccess;
+            if (fn->isEqualTo(NVRM_VRAM_FN_FREE)) return nvv_vram_free((struct NVRMVramRequest *)p1) ? kIOReturnBadArgument : kIOReturnSuccess;
+            struct NVRMRmHandles *h = (struct NVRMRmHandles *)p1;
+            if (h->version != NVRM_GPUVA_ABI_VERSION) return kIOReturnBadArgument;
+            h->kapiDevice = nvv_side_device(); h->hClient = h->hDevice = h->hSubDevice = 0;
+            return h->kapiDevice ? kIOReturnSuccess : kIOReturnNotReady;
+        }
+#endif
         if (fn->isEqualTo(NVRM_GPUVA_FN_ALLOC))
             return nvrm_gpuva_alloc(g) ? kIOReturnIOError : kIOReturnSuccess;
         if (fn->isEqualTo(NVRM_GPUVA_FN_MAP))
