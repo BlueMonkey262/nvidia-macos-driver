@@ -5,6 +5,7 @@
 // NVEncVT_CreateInstance as the factory yourself. Environment: NVENCVT_RATING (default 1100,
 // above nullmoth's 1000), NVENCVT_NO_REGISTER, NVENCVT_LOG, NVENCVT_DEPTH, NVENCVT_ENGINE, NVENCVT_STATS=<file> (or touch
 // /tmp/nvencvt.stats: statistics every 2 s to /tmp/nvencvt-stats.log, also in apps that get no environment).
+#include "livepace.h"
 #include "nvencvt_diag.h"
 #include "nvencvt_engine.h"
 #include "enc.h"
@@ -126,6 +127,7 @@ typedef struct {
     struct { unsigned sid, seed; long v; double t, pts; } bcRing[16]; unsigned bcRingN; unsigned bcSeen[32], bcSeenN; int bcAll;   // frame-counter check (diagnostics)
     FILE *statsFile; double statsT0; unsigned sN, sIdr, sFail; double sCall, sCallMax, sTile, sEng, sEngMax, sTotal, sTotalMax, sBytes;
     OSType lastPf;
+    LivePace pace; double lastTotal;  // live streams: whether pictures overlap (livepace.h)
     unsigned qh, qt, depth;
     pthread_t thread; bool threadOn, stop;
     pthread_cond_t cv;
@@ -655,6 +657,7 @@ static void *completion(void *arg)
         }
         pthread_mutex_lock(&s->lock);
         stats_frame(s, tCall, tTile, fr.ms, now_ms() - tEntry, rc ? 0 : fr.size, fr.idr, rc != 0);
+        s->lastTotal = now_ms() - tEntry;
         s->qh++;
         pthread_cond_broadcast(&s->cv);
     }
@@ -879,7 +882,17 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
     // RealTime (streaming): return only once this frame is emitted, so the output reaches the app inside its encode call.
     // Parsec picks up output when it encodes the next frame otherwise: one frame period of extra latency (T5.05).
     bool sync = s->realTime || getenv("NVENCVT_SYNC");
-    if (sync) { unsigned mine = s->qt; while (s->qh < mine && s->threadOn) pthread_cond_wait(&s->cv, &s->lock); }
+    if (sync) {
+        const char *k = getenv("NVENCVT_OVERLAP");   // 0 / 1: never / always (tests)
+        const bool was = s->pace.overlap;
+        bool overlap = livepace_next(&s->pace, tEntry, s->lastTotal);
+        if (overlap != was) LOG("live stream: pictures %s (one took %.1f ms)", overlap ? "overlap now, the app was waiting for each" : "one at a time again", s->lastTotal);
+        if (k) overlap = k[0] == '1';
+        if (s->depth < 2) overlap = false;
+        const unsigned upTo = overlap ? s->qt - 1u : s->qt;
+        while ((int)(upTo - s->qh) > 0 && s->threadOn) pthread_cond_wait(&s->cv, &s->lock);
+        sync = s->qh == s->qt;                       // else its picture comes later, through the session
+    }
     pthread_mutex_unlock(&s->lock);
     if (infoOut) *infoOut = sync ? 0 : kVTEncodeInfo_Asynchronous;
     return noErr;
