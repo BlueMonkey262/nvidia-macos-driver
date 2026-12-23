@@ -1917,6 +1917,16 @@ static int gPoUnlockedCopy = 0;
 static SInt64 gCntPoCopied, gCntPoCopyAgain;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_pageoff_unlocked_copy, CTLFLAG_RW | CTLFLAG_LOCKED, &gPoUnlockedCopy, 0, "1 = a page-off copies without the accelerator lock");
 NVACCEL_CNT(nvaccel_pageoff_unlocked_copies, gCntPoCopied, "page-offs copied without the accelerator lock");
+// A program that locks a picture and changes a few pixels (macOS's screen capture, for one, for every picture) made the whole
+// picture travel back to the card. The page-off keeps its copy of a large surface; what differs from it afterwards is all
+// that has to go. 0 = never kept, the plugin uploads as before.
+static int gChgOn = 0;
+static SInt64 gCntChgOk, gCntChgBytes, gCntChgWhole, gCntChgUsec;
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_changed_only, CTLFLAG_RW | CTLFLAG_LOCKED, &gChgOn, 0, "1 = only what the CPU changed in a surface goes back to the card");
+NVACCEL_CNT(nvaccel_changed_pictures, gCntChgOk, "surfaces brought up to date from their changed pages");
+NVACCEL_CNT(nvaccel_changed_bytes,    gCntChgBytes, "bytes sent for them");
+NVACCEL_CNT(nvaccel_changed_whole,    gCntChgWhole, "asked for, but the whole surface had to go");
+NVACCEL_CNT(nvaccel_changed_usec,     gCntChgUsec, "microseconds spent on the ones that worked");
 NVACCEL_CNT(nvaccel_pageoff_copied_again,    gCntPoCopyAgain, "of these, repeated under the lock because the picture changed meanwhile");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_pageoff_unlocked_wait, CTLFLAG_RW | CTLFLAG_LOCKED, &gPoUnlocked, 0, "1 = a page-off waits for the GPU without the accelerator lock");
 NVACCEL_CNT(nvaccel_pageoff_unlocked_waits,   gCntPoUnlocked, "page-offs that waited for the GPU without the accelerator lock");
@@ -1986,6 +1996,8 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_marks); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_waits);
+    sysctl_register_oid(&sysctl__debug_nvaccel_changed_only); sysctl_register_oid(&sysctl__debug_nvaccel_changed_pictures); sysctl_register_oid(&sysctl__debug_nvaccel_changed_bytes);
+    sysctl_register_oid(&sysctl__debug_nvaccel_changed_whole); sysctl_register_oid(&sysctl__debug_nvaccel_changed_usec);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_copy); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_copies); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_copied_again);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_locked_not_owner); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_refused); sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_drop);
@@ -2105,6 +2117,7 @@ static IOReturn nvAccelGpuVaCall(NVAccel *owner, const char *fn, struct NVRMGpuV
 
 #define NVRM_SS_KERNEL_ABI 1
 #include "../nvrm_surfshare_abi.h"
+#include "../nvrm_surf_delta.h"
 #include "../nvrm_app_surf.h"
 extern "C" {
 void *_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(void *root, unsigned int id, task_t task);
@@ -2266,6 +2279,7 @@ static unsigned nvAppSurf(const struct NVRMSurfShareEsc *p, task_t task)
     IOSimpleLockUnlock(gAppSurfLock);
     return a;
 }
+static unsigned nvAccelSurfChanged(NVAccel *a, struct NVRMRmHandles *h, void *surf, NVResource *res, NVVidMemory *vm);
 static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task_t task, unsigned cmd)
 {
     if (p->version == NVRM_SURFSHARE_VERSION && cmd == NVRM_ESC_SURF_DIRTY && nvas_is_request(p->plane)) {
@@ -2291,6 +2305,8 @@ static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task
     p->plane &= ~(NVRM_SS_PLANE_TRYLOCK | NVRM_SS_PLANE_GPU_MARK);
     // plane is a full uint32 from the caller and reaches IOGraphicsAccelerator2::deviceCacheForIOSurface
     // below. The plane > 15 refusals further down run after that call, and only on the dirty path.
+    const bool changed = cmd == NVRM_ESC_SURF_DIRTY && (p->plane & NVRM_SS_PLANE_CHANGED);
+    if (changed) p->plane &= ~NVRM_SS_PLANE_CHANGED;
     if (p->plane > 15) { p->status = NVRM_SS_NO_CACHE; return kIOReturnSuccess; }
     NVAccel *a = NVAccel::resolve(owner);
     struct NVRMRmHandles h; nvSVZero(&h, sizeof h);
@@ -2307,6 +2323,13 @@ static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task
     OSObject *ctx = cache ? *(OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
     NVResource *res = OSDynamicCast(NVResource, ctx);
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
+    if (changed) {
+        p->status = nvAccelSurfChanged(a, &h, surf, cache ? res : nullptr, vm);
+        if (cache) ((OSObject *)cache)->release();
+        nvFamUnlock(a);
+        ((OSObject *)surf)->release();
+        return kIOReturnSuccess;
+    }
     if (cmd == NVRM_ESC_SURF_DIRTY) {
         const bool sameBacking = nvAccelRestoreParkedForDirty(res, vm, p->plane);
         p->status = (sameBacking && cache && res && vm && vm->fRmHandle)
@@ -2358,9 +2381,9 @@ static IOLock *nvSVStageLock(void)
     }
     return gNVSVStageLock;
 }
-static IOBufferMemoryDescriptor *nvSVStage(unsigned long long len)
+static IOBufferMemoryDescriptor *nvSVStage(unsigned long long len, IOBufferMemoryDescriptor *&buf)
 {
-    if (gNVSVStageBuf && gNVSVStageBuf->getLength() >= len) return gNVSVStageBuf;
+    if (buf && buf->getLength() >= len) return buf;
     if (len > (64ull << 20) || gNVSVStageBackoff) { if (gNVSVStageBackoff) gNVSVStageBackoff--; return nullptr; }
     const unsigned long long want = (len + 0xFFFFFull) & ~0xFFFFFull;
     IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryPhysicallyContiguous,
@@ -2371,10 +2394,70 @@ static IOBufferMemoryDescriptor *nvSVStage(unsigned long long len)
         ALOG("surfvram pageoff: no %llu B physically contiguous staging buffer (miss %u) -- per-page copies for the next 1024", want, gNVSVStageNoBuf);
         return nullptr;
     }
-    if (gNVSVStageBuf) { gNVSVStageBuf->complete(); gNVSVStageBuf->release(); }
-    gNVSVStageBuf = b;
+    if (buf) { buf->complete(); buf->release(); }
+    buf = b;
     ALOG("surfvram pageoff: staging buffer %llu B, physically contiguous", want);
     return b;
+}
+
+// The kept copy (under the stage lock): what surface sid's video memory and pages both held after its last page-off.
+static IOBufferMemoryDescriptor *gKeptBuf;
+static struct { unsigned sid, gen; unsigned long long cookie, len; bool ok; } gKept;
+static const unsigned long long kKeptMin = 4ull << 20, kKeptMax = 40ull << 20;   // 1080p to 4K, four bytes a pixel
+// The accelerator lock is held on entry and on return, not while the pictures are compared. The caller has the surface locked
+// for reading and uploads the whole of it on any answer but 0; what was kept is then of no use and is dropped here.
+static unsigned nvAccelSurfChanged(NVAccel *a, struct NVRMRmHandles *h, void *surf, NVResource *res, NVVidMemory *vm)
+{
+    const unsigned sid = _ZNK9IOSurface12getSurfaceIDEv(surf);
+    IOLock *const lk = nvSVStageLock();
+    if (!lk) return NVRM_SS_OFF;
+    IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
+    const bool can = gChgOn && res && vm && vm->fRmHandle && !vm->fScanout && vm->fBytes && ((volatile unsigned char *)res)[kNvResType] == 0xc0 && !nvSurfIsPending(sid) &&
+                     md && md->prepare(kIODirectionNone) == kIOReturnSuccess;
+    if (!can) {
+        IOLockLock(lk); if (gKept.sid == sid) gKept.ok = false; IOLockUnlock(lk);
+        OSAddAtomic64(1, &gCntChgWhole);
+        return NVRM_SS_NO_CACHE;
+    }
+    const uint64_t t0 = mach_absolute_time();
+    void *const vram = vm->fRmHandle; const unsigned long long cookie = vm->fAllocationCookie; const unsigned gen = res->fDirtyGen;
+    unsigned long long len = md->getLength(), bytes = 0;
+    if (len > vm->fBytes) len = vm->fBytes;
+    res->retain();
+    nvFamUnlock(a);
+    bool ok = false;
+    IOLockLock(lk);
+    if (gKept.ok && gKept.sid == sid && gKept.gen == gen && gKept.cookie == cookie && gKept.len == len && gKeptBuf) {
+        IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
+        if (map) {
+            struct nvsd_run run[NVSD_RUNS];
+            const int n = nvsd_take((uint8_t *)gKeptBuf->getBytesNoCopy(), (const uint8_t *)map->getVirtualAddress(), (uint32_t)len, run);
+            ok = n == 0;
+            if (n > 0) {
+                struct NVRMSurfPageon q; nvSVZero(&q, sizeof q);
+                q.version = NVRM_SS_RM_VERSION; q.status = NVRM_SS_OFF; q.kapiDevice = h->kapiDevice; q.kapiMemory = vram;
+                q.from = (const unsigned char *)gKeptBuf->getBytesNoCopy(); q.runs = run; q.runCount = (unsigned)n; q.length = len;
+                IOService *nvrm = nvAccelNVRM(a);
+                const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEON);
+                if (nvrm && sym && nvrm->callPlatformFunction(sym, false, &q, nullptr, nullptr, nullptr) == kIOReturnSuccess) ok = q.status == 0;
+                if (sym) sym->release();
+                for (int i = 0; i < n; i++) bytes += run[i].len;
+            }
+            map->release();
+        }
+    }
+    IOLockUnlock(lk);
+    nvFamLock(a, false);
+    // drawn into, or its memory replaced, while the lock was free: no promise
+    NVVidMemory *const v2 = nvres_vidmem(res);
+    if (ok && (res->fDirtyGen != gen || v2 != vm || vm->fRmHandle != vram || vm->fAllocationCookie != cookie)) ok = false;
+    if (!ok) { IOLockLock(lk); if (gKept.sid == sid) gKept.ok = false; IOLockUnlock(lk); }
+    md->complete(kIODirectionNone);
+    res->release();
+    if (!ok) { OSAddAtomic64(1, &gCntChgWhole); return NVRM_SS_NO_CACHE; }
+    uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    OSAddAtomic64(1, &gCntChgOk); OSAddAtomic64((SInt64)bytes, &gCntChgBytes); OSAddAtomic64((SInt64)(ns / 1000), &gCntChgUsec);
+    return 0;
 }
 
 // The family's own page-off. From 10.12 on it forwards to the short form, whose base body is empty; before 10.12 the
@@ -2456,7 +2539,11 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
   again:
     if (IOLock *lk = nvSVStageLock()) {
         IOLockLock(lk);
-        IOBufferMemoryDescriptor *sb = nvSVStage(len);
+        const bool keep = gChgOn && len >= kKeptMin && len <= kKeptMax;
+        IOBufferMemoryDescriptor *&stage = keep ? gKeptBuf : gNVSVStageBuf;
+        if (keep || gKept.sid == _ZNK9IOSurface12getSurfaceIDEv(surf)) gKept.ok = false;   // its buffer is about to be filled again
+        const unsigned drawnGen = fDirtyGen;
+        IOBufferMemoryDescriptor *sb = nvSVStage(len, stage);
         IOByteCount sl = 0;
         addr64_t sp = sb ? sb->getPhysicalSegment(0, &sl, kIOMemoryMapperNone) : 0;
         unsigned long long *spa = (sp && sl >= len && pages) ? (unsigned long long *)IOMalloc(pages * sizeof *spa) : nullptr;
@@ -2477,9 +2564,10 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
                 ok = (w == (IOByteCount)len);
                 if (!ok) st = NVRM_SS_TOO_SMALL;
                 else gNVSVStaged++;
+                if (ok && keep) { gKept.sid = _ZNK9IOSurface12getSurfaceIDEv(surf); gKept.gen = drawnGen; gKept.cookie = cookie; gKept.len = len; gKept.ok = true; }
             } else if (st == 0x65u) {
                 ALOG("surfvram pageoff: CE copy TIMED OUT into the staging buffer -- abandoning it (%llu B)", (unsigned long long)sb->getLength());
-                gNVSVStageBuf = nullptr;
+                stage = nullptr;
             }
             staged = true;
             IOFree(spa, pages * sizeof *spa);

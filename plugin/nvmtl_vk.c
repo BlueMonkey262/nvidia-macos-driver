@@ -2978,6 +2978,14 @@ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
     if (!pnvk_surface_dirty || !g_dev) return 0x80000002u;
     return pnvk_surface_dirty(g_dev, surfaceID, 0x80000000u | (pending ? 1u : 0u));
 }
+// The CPU wrote this surface after its video memory was copied out, and the caller has it locked for reading: 0 = the kernel sent
+// what had changed and the video memory is as new as the pages. Else (also from kernels that do not know it): upload it all.
+// Asked before EVERY upload of a surface that shares its video memory: a refusal is also what makes the kernel forget its copy.
+int nvmtl_vk_surface_changed(uint32_t surfaceID, uint32_t plane)
+{
+    if (!pnvk_surface_dirty || !g_dev || plane > 15) return -1;
+    return pnvk_surface_dirty(g_dev, surfaceID, 0x20000000u | plane) == 0 ? 0 : -1;   // NVRM_SS_PLANE_CHANGED
+}
 uint32_t nvmtl_vk_app_surface(uint32_t surfaceID, uint32_t request)
 {
     if (!pnvk_surface_dirty || !g_dev) return 0x80000002u;

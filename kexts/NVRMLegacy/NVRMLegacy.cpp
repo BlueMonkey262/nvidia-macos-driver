@@ -279,6 +279,7 @@ public:
     IOReturn gpuVa(const OSSymbol *fn, struct NVRMGpuVaRequest *g);
     IOReturn surfShare(struct NVRMSurfShareRm *r);
     IOReturn surfPageoff(struct NVRMSurfPageoff *p);
+    IOReturn surfPageon(struct NVRMSurfPageon *p);
 
     // The bridge's own copy-engine channel, opened with the kernel side. fCeLock is held for one whole copy and is taken
     // without fKLock, or inside it (vramAlloc); fKLock is never taken with fCeLock held.
@@ -755,6 +756,7 @@ IOReturn NVRMLegacy::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
             return gpuVa(fn, (struct NVRMGpuVaRequest *)p1);
         if (fn->isEqualTo(NVRM_SS_FN_RM)) return surfShare((struct NVRMSurfShareRm *)p1);
         if (fn->isEqualTo(NVRM_SS_FN_PAGEOFF)) return surfPageoff((struct NVRMSurfPageoff *)p1);
+        if (fn->isEqualTo(NVRM_SS_FN_PAGEON)) return surfPageon((struct NVRMSurfPageon *)p1);
     }
     // Anything else (nvScanoutInfo, nvFlipToSurface, ...) gets IOService's answer: unsupported.
     return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
@@ -1222,6 +1224,49 @@ IOReturn NVRMLegacy::surfPageoff(struct NVRMSurfPageoff *p)
     clock_get_uptime(&t1);
     uint64_t ns = 0; absolutetime_to_nanoseconds(t1 - t0, &ns);
     p->usec = ns / 1000;
+    return kIOReturnSuccess;
+}
+
+// The other way for a few pieces: what a program changed in a picture it had locked. At most NVSD_MAX_BYTES, which fits the
+// staging memory at once.
+IOReturn NVRMLegacy::surfPageon(struct NVRMSurfPageon *p)
+{
+    if (p->version != NVRM_SS_RM_VERSION) { p->status = NVRM_SS_BAD_VERSION; return kIOReturnSuccess; }
+    p->status = NVRM_SS_OFF;
+    if (p->kapiDevice != this || !p->from || !p->runs || p->runCount > NVSD_RUNS) return kIOReturnSuccess;
+    NvU64 total = 0;
+    for (NvU64 i = 0; i < p->runCount; i++) {
+        if (!p->runs[i].len || (NvU64)p->runs[i].off + p->runs[i].len > p->length) return kIOReturnSuccess;
+        total += p->runs[i].len;
+    }
+    if (total > (NvU64)kCePiece * kCePieces) return kIOReturnSuccess;
+    IOLockLock(fKLock);
+    Grant *g = grantLocked(p->kapiMemory);
+    if (!g) p->status = NVRM_SS_NO_VRAM;
+    else if (p->length > g->len) { p->status = NVRM_SS_TOO_SMALL; g = nullptr; }
+    else g->busy++;
+    IOLockUnlock(fKLock);
+    if (!g) return kIOReturnSuccess;
+    if (g->ceVa) {
+        IOLockLock(fCeLock);
+        bool ok = fCeUp;
+        NvU32 last = fCeSeq, unseen = 0;
+        NvU64 at = 0;
+        for (NvU64 i = 0; ok && i < p->runCount; i++)
+            for (NvU32 done = 0; ok && done < p->runs[i].len; ) {
+                const NvU32 left = p->runs[i].len - done, n = left < kCePiece ? left : (NvU32)kCePiece, off = p->runs[i].off + done;
+                if (unseen == kCePieces) { ok = ceWait(last); unseen = 0; if (!ok) break; }
+                memcpy(fCeStage + at, p->from + off, n);
+                last = ceSend(fCeStageVa + at, g->ceVa + off, n);
+                at += n; done += n; unseen++;
+            }
+        if (unseen && fCeUp) ok = ceWait(last, 150) && ok;
+        IOLockUnlock(fCeLock);
+        if (ok) p->status = 0;
+    }
+    IOLockLock(fKLock);
+    if (!--g->busy) IOLockWakeup(fKLock, &g->busy, false);
+    IOLockUnlock(fKLock);
     return kIOReturnSuccess;
 }
 

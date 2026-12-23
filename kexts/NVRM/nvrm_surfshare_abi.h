@@ -13,6 +13,10 @@
 /* NVRM_ESC_SURF_DIRTY with this plane bit gives up with NVRM_SS_BUSY instead of waiting for the accelerator lock
  * (accelerators that publish NVAccelSurfaceWait) */
 #define NVRM_SS_PLANE_TRYLOCK  0x40000000u
+/* NVRM_ESC_SURF_DIRTY with this plane bit: the CPU wrote the surface after its video memory was copied out. What it changed
+ * is sent back, and 0 means the video memory is now as new as the pages. Any other answer: nothing was promised, the caller
+ * uploads the whole surface. Older kernels answer NVRM_SS_NO_CACHE. */
+#define NVRM_SS_PLANE_CHANGED  0x20000000u
 #define NVRM_SS_BAD_VERSION   0x80000001u
 #define NVRM_SS_OFF           0x80000002u
 #define NVRM_SS_NO_SURFACE    0x80000003u
@@ -35,6 +39,7 @@ struct NVRMSurfShareEsc {
 #ifdef NVRM_SS_KERNEL_ABI
 #define NVACCEL_SS_FN   "nvSurfVram"
 #define NVRM_SS_FN_PAGEOFF "nvSurfPageoff"
+#define NVRM_SS_FN_PAGEON "nvSurfPageon"
 #define NVRM_SS_FN_RM   "nvSurfShareRm"
 #define NVRM_SS_RM_VERSION 2u
 enum { NVRM_SS_RM_SHARE_KAPI = 5 };
@@ -53,5 +58,16 @@ struct NVRMSurfPageoff {
     unsigned long long pageCount;
     unsigned long long length;
     unsigned long long usec;
+};
+struct nvsd_run;
+/* Pieces of `from` (a picture in kernel memory) into the same places of the video memory. */
+struct NVRMSurfPageon {
+    unsigned int version;
+    unsigned int status;
+    void *kapiDevice, *kapiMemory;
+    const unsigned char *from;
+    const struct nvsd_run *runs;
+    unsigned long long runCount;
+    unsigned long long length;
 };
 #endif

@@ -1726,6 +1726,13 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
           return; } }
     uint32_t seed = 0;
     if (IOSurfaceLock(r->_surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) { nvlog("G13 surface-in: IOSurfaceLock FAILED"); return; }
+    if (r->_vramOn && IOSurfaceGetAllocSize(r->_surf) >= (3u << 20) && !nvmtl_vk_surface_changed((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)nvmtl_vram_plane(r))) {
+        IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
+        r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = vgen;
+        nvmtl_vram_tag_set(r->_surf, nvmtl_vram_plane(r), seed);
+        static unsigned long long nc; if (nc++ < 6 || nc % 2000 == 0) nvlog("G13 surface-in: only what changed went to the card (surface %u seed %u, #%llu)", (unsigned)IOSurfaceGetID(r->_surf), seed, nc);
+        return;
+    }
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     int rc = -1;

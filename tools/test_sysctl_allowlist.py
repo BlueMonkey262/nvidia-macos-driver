@@ -28,6 +28,7 @@ WRITABLE = {"nvrmfb_backlight_restore", "nvaccel_igpu", "nvaccel_iop", "nvaccelf
             # (EINVAL), and all five are root-only.
             "nvrmfb_flip_latch_auto", "nvrmfb_color_bpc", "nvrmfb_color_format", "nvrmfb_color_range", "nvrmfb_color_vibrance",
             # Reviewed 2.9: the opt-in unlocked page-off wait, an on/off integer read only as zero/non-zero; root-only.
+            "nvaccel_changed_only",
             "nvaccel_pageoff_unlocked_copy",
             "nvaccel_pageoff_unlocked_wait",
             # Where NVRMAGDC attaches for a card without outputs, an integer read only as zero/non-zero; root-only.
