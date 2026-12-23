@@ -293,7 +293,7 @@ public:
     NV_STATUS ceMap(NvU32 hMemory, NvU64 len, bool system, NvU32 *hVirt, NvU64 *va);
     NV_STATUS ceSysmem(NvU64 len, uint8_t **kva, NvU64 *va, NvU32 *h);
     NvU32 ceSend(NvU64 src, NvU64 dst, NvU32 bytes);
-    bool ceWait(NvU32 seq);
+    bool ceWait(NvU32 seq, unsigned looks = 20);
     bool ceClear(NvU64 va, NvU64 len);
 };
 
@@ -925,11 +925,11 @@ NvU32 NVRMLegacy::ceSend(NvU64 src, NvU64 dst, NvU32 bytes)
 }
 
 // A piece takes about 0.1 ms on 16 lanes and 0.3 ms on 4: a short look first, then naps, so that waiting for a whole
-// picture does not keep a processor busy.
-bool NVRMLegacy::ceWait(NvU32 seq)
+// picture does not keep a processor busy. looks: how often to look, 2 us apart, before the first nap.
+bool NVRMLegacy::ceWait(NvU32 seq, unsigned looks)
 {
     volatile NvU32 *sem = (volatile NvU32 *)(fCeCtl + kCeSem);
-    for (unsigned i = 0; i < 20; i++) { if (nvrml_ce_reached(*sem, seq)) return true; IODelay(2); }
+    for (unsigned i = 0; i < looks; i++) { if (nvrml_ce_reached(*sem, seq)) return true; IODelay(2); }
     for (unsigned i = 0; i < 40; i++) {
         uint64_t until = 0;
         clock_interval_to_deadline(100, kMicrosecondScale, &until);
@@ -955,7 +955,8 @@ bool NVRMLegacy::ceClear(NvU64 va, NvU64 len)
         if (last - first >= kCePieces) ok = ceWait(last - kCePieces + 1);
         if (ok) { last = ceSend(0, va + o, n); o += n; }
     }
-    if (ok) ok = ceWait(last);
+    // WindowServer's main thread waits here for each new surface, and macOS stretches a 0.1 ms nap to as much as 1 ms
+    if (ok) ok = ceWait(last, 150);
     IOLockUnlock(fCeLock);
     return ok;
 }
