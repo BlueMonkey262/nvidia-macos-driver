@@ -38,6 +38,7 @@ template <typename F> static inline auto nvv_on_stack(F f) -> decltype(f((nvidia
 #define rm_power_management(sp, ...)         NVV_ON_STACK(rm_power_management, __VA_ARGS__)
 #define rm_restart_user_channels(sp, ...)    NVV_ON_STACK(rm_restart_user_channels, __VA_ARGS__)
 #define rm_run_nano_timer_callback(sp, ...)  NVV_ON_STACK(rm_run_nano_timer_callback, __VA_ARGS__)
+#define rm_run_rc_callback(sp, ...)          NVV_ON_STACK(rm_run_rc_callback, __VA_ARGS__)
 #define rm_shutdown_adapter(sp, ...)         NVV_ON_STACK(rm_shutdown_adapter, __VA_ARGS__)
 #define rm_stop_user_channels(sp, ...)       NVV_ON_STACK(rm_stop_user_channels, __VA_ARGS__)
 #define rm_write_registry_dword(sp, ...)     NVV_ON_STACK(rm_write_registry_dword, __VA_ARGS__)

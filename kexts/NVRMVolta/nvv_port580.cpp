@@ -8,6 +8,9 @@
 #include "nv-xnu.h"
 #include "nvrm_surfshare_abi.h"
 #include <IOKit/IOService.h>
+#include <kern/thread_call.h>
+#include <kern/clock.h>
+#include <libkern/version.h>
 
 extern "C" nv_file_private_t *nv_xnu_lookup_fd(NvS32 fd, void **priv, NvBool *isCtl);
 extern "C" void nv_xnu_put_client(void *priv);
@@ -22,6 +25,14 @@ NvBool    NV_API_CALL os_pat_supported(void) { return NV_TRUE; }              //
 NvBool    NV_API_CALL nv_is_rm_firmware_active(nv_state_t *) { return NV_FALSE; }
 NV_STATUS NV_API_CALL nv_set_primary_vga_status(nv_state_t *) { return NV_ERR_NOT_SUPPORTED; }    // the core then looks for itself
 NV_STATUS NV_API_CALL nv_acpi_method(NvU32, NvU32, NvU32, void *, NvU16, NvU32 *, void *, NvU16 *) { return NV_ERR_NOT_SUPPORTED; }
+
+NvU32 NV_API_CALL os_strtoul(const char *s, char **end, NvU32 base) { return (NvU32)strtoul(s, end, (int)base); }
+NV_STATUS NV_API_CALL os_get_version_info(os_version_info *v)
+{
+    v->os_major_version = (NvU32)version_major; v->os_minor_version = (NvU32)version_minor; v->os_build_number = (NvU32)version_revision;
+    v->os_build_version_str = osrelease; v->os_build_date_plus_str = version;
+    return NV_OK;
+}
 
 NV_STATUS NV_API_CALL os_allocate_temporary_file(void **ppFile, NvU64 size);
 NV_STATUS NV_API_CALL os_open_temporary_file(void **ppFile) { return os_allocate_temporary_file(ppFile, 0); }
@@ -84,6 +95,35 @@ NV_STATUS NV_API_CALL nv_add_mapping_context_to_file(nv_state_t *nv, nv_usermap_
     if (n) { if (n->context.memArea.pRanges) os_free_mem(n->context.memArea.pRanges); os_free_mem(n); }
     nv_xnu_put_client(priv);
     return st;
+}
+
+// The once-a-second call. On cards with their own firmware (Turing and later) it hardly matters and NVRM leaves it out; here the core
+// itself looks after the card, and this is what drives its regular work. As nvidia_rc_timer_callback() in kernel-open/nvidia/nv.c.
+static thread_call_t gRcCall;
+static void rcArm() { uint64_t dl; clock_interval_to_deadline(1, kSecondScale, &dl); thread_call_enter_delayed(gRcCall, dl); }
+static void rcTick(thread_call_param_t p0, thread_call_param_t)
+{
+    nv_state_t *nv = (nv_state_t *)p0;
+    const int use = nv_xnu_pm_enter();      // waits while the card is in standby
+    const bool again = nv->rc_timer_enabled && rm_run_rc_callback(NULL, nv) == NV_OK;
+    nv_xnu_pm_exit(use);
+    if (again && nv->rc_timer_enabled) rcArm();
+}
+NvS32 NV_API_CALL nv_start_rc_timer(nv_state_t *nv)
+{
+    if (nv->rc_timer_enabled) return -1;
+    if (!gRcCall) gRcCall = thread_call_allocate(rcTick, nv);     // one card per machine is what this build is made for
+    if (!gRcCall) return -1;
+    nv->rc_timer_enabled = 1;
+    rcArm();
+    return 0;
+}
+NvS32 NV_API_CALL nv_stop_rc_timer(nv_state_t *nv)
+{
+    if (!nv->rc_timer_enabled) return -1;
+    nv->rc_timer_enabled = 0;
+    if (gRcCall) thread_call_cancel(gRcCall);       // a call that is running sees the flag and does not come back
+    return 0;
 }
 
 // NVSwitch: there is none, and the core only asks when it finds one.
