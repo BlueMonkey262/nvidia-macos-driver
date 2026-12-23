@@ -2638,6 +2638,19 @@ static void nvmtl_register_image(nvk_image *image)
     nvmtl_vk_image_census();
 }
 
+// A recycled image keeps its handle, memory and view, so its records from the first time still hold. Writing them again for
+// every reuse made both tables grow for as long as the process ran (WindowServer takes several textures for each frame).
+static void nvmtl_reregister_image(nvk_image *image)
+{
+    pthread_mutex_lock(&g_sl_lock);
+    nvmtl_im_entry *e = nvmtl_im_by_img(&g_im, image->img);
+    const nvmtl_vw_entry *v = nvmtl_vw_find_live(&g_vw, image->view);
+    const int known = e && !e->died && e->view == image->view && v && v->img == image->img;
+    if (known) { e->parked = 0; e->seq = g_cmd_submitted; g_img_made++; }
+    pthread_mutex_unlock(&g_sl_lock);
+    if (known) nvmtl_vk_image_census(); else nvmtl_register_image(image);
+}
+
 static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, uint32_t mtl_type, uint32_t layers, nvk_image *out);
 int nvmtl_vk_image_create_ms(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, nvk_image *out)
 {
@@ -2856,7 +2869,7 @@ int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t
     nvk_image pending = {0};
     const nvmtl_ip_key key = { w, h, vkfmt, bpp, (uint32_t)a8, mips, (uint32_t)storage, mtl_type, layers };
     const int parks = image_park_on();
-    if (parks) { image_park_expire(); if (image_unpark(&key, &pending)) { nvmtl_register_image(&pending); *out = pending; return 0; } }
+    if (parks) { image_park_expire(); if (image_unpark(&key, &pending)) { nvmtl_reregister_image(&pending); *out = pending; return 0; } }
     int result = nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, &pending);
     if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
     else { if (parks) pending.rkey = key; nvmtl_commit_image(&pending); *out = pending; }
