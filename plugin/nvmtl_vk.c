@@ -14,6 +14,7 @@
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9194,6 +9195,17 @@ static void nvmtl_copy_surface_stream(void *dst, const void *src, size_t n)
     memcpy(d, s, n - blocks * 64);
 }
 #endif
+// A surface that has just come from another process is mapped, but none of its pages are connected yet: the copy then takes a
+// page fault every 4 KB, which was most of its time (1080p on a VM: 3.4 ms, 1.9 ms with the pages asked for in one call first).
+// Only a hint: when it fails the copy faults them in as before. NVMTL_SURFIN_PREFAULT=0 turns it off.
+static void nvmtl_surface_pages_wanted(const void *src, size_t n)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_SURFIN_PREFAULT"); on = !(e && e[0] == '0'); }
+    if (!on || !src || n < (256u << 10)) return;
+    const uintptr_t page = (uintptr_t)getpagesize() - 1, from = (uintptr_t)src & ~page, to = ((uintptr_t)src + n + page) & ~page;
+    (void)madvise((void *)from, to - from, MADV_WILLNEED);
+}
 static void nvmtl_copy_from_surface(void *dst, const void *src, size_t n)
 {
 #if defined(__x86_64__)
@@ -9416,6 +9428,7 @@ int nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t r
     nvmtl_upstage *sl = nvmtl_upstage_get(tight * (size_t)rows);
     if (!sl) return -1;
     uint8_t *dst = (uint8_t *)sl->buf.map;
+    nvmtl_surface_pages_wanted(src, (size_t)(rows - 1) * row_bytes + tight);
     if (row_bytes == tight) nvmtl_copy_from_surface(dst, src, tight * (size_t)rows);   /* a 4K surface is 2160 rows of 15 KB: one pass, not 2160 calls */
     else for (uint32_t y = 0; y < rows; y++)
         nvmtl_copy_from_surface(dst + (size_t)y * tight, (const uint8_t *)src + (size_t)y * row_bytes, tight);
@@ -9763,6 +9776,7 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
         stageb = &stage_sync; c = &local_cb;
     }
     uint8_t *dst = (uint8_t *)stageb->map;
+    if (g_up_force_async) nvmtl_surface_pages_wanted(src, (size_t)(rows - 1) * row_bytes + (size_t)cols * bpp);
     if (g_up_force_async) for (uint32_t r = 0; r < rows; r++) nvmtl_copy_from_surface(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
     else for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
     if (nvmtl_vk_cmd_begin(q, c)) { if (slot) nvmtl_upring_sent(slot, 0); else if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }

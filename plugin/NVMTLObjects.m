@@ -1748,7 +1748,8 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     g_surfin_copy++;
     if (coming) nvmtl_coming_mark(r->_surf, nvmtl_vram_plane(r), seed, coming, nvmtl_surface_sync(r));
     else if (r->_vramOn) nvmtl_vram_tag_set(r->_surf, nvmtl_vram_plane(r), seed);
-    static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-in #%u: %ux%u surface %p seed %u uploaded", n, r->_i.w, r->_i.h, (void *)r->_surf, seed);
+    static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-in #%u: %ux%u surface %u plane %u bpp %u usage 0x%lx/0x%lx seed %u uploaded", n, r->_i.w, r->_i.h,
+        (unsigned)IOSurfaceGetID(r->_surf), (unsigned)r->_plane, (unsigned)r->_i.bpp, (unsigned long)r->_usage, (unsigned long)_usage, seed);
     }
 }
 - (BOOL)nvmtlSurfaceOut { return [self nvmtlSurfaceOutDirtied:NO]; }
