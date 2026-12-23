@@ -4,11 +4,11 @@
 #   <src>      the kexts directory of this tree
 #   <ogkm580>  open-gpu-kernel-modules at the tag of the .run file the core came from (580.196.11): only its headers are used
 #   <img>      mkimage.py's output directory (nvv_tables.S, nvv_imports.inc)
-#   <out>      a new directory; an existing one is replaced
+#   <out>      a new directory; an existing one is moved aside to <out>.before
 # The core itself is not in the kext: core.img goes to /Library/NullMoth/volta/, root:wheel 0644.
 set -uo pipefail
 SRC=$(cd "${1:?kexts directory}" && pwd); OGKM=$(cd "${2:?open-gpu-kernel-modules 580 tree}" && pwd); IMG=$(cd "${3:?mkimage.py output}" && pwd); OUT=${4:?output directory}
-rm -rf "$OUT"; mkdir -p "$OUT/NVRM.kext/Contents/MacOS"; OUT=$(cd "$OUT" && pwd)
+[ ! -e "$OUT" ] || mv "$OUT" "$OUT.before.$(date +%s)"; mkdir -p "$OUT/NVRM.kext/Contents/MacOS"; OUT=$(cd "$OUT" && pwd)
 python3 - "$OGKM" <<'PY' || exit 3
 import os, sys
 def edit(rel, old, new):

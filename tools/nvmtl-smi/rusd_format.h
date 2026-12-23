@@ -18,8 +18,12 @@ static inline void rusd_format(const NV00DE_SHARED_DATA *d, FILE *f)
     else fprintf(f, "power_limit_w n/a\n");
     static const char *dom[] = { "graphics", "memory", "video", "sm" };
     for (int i = 0; i < RUSD_CLK_PUBLIC_DOMAIN_MAX_TYPE; i++) {
+#ifdef NVV_CORE580      /* branch 580 reports one number per clock */
+        if (rusd_ok(d->clkPublicDomainInfos.lastModifiedTimestamp)) fprintf(f, "clock_mhz_%s %u\n", dom[i], d->clkPublicDomainInfos.info[i].targetClkMHz);
+#else
         if (rusd_ok(d->clkPublicDomainInfos.lastModifiedTimestamp))
             fprintf(f, "clock_mhz_%s %.0f target %u\n", dom[i], d->clkPublicDomainInfos.info[i].actualClkKHz / 1000.0, d->clkPublicDomainInfos.info[i].targetClkMHz);
+#endif
         else fprintf(f, "clock_mhz_%s n/a\n", dom[i]);
     }
     if (rusd_ok(d->perfCurrentPstate.lastModifiedTimestamp)) fprintf(f, "pstate P%u\n", d->perfCurrentPstate.currentPstate);
