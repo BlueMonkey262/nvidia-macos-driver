@@ -36,6 +36,7 @@
 #include "nm_hybrid.h"
 #include "nm_hybrid_abi.h"
 #include "nm_gopfb.h"
+#include "nm_cursor.h"
 
 #include <architecture/i386/pio.h>
 #define GFBLOG(fmt, ...) IOLog("NMGopFB: " fmt "\n", ##__VA_ARGS__)
@@ -101,6 +102,19 @@ class NMGopFB : public IOFramebuffer {
         if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(frameNs() / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
         GFBLOG("vbl timer %s (%u Hz)", fVblTimer ? "armed" : "ALLOCATE FAILED", fHz);
     }
+    // A virtual machine's screen has a pointer of its own (nm_cursor.h). macOS calls setCursorState with locks of its own held, so
+    // that only notes the place; fCurCall draws. fCurLock covers the image, the drawn pointer and the screen while
+    // NVAccel copies a picture (NMH_FN_POINTER). boot-arg nmgopcur=0 leaves the pointer to WindowServer.
+    struct nmcur *fCur = nullptr;
+    IOLock *fCurLock = nullptr;
+    IOSimpleLock *fCurState = nullptr;
+    thread_call_t fCurCall = nullptr;
+    int32_t fCurX = 0, fCurY = 0; bool fCurVisible = false;
+    void pointerInit();
+    void pointerFree();
+    void pointerErase() { if (fSurfMap) nmcur_erase(fCur, (volatile uint32_t *)fSurfMap->getVirtualAddress(), fRowBytes / 4); }
+    void pointerDraw();
+    static void pointerFire(thread_call_param_t p0, thread_call_param_t);
     bool adoptFirmwareFramebuffer(IOPCIDevice *pci);
     // A virtual machine's display can change its mode; everything else keeps the firmware's. Mode n is fModes[n - 1].
     nmgop_mode fModes[NMGOP_MAX_MODES] = {};
@@ -195,7 +209,10 @@ public:
         return kIOReturnSuccess;
     }
     IODeviceMemory *getVRAMRange() override { return fVram ? IODeviceMemory::withRange(fPhys, (IOPhysicalLength)fVram) : getApertureRange(kIOFBSystemAperture); }
+    IOReturn setCursorImage(void *cursorImage) override;
+    IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
+        if (attribute == kIOHardwareCursorAttribute && fCur) { if (value) *value = 1; return kIOReturnSuccess; }
         if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; return kIOReturnSuccess; }
         return IOFramebuffer::getAttribute(attribute, value);
     }
@@ -299,6 +316,8 @@ bool NMGopFB::setMode(unsigned mode)
         vbeWrite(6, x.w); vbeWrite(8, 0); vbeWrite(9, 0);
         return vbeRead(1) == x.w && vbeRead(2) == x.h && vbeRead(6) == x.w && (vbeRead(4) & 1);
     };
+    struct Hold { IOLock *l; explicit Hold(IOLock *x) : l(x) { if (l) IOLockLock(l); } ~Hold() { if (l) IOLockUnlock(l); } } hold(fCurLock);
+    if (fCur) fCur->dw = fCur->dh = 0;     // the mode change clears the screen, the pointer with it
     if (!program(m)) { const bool back = program(old); GFBLOG("%ux%u was refused, %ux%u %s", m.w, m.h, old.w, old.h, back ? "is back" : "did NOT come back"); return false; }
     fMode = mode; fWidth = m.w; fHeight = m.h; fRowBytes = m.w * 4u;
     publishTiming();
@@ -332,11 +351,12 @@ bool NMGopFB::start(IOService *provider)
         PE_parse_boot_argn("nmgophz", &hz, sizeof hz);
         if (hz >= NMGOP_HZ_MIN && hz <= NMGOP_HZ_MAX) fHz = hz;
         publishTiming();
+        pointerInit();
     } else {
         setProperty("IOFBDependentID", 0x4E56524D00000001ull, 64);
         setProperty("IOFBDependentIndex", 4ull, 32);
     }
-    if (!IOFramebuffer::start(provider)) { OSSafeReleaseNULL(fSurfMap); return false; }
+    if (!IOFramebuffer::start(provider)) { pointerFree(); OSSafeReleaseNULL(fSurfMap); return false; }
     GFBLOG("hybrid: provider NMGopFB %ux%u pitch %u level %d (CPU-mapped scanout, no VRAM)", fWidth, fHeight, fRowBytes, fHyLevel);
     setProperty("NMGopFBHybridLevel", (unsigned long long)fHyLevel, 32);
     setProperty("built-in", kOSBooleanTrue);
@@ -350,8 +370,78 @@ void NMGopFB::stop(IOService *provider)
 {
     fStopping = true;
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
-    OSSafeReleaseNULL(fSurfMap);
     IOFramebuffer::stop(provider);
+    pointerFree();
+    OSSafeReleaseNULL(fSurfMap);
+}
+
+void NMGopFB::pointerInit()
+{
+    int on = 1; PE_parse_boot_argn("nmgopcur", &on, sizeof on);
+    if (!on) return;
+    fCurLock = IOLockAlloc(); fCurState = IOSimpleLockAlloc(); fCurCall = thread_call_allocate(pointerFire, this);
+    fCur = (struct nmcur *)IOMalloc(sizeof *fCur);
+    if (!fCurLock || !fCurState || !fCurCall || !fCur) { pointerFree(); GFBLOG("no memory for a pointer: macOS draws it"); return; }
+    bzero(fCur, sizeof *fCur);
+}
+
+void NMGopFB::pointerFree()
+{
+    if (fCurCall) { thread_call_cancel(fCurCall); while (!thread_call_free(fCurCall)) { thread_call_cancel(fCurCall); IOSleep(5); } fCurCall = nullptr; }
+    if (fCur) { IOFree(fCur, sizeof *fCur); fCur = nullptr; }
+    if (fCurState) { IOSimpleLockFree(fCurState); fCurState = nullptr; }
+    if (fCurLock) { IOLockFree(fCurLock); fCurLock = nullptr; }
+}
+
+// fCurLock is held and nothing is drawn
+void NMGopFB::pointerDraw()
+{
+    IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCurState);
+    const int32_t x = fCurX, y = fCurY; const bool visible = fCurVisible;
+    IOSimpleLockUnlockEnableInterrupt(fCurState, st);
+    if (visible && fSurfMap) nmcur_draw(fCur, (volatile uint32_t *)fSurfMap->getVirtualAddress(), fRowBytes / 4, fWidth, fHeight, x, y);
+    __asm__ __volatile__("sfence" ::: "memory");
+}
+
+void NMGopFB::pointerFire(thread_call_param_t p0, thread_call_param_t)
+{
+    NMGopFB *me = (NMGopFB *)p0;
+    if (me->fStopping || !me->fCur) return;
+    IOLockLock(me->fCurLock);
+    me->pointerErase(); me->pointerDraw();
+    IOLockUnlock(me->fCurLock);
+}
+
+IOReturn NMGopFB::setCursorImage(void *cursorImage)
+{
+    if (!fCur) return kIOReturnUnsupported;
+    IOHardwareCursorDescriptor d; bzero(&d, sizeof d);
+    d.majorVersion = kHardwareCursorDescriptorMajorVersion; d.minorVersion = kHardwareCursorDescriptorMinorVersion;
+    d.width = NMCUR_DIM; d.height = NMCUR_DIM; d.bitDepth = 32; d.supportedSpecialEncodings = kTransparentEncodedPixel;
+    IOHardwareCursorInfo ci; bzero(&ci, sizeof ci);
+    ci.majorVersion = kHardwareCursorInfoMajorVersion; ci.minorVersion = kHardwareCursorInfoMinorVersion;
+    IOLockLock(fCurLock);
+    pointerErase();
+    fCur->w = fCur->h = 0; bzero(fCur->img, sizeof fCur->img);
+    ci.hardwareCursorData = (UInt8 *)fCur->img;
+    const bool good = convertCursorImage(cursorImage, &d, &ci) && ci.cursorWidth && ci.cursorHeight && ci.cursorWidth <= NMCUR_DIM && ci.cursorHeight <= NMCUR_DIM;
+    if (good) { fCur->w = ci.cursorWidth; fCur->h = ci.cursorHeight; }
+    pointerDraw();
+    IOLockUnlock(fCurLock);
+    static unsigned said;
+    if (said < 4) { said++; GFBLOG("pointer image %ux%u hot %u,%u %s", (unsigned)ci.cursorWidth, (unsigned)ci.cursorHeight, (unsigned)ci.cursorHotSpotX, (unsigned)ci.cursorHotSpotY, good ? "taken" : "refused: macOS draws it"); }
+    return good ? kIOReturnSuccess : kIOReturnUnsupported;
+}
+
+IOReturn NMGopFB::setCursorState(SInt32 x, SInt32 y, bool visible)
+{
+    if (!fCur) return kIOReturnUnsupported;
+    IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCurState);
+    const bool same = x == fCurX && y == fCurY && visible == fCurVisible;
+    fCurX = x; fCurY = y; fCurVisible = visible;
+    IOSimpleLockUnlockEnableInterrupt(fCurState, st);
+    if (!same && !fStopping) thread_call_enter(fCurCall);
+    return kIOReturnSuccess;
 }
 
 IODeviceMemory *NMGopFB::getApertureRange(IOPixelAperture aperture)
@@ -392,6 +482,13 @@ IOReturn NMGopFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, 
         if (q->op == NMH_OP_HOME) { q->result = NMH_OK; return kIOReturnSuccess; }   // the plane was never moved
         q->result = NMH_E_PROVIDER;
         return kIOReturnUnsupported;
+    }
+    // NVAccel, on one thread: p1 set before it copies a picture (the pointer goes, the screen is held), null after it.
+    if (fn && fn->isEqualTo(NMH_FN_POINTER)) {
+        if (!fCur) return kIOReturnUnsupported;
+        if (p1) { IOLockLock(fCurLock); pointerErase(); }
+        else { pointerDraw(); IOLockUnlock(fCurLock); }
+        return kIOReturnSuccess;
     }
     if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
         NVRMVramRequest *r = (NVRMVramRequest *)p1;
