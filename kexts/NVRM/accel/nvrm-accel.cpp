@@ -2511,18 +2511,32 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     if (holdSurf.o && !relocked) {     // the stage lock is given back by now: never both, in this order
         nvFamLock(ua, false); relocked = true;
         OSAddAtomic64(1, &gCntPoCopied);
-        void *const c2 = *(void *volatile *)(r + kNvResCache);
-        NVVidMemory *const v2 = nvres_vidmem(this);
-        const bool same = r[kNvResType] == 0xc0 && c2 && *(void *volatile *)((unsigned char *)c2 + 0x10) == surf && v2 == vm && vm->fRmHandle == vram &&
-                          vm->fAllocationCookie == cookie;
-        if (!same) {                  // the family took the resource apart: what it does then is up to it
+        const unsigned sid = _ZNK9IOSurface12getSurfaceIDEv(surf);
+        const auto same = [&]() {
+            void *const c2 = *(void *volatile *)(r + kNvResCache);
+            return r[kNvResType] == 0xc0 && c2 && *(void *volatile *)((unsigned char *)c2 + 0x10) == surf && nvres_vidmem(this) == vm && vm->fRmHandle == vram &&
+                   vm->fAllocationCookie == cookie;
+        };
+        bool still = same();
+        const bool drawn = still && fDirtyGen != gen && mayUnwire;
+        if (drawn) {
+            // Drawn again while we copied: once more, this time holding the lock, and after that drawing has ended. WindowServer
+            // announces a drawing in two steps: the dirty mark (needs the lock) for all its surfaces, then the pending marks (do
+            // not). The second step cannot come while we hold the lock, so it is let go until the mark is there, at most 2 ms.
+            OSAddAtomic64(1, &gCntPoCopyAgain);
+            nvFamUnlock(ua);
+            for (unsigned k = 0; k < 2 && !nvSurfIsPending(sid); k++) IOSleep(1);
+            nvSurfWaitReady(sid);
+            nvFamLock(ua, false);
+            still = same();
+        }
+        if (!still) {                 // the family took the resource apart: what it does then is up to it
             if (mayUnwire) md->complete(kIODirectionNone);
             NV_FAM_PAGEOFF(ev, a1, out, a3);
             return;
         }
-        if (fDirtyGen != gen && mayUnwire) {   // drawn again while we copied: once more, holding the lock
-            OSAddAtomic64(1, &gCntPoCopyAgain);
-            nvSurfWaitReady(_ZNK9IOSurface12getSurfaceIDEv(surf));   // that drawing may still run: the copy would hold half of it
+        if (drawn) {
+            nvSurfWaitReady(sid);     // yet another drawing began meanwhile: waited for as without the switch
             ok = staged = false; st = NVRM_SS_OFF;
             goto again;
         }
