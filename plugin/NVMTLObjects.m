@@ -6203,6 +6203,7 @@ static void nvmtl_g79_flush(NVMTLCommandBuffer *cb) {
     if (cb->_g79Owed) { nvmtl_hz_shadow(1); nvmtl_vk_barrier_site(NVMTL_BARS_OWED_FLUSH); nvmtl_vk_cmd_barrier(&cb->_c); nvmtl_hz_shadow(0); cb->_g79Owed = NO; nvmtl_g79_count(G79C_OWEDPAID); }
     cb->_g79C2C = NO;
 }
+enum { NVMTL_NSW = 16 };
 @interface NVMTLComputeCommandEncoder () {
 @public
     // Textures declared with useResource:usage:, keyed by their Vulkan image (a view and its root share one), latest
@@ -6213,6 +6214,8 @@ static void nvmtl_g79_flush(NVMTLCommandBuffer *cb) {
     NVMTLComputePipelineState *_e78VarFor, *_e78VarSel;
     NSUInteger _e78NDisp; BOOL _e78Concurrent, _e78Loose;
     BOOL _g79Bar;
+    // the IOSurface textures bound with a storage image, by slot (nvmtlMarkSurfaceWrites)
+    __unsafe_unretained NVMTLTexture *_swTexAt[NVMTL_NSW]; uint32_t _swIdx[NVMTL_NSW], _nsw;
 }
 @end
 enum { NVMTL_E78_RING = 64 * 1024, NVMTL_E78_RING_ALIGN = 256, NVMTL_E78_RING_MAX = 16 * 1024 };
@@ -6668,6 +6671,45 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
     return selected;
 }
 static int nvmtl_zprobe_on(void);
+// The texture slots a kernel may write, for the copies of private IOSurface images (nvmtlMarkSurfaceWrites). As
+// nvmtl_hz_fn_writes, except that a written texture array counts as every slot: the reflection gives its first one only.
+static void nvmtl_kernel_surface_writes(NVMTLComputePipelineState *ps, uint64_t tex[2]) {
+    tex[0] = tex[1] = ~0ull;
+    if (!ps || ps->_sassKernel || !ps->_function) return;
+    if (!__atomic_load_n(&ps->_swReady, __ATOMIC_ACQUIRE)) {
+        nvmtl_hz_writes w = nvmtl_hz_fn_writes(ps->_function);
+        NSArray *bindings = nvmtl_function_reflection(ps->_function)[@"bindings"];
+        if ([bindings isKindOfClass:[NSArray class]]) for (NSDictionary *b in bindings) {
+            if (![b isKindOfClass:[NSDictionary class]] || ![b[@"metal_index"] isKindOfClass:[NSNumber class]]) { w = kNVMTLHzAll; break; }
+            const NSUInteger i = [b[@"metal_index"] unsignedLongValue];
+            if ([b[@"kind"] isEqual:@"TextureArray"] && (i >= 128 || (w.tex[i >> 6] >> (i & 63)) & 1)) { w = kNVMTLHzAll; break; }
+        }
+        memcpy(ps->_swTex, w.tex, sizeof w.tex); __atomic_store_n(&ps->_swReady, 1, __ATOMIC_RELEASE);
+    }
+    memcpy(tex, ps->_swTex, sizeof ps->_swTex);
+}
+// NVMTL_SURFACE_WRITES=bound: a surface counts as written as soon as it is bound with write access possible (the old rule).
+static int nvmtl_surface_writes_exact(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_SURFACE_WRITES"); on = !(e && !strcmp(e, "bound")); }
+    return on;
+}
+// Before a dispatch: of the IOSurface textures bound to it, those its kernel writes are to be copied out when the GPU is
+// done. A surface that is only read is left alone: copying it out costs a GPU round trip, and it moves the surface's
+// seed, so that every other texture of the surface is uploaded again.
+- (void)nvmtlMarkSurfaceWrites {
+    if (!_nsw) return;
+    uint64_t w[2]; nvmtl_kernel_surface_writes(_ps, w);
+    for (uint32_t k = 0; k < _nsw; k++) if (_swIdx[k] >= 128 || (w[_swIdx[k] >> 6] >> (_swIdx[k] & 63)) & 1) nvmtl_surf_dirty(_cb, _swTexAt[k]);
+}
+// Remembers what is bound at a slot, NULL for a texture that needs no copy. The command buffer retains the texture.
+- (void)nvmtlSurfaceBound:(NVMTLTexture *)t at:(NSUInteger)i {
+    uint32_t k = 0; while (k < _nsw && _swIdx[k] != i) k++;
+    if (!t) { if (k < _nsw) { _nsw--; _swIdx[k] = _swIdx[_nsw]; _swTexAt[k] = _swTexAt[_nsw]; } return; }
+    if (k == NVMTL_NSW || !nvmtl_surface_writes_exact()) { nvmtl_surf_dirty(_cb, t); return; }
+    if (k == _nsw) _nsw++;
+    _swIdx[k] = (uint32_t)i; _swTexAt[k] = t;
+}
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)ps { _ps = (NVMTLComputePipelineState *)ps; nvmtl_retain_resource(_cb, ps);
     if (nvmtl_hz_mode()) nvmtl_hz_compute_writes(_cb, _ps);
     if (ps && nvmtl_zprobe_on())
@@ -6836,7 +6878,8 @@ static void nvmtl_zprobe_drain(void) {
     if (nt->_parent && nt->_baseLevel) nt->_parent->_mipsWritten = YES;
     nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
     nvmtl_retain_resource(_cb, nt);
-    nvmtl_surface_in_for_cb(_cb, nt); if (nt->_stex) nvmtl_surf_dirty(_cb, nt);
+    nvmtl_surface_in_for_cb(_cb, nt);
+    [self nvmtlSurfaceBound:nt->_stex && (nt->_parent ? nt->_parent : nt)->_surf ? nt : nil at:i];
     if (nt->_tbView) nvmtl_hz_bind_texel(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
     if (nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], nt->_stex)) { nvlog("compute setTexture: image layout preparation refused"); return; }
@@ -6907,6 +6950,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     while (out[0] * out[1] * out[2] > 128 && out[0] > 32 && out[0] % 2 == 0) out[0] /= 2;
 }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
+    [self nvmtlMarkSurfaceWrites];
     if (_ps && _ps->_sassKernel) {
         int ran = nvmtl_sass_dispatch(self, grid, tg, 0, !_ps->_sassOnly);
         if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
@@ -6932,6 +6976,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
+    [self nvmtlMarkSurfaceWrites];
     if (_ps && _ps->_sassKernel) {
         int ran = nvmtl_sass_dispatch(self, threads, tg, 1, !_ps->_sassOnly);
         if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
@@ -7105,6 +7150,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
                          threadsPerThreadgroup:(MTLSize)tg {
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("dispatchThreadgroupsWithIndirectBuffer: nil"); return; }
+    [self nvmtlMarkSurfaceWrites];
     nvmtl_retain_resource(_cb, nb);
     // a pipeline with only compiled machine code has no Vulkan pipeline to run an indirect dispatch on
     if (_ps && _ps->_sassOnly) {
