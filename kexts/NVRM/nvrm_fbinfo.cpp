@@ -17,7 +17,7 @@ extern "C" {
 #include "class/cl2080.h"
 #include "ctrl/ctrl2080/ctrl2080perf.h"
 
-void NV_API_CALL rm_kernel_rmapi_op(nvidia_stack_t *sp, void *ops_cmd);
+void NV_API_CALL (rm_kernel_rmapi_op)(nvidia_stack_t *sp, void *ops_cmd);
 }
 
 #define FBILOG(fmt, ...) kprintf("NVRM-fbinfo: " fmt "\n", ##__VA_ARGS__)

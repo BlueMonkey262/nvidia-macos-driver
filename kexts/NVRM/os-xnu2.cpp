@@ -1813,7 +1813,9 @@ NvBool NV_API_CALL nv_dma_is_map_resource_usable(nv_dma_device_t *dma_dev) { TRC
 // A memory carve-out is an SoC (Tegra) concept; discrete GPUs have none.
 NV_STATUS NV_API_CALL nv_get_carveout_info(NvU64 *base, NvU64 *size) { TRC; return NV_ERR_NOT_SUPPORTED; }
 // Linux ftrace tracepoint for GPU operations; nothing listens on macOS.
+#ifndef NVV_CORE580
 NV_STATUS NV_API_CALL nv_emit_tracepoint_gpu_op_event(nv_state_t *nv, const nv_gpu_op_event_t *op_event) { TRC; return NV_OK; }
+#endif
 // Device-certificate reads serve SPDM attestation for confidential computing, which this driver does not enable.
 NV_STATUS NV_API_CALL os_read_device_certificate(void *nv_state, NvU8 *pBuffer, NvU32 *pBufferSize) { TRC; return NV_ERR_NOT_SUPPORTED; }
 NV_STATUS NV_API_CALL os_read_device_cert_digests(void *nv_state, const NvU8 *pCertChain, NvU32 certChainSize,

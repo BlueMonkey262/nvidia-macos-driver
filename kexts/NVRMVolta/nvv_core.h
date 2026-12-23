@@ -45,6 +45,10 @@ template <typename F> static inline auto nvv_on_stack(F f) -> decltype(f((nvidia
 #define rm_write_registry_string(sp, ...)    NVV_ON_STACK(rm_write_registry_string, __VA_ARGS__)
 #define rm_set_rm_firmware_requested(sp, nv) ((void)0)   // Volta has no GSP: the core runs the card itself
 
+// Firmware kinds only branch 620 knows. Volta loads none; these keep the shared table compiling and match nothing.
+#define NV_FIRMWARE_TYPE_UCODES      ((nv_firmware_type_t)-1)
+#define NV_FIRMWARE_CHIP_FAMILY_GR10X ((nv_firmware_chip_family_t)-1)
+
 // Branch 620 keeps a file's pending mapping in a list NVRM.cpp owns; branch 580 hands the parts over in one call
 // (nv_add_mapping_context_to_file). nvv_port580.cpp turns that call into a node, so NVRM.cpp's checks stay the same.
 typedef struct nv_alloc_mapping_list_node_s {

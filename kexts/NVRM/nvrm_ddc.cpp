@@ -14,8 +14,8 @@ extern "C" {
 #include "nvmisc.h"
 #include "nv-kernel-rmapi-ops.h"
 #include "ctrl/ctrl0073/ctrl0073specific.h"
-void NV_API_CALL rm_kernel_rmapi_op(nvidia_stack_t *sp, void *ops_cmd);
-NV_STATUS NV_API_CALL rm_i2c_transfer(nvidia_stack_t *, nv_state_t *, void *, nv_i2c_cmd_t, NvU8, NvU8, NvU32, NvU8 *);
+void NV_API_CALL (rm_kernel_rmapi_op)(nvidia_stack_t *sp, void *ops_cmd);
+NV_STATUS NV_API_CALL (rm_i2c_transfer)(nvidia_stack_t *, nv_state_t *, void *, nv_i2c_cmd_t, NvU8, NvU8, NvU32, NvU8 *);
 nv_state_t *nv_xnu_gpu_state(void);
 }
 #include "nvrm_ddc_abi.h"
