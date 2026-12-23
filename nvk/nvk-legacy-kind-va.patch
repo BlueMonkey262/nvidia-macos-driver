@@ -1,0 +1,148 @@
+--- a/src/nouveau/vulkan/nvk_device_memory.h
++++ b/src/nouveau/vulkan/nvk_device_memory.h
+@@ -14,14 +14,28 @@
+ struct nvk_image;
+ struct nvkmd_mem;
+ 
++struct nvk_device;
++struct nvkmd_va;
++
+ struct nvk_device_memory {
+    struct vk_device_memory vk;
+ 
+    struct nvk_image *dedicated_image;
+ 
+    struct nvkmd_mem *mem;
++
++   /* One more mapping of the whole allocation for each page kind its small images use (nvk_device_memory_kind_va) */
++   simple_mtx_t kind_mutex;
++   struct nvkmd_va *kind_va[4];
+ };
+ 
++/* Behind NVIDIA's old RM (NVRMLegacy) every image cost an address reservation, a mapping and a free, each a slow call into the
++ * kernel and now and then milliseconds long. Small images that share one large VRAM allocation use one mapping of all of it for
++ * each page kind instead. NULL when that does not apply: the image then gets a mapping of its own, as before. */
++struct nvkmd_va *
++nvk_device_memory_kind_va(struct nvk_device *dev, struct nvk_device_memory *mem,
++                          uint8_t pte_kind, uint64_t align_B, uint64_t offset_B, uint64_t size_B);
++
+ VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_device_memory, vk.base, VkDeviceMemory,
+                                VK_OBJECT_TYPE_DEVICE_MEMORY)
+ 
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -183,6 +183,8 @@
+    if (!mem)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   simple_mtx_init(&mem->kind_mutex, mtx_plain);
++
+    const VkImportMemoryFdInfoKHR *fd_info =
+       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+    const VkExportMemoryAllocateInfo *export_info =
+@@ -381,10 +383,51 @@
+ fail_mem:
+    nvkmd_mem_unref(mem->mem);
+ fail_alloc:
++   simple_mtx_destroy(&mem->kind_mutex);
+    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+    return result;
+ }
++
++struct nvkmd_va *
++nvk_device_memory_kind_va(struct nvk_device *dev, struct nvk_device_memory *mem,
++                          uint8_t pte_kind, uint64_t align_B, uint64_t offset_B, uint64_t size_B)
++{
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   const uint64_t base_align_B = 2ull << 20;
++   struct nvkmd_va *va = NULL;
++
++   /* A large allocation shared by many: at least 16 MiB, with the image at most a quarter of it */
++   if (!pdev->nvkmd->kmd_info.shares_kind_va || pte_kind == 0 || mem->dedicated_image != NULL ||
++       (mem->mem->flags & NVKMD_MEM_SHARED) || !(mem->mem->flags & (NVKMD_MEM_LOCAL | NVKMD_MEM_VRAM)) ||
++       mem->mem->size_B < (16ull << 20) || size_B > mem->mem->size_B / 4 ||
++       offset_B > mem->mem->size_B || size_B > mem->mem->size_B - offset_B || align_B > base_align_B)
++      return NULL;
+ 
++   simple_mtx_lock(&mem->kind_mutex);
++   for (unsigned i = 0; i < ARRAY_SIZE(mem->kind_va); i++) {
++      if (mem->kind_va[i] != NULL) {
++         if (mem->kind_va[i]->pte_kind != pte_kind)
++            continue;
++         va = mem->kind_va[i];
++         break;
++      }
++      struct nvkmd_va *made = NULL;
++      if (nvkmd_dev_alloc_va(dev->nvkmd, &mem->vk.base, 0, pte_kind, mem->mem->size_B,
++                             base_align_B, 0 /* fixed_addr */, &made) != VK_SUCCESS)
++         break;
++      if (made->size_B != mem->mem->size_B ||
++          nvkmd_va_bind_mem(made, &mem->vk.base, 0, mem->mem, 0, mem->mem->size_B) != VK_SUCCESS) {
++         nvkmd_va_free(made);
++         break;
++      }
++      va = mem->kind_va[i] = made;
++      break;
++   }
++   simple_mtx_unlock(&mem->kind_mutex);
++
++   return va;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ nvk_FreeMemory(VkDevice device,
+                VkDeviceMemory _mem,
+@@ -401,8 +444,14 @@
+    struct nvk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];
+    p_atomic_add(&heap->used, -((int64_t)mem->mem->size_B));
+ 
++   for (unsigned i = 0; i < ARRAY_SIZE(mem->kind_va); i++) {
++      if (mem->kind_va[i] != NULL)
++         nvkmd_va_free(mem->kind_va[i]);
++   }
++
+    nvkmd_mem_unref(mem->mem);
+ 
++   simple_mtx_destroy(&mem->kind_mutex);
+    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+ }
+ 
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -1804,6 +1804,16 @@
+           mem->mem->va->pte_kind == plane->nil.compressed_pte_kind) {
+          image->is_compressed = true;
+          plane->addr = mem->mem->va->addr + offset_B;
++         return VK_SUCCESS;
++      }
++
++      const bool sparse = image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
++                                                    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT);
++      struct nvkmd_va *kind_va = sparse ? NULL :
++         nvk_device_memory_kind_va(dev, mem, plane->nil.pte_kind, plane->plane_align_B, offset_B,
++                                   align64(plane->nil.size_B, plane->plane_align_B));
++      if (kind_va != NULL) {
++         plane->addr = kind_va->addr + offset_B;   /* plane->va stays NULL: the mapping belongs to the memory */
+       } else {
+          VkResult result = nvk_image_plane_alloc_va(dev, image, plane);
+          if (result != VK_SUCCESS)
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -126,6 +126,7 @@
+    bool has_map_fixed;
+    bool has_overmap;
+    bool has_compression;
++   bool shares_kind_va;    /* small images in one large allocation share a mapping of all of it per page kind */
+    bool has_host_import;   /* b72 host-pointer import: VK_EXT_external_memory_host (nvrm: the kext pins user pages) */
+ };
+ 
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+@@ -629,6 +629,7 @@
+    	.has_alloc_tiled = true,
+    	/* 26.3: upstream gates ALL compression on this (nvk_image_can_compress); nvk-compress proved RM's
+    	 * compressed kinds on GB206 (kind 0x8, COMPR_REQUIRED, PREFER_ZBC), so the NVRM backend has it. */
++   	.shares_kind_va = nvrm_xnu_is_legacy() && !(getenv("NVK_SHARED_KIND_VA") && !strcmp(getenv("NVK_SHARED_KIND_VA"), "0")),
+    	.has_compression = !nvrm_xnu_is_legacy(),   /* compressed kinds are proven on the 610 RM only */
+    };
+ 

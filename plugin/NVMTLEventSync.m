@@ -890,7 +890,13 @@ static void nvmtl_ahead_kick(void) {
 static void nvmtl_pump_buffers(void) {
     static dispatch_once_t once; static dispatch_queue_t worker;
     const BOOL async = nvmtl_async_commit_on();
-    if (async) dispatch_once(&once, ^{ worker = dispatch_queue_create("nvmtl.execution", DISPATCH_QUEUE_SERIAL); });
+    // WindowServer waits in commitAndWaitUntilSubmitted until this queue has submitted its frame. At the default priority a
+    // starting app that fills every core held the queue back, and the desktop stood still with it.
+    if (async) dispatch_once(&once, ^{
+        dispatch_queue_attr_t how = DISPATCH_QUEUE_SERIAL;
+        if (getprogname() && !strcmp(getprogname(), "WindowServer")) how = dispatch_queue_attr_make_with_qos_class(how, QOS_CLASS_USER_INTERACTIVE, 0);
+        worker = dispatch_queue_create("nvmtl.execution", how);
+    });
     if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }
     @synchronized ([NVMTLCommandBuffer class]) {
         if (!nvmtl_pending_buffers.count) return;

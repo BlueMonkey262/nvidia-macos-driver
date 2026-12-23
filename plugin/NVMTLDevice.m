@@ -2750,7 +2750,27 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
           s->_sb[0], s->_sb[1], s->_sb[2], s->_sb[3], s->_sb[4], s->_sb[5]);
     return s; }
 
+// A sampler never changes once made, so equal requests share one: CoreAnimation asks for the same few again for every filter
+// it sets up. One with a label is made anew, since the label is the caller's. NVMTL_NO_SAMPLER_CACHE=1: always anew.
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)sd {
+    static NSMutableDictionary<NSData *, id<MTLSamplerState>> *known; static dispatch_once_t once;
+    dispatch_once(&once, ^{ if (!getenv("NVMTL_NO_SAMPLER_CACHE")) known = [NSMutableDictionary new]; });
+    if (!known || !sd || sd.label) return [self nvmtlNewSampler:sd];
+    struct { uint32_t f[10]; float lo, hi; } k = { { (uint32_t)sd.normalizedCoordinates, (uint32_t)sd.minFilter, (uint32_t)sd.magFilter, (uint32_t)sd.mipFilter,
+        (uint32_t)sd.sAddressMode, (uint32_t)sd.tAddressMode, (uint32_t)sd.rAddressMode, (uint32_t)sd.compareFunction, (uint32_t)sd.maxAnisotropy,
+        (uint32_t)NVMTL_SINCE(10.12, NSUInteger, sd.borderColor, 0) }, sd.lodMinClamp, sd.lodMaxClamp };
+    NSData *key = [NSData dataWithBytes:&k length:sizeof k];
+    @synchronized (known) { id<MTLSamplerState> have = known[key]; if (have) return have; }
+    id<MTLSamplerState> made = [self nvmtlNewSampler:sd];
+    if (!made) return nil;
+    @synchronized (known) {
+        id<MTLSamplerState> have = known[key];
+        if (have) return have;
+        if (known.count < 256) known[key] = made;
+    }
+    return made;
+}
+- (id<MTLSamplerState>)nvmtlNewSampler:(MTLSamplerDescriptor *)sd {
     if (nvmtl_vk_init()) return nil;
     NVMTLSamplerState *s = [NVMTLSamplerState new];
     s->_label = [sd.label copy];

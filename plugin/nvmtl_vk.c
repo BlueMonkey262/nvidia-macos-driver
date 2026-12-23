@@ -2779,7 +2779,7 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
 // in the window server behind NVRMLegacy. An image is parked still counted, view and memory in place, and comes back in
 // the undefined layout, so nothing carries over but its bytes, as with any reused memory.
 #define NVMTL_IP_CAP (192ull << 20)
-#define NVMTL_IP_AGE (2ull * 1000000000ull)
+#define NVMTL_IP_AGE (20ull * 1000000000ull)
 static pthread_mutex_t g_ip_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvmtl_ip g_ip; static nvk_image g_ip_img[NVMTL_IP_SLOTS]; static uint64_t g_ip_hits, g_ip_made;
 static int image_pool_legacy_rm(void);
@@ -2792,8 +2792,11 @@ static int image_park_on(void)
     return on;
 }
 static void image_really_destroy(nvk_image *i);
-static void image_park_expire(void)
+// Each free is a call into the RM of a few milliseconds. WAS: every expired texture was freed by whoever made the next one, so an
+// app that opened after a quiet moment cost the window server's main thread a whole frame or more. Now one at a time, elsewhere.
+static void image_park_expire_run(void *unused)
 {
+    (void)unused;
     for (;;) {
         nvk_image old;
         pthread_mutex_lock(&g_ip_lock);
@@ -2802,7 +2805,17 @@ static void image_park_expire(void)
         pthread_mutex_unlock(&g_ip_lock);
         if (k < 0) return;
         image_really_destroy(&old);
+        usleep(4000);                       // the next frame's own calls get in between
     }
+}
+static void image_park_expire(void)
+{
+    static dispatch_once_t once; static dispatch_queue_t q; static uint64_t next;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("nvmtl.texture-expiry", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t at = __atomic_load_n(&next, __ATOMIC_RELAXED);
+    if (now < at || !__atomic_compare_exchange_n(&next, &at, now + 1000000000ull, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    dispatch_async_f(q, NULL, image_park_expire_run);
 }
 // 1 = parked, the caller's image is empty now.
 static int image_park(nvk_image *i)
@@ -11372,6 +11385,16 @@ static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
     return 0;
 }
 static int pool_buffer_create(size_t size, nvk_buffer *out) { return pool_buffer_create_in(0, size, out); }
+static dispatch_queue_t image_pool_queue(void)
+{
+    static dispatch_once_t once; static dispatch_queue_t q;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("nvmtl.image-blocks", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
+    return q;
+}
+static void image_pool_drop(void *b)
+{
+    pool_block *blk = b; nvmtl_vk_heap_destroy(&blk->heap); free(blk->fr); free(blk);
+}
 static void pool_buffer_release(nvk_buffer *b)
 {
     pool_block *blk = (pool_block *)b->pool; if (!blk) return;
@@ -11384,7 +11407,9 @@ static void pool_buffer_release(nvk_buffer *b)
         if (empties > NVMTL_POOL_KEEP) {
             pool_block **pp = head; while (*pp && *pp != blk) pp = &(*pp)->next;
             if (*pp) { *pp = blk->next; const size_t hs = blk->heap.size; const int v = blk->vram;
-                nvmtl_vk_heap_destroy(&blk->heap); free(blk->fr); free(blk); g_pool_blocks--;
+                g_pool_blocks--;
+                if (v == 3) dispatch_async_f(image_pool_queue(), blk, image_pool_drop);      // unmapping 32 MiB is no work for a frame
+                else { nvmtl_vk_heap_destroy(&blk->heap); free(blk->fr); free(blk); }
                 if (v == 1) { g_vpool_blocks--; g_bar1_bytes -= hs; } }
         }
     }
@@ -11463,6 +11488,35 @@ static int image_pool_legacy_rm(void)
    app launch stalls the window server with them): ordinary optimal colour images of up to NVMTL_POOL_MAX bytes share VRAM blocks of their own, the
    same way. External, linear, placed and dedicated images keep their paths. Returns -1 when the image is to be bound the
    usual way. */
+/* The window server's next block of images, made and cleared before it is needed. WAS: the texture that no block could hold any
+   more allocated 32 MiB and waited for the GPU to clear it, on the thread that was drawing the frame. */
+static int g_image_spare_busy;   /* under g_pool_lock */
+static void image_pool_make_spare(void *unused)
+{
+    (void)unused;
+    pool_block *fresh = calloc(1, sizeof *fresh);
+    if (fresh && nvmtl_vk_heap_create(NVMTL_POOL_BLOCK, 0, &fresh->heap)) { free(fresh); fresh = NULL; }
+    if (fresh) nvmtl_vk_heap_zero(&fresh->heap, "spare image");
+    pthread_mutex_lock(&g_pool_lock);
+    if (fresh) {
+        fresh->vram = 3; pool_block **tail = pool_head(3); while (*tail) tail = &(*tail)->next;   /* last, so the others fill up first */
+        *tail = fresh; g_pool_blocks++;
+    }
+    g_image_spare_busy = 0;
+    pthread_mutex_unlock(&g_pool_lock);
+}
+static void image_pool_want_spare(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *me = getprogname(); on = me && !strcmp(me, "WindowServer") && image_pool_legacy_rm(); }
+    if (!on) return;
+    pthread_mutex_lock(&g_pool_lock);
+    int need = !g_image_spare_busy;
+    for (pool_block *b = *pool_head(3); b && need; b = b->next) if (!b->nlive) need = 0;
+    if (need) g_image_spare_busy = 1;
+    pthread_mutex_unlock(&g_pool_lock);
+    if (need) dispatch_async_f(image_pool_queue(), NULL, image_pool_make_spare);
+}
 static int image_pool_bind(nvk_image *out)
 {
     static int on = -1;
@@ -11486,6 +11540,7 @@ static int image_pool_bind(nvk_image *out)
     out->mem = blk->heap.mem; out->alloc = (size_t)mr->size; out->placed = 1; out->pool = blk; out->poff = off; out->poollen = reserved;
     out->hz_off = bound; out->hz_len = (size_t)mr->size;
     out->sysmem = !(g_memp.memoryTypes[blk->heap.memtype].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    image_pool_want_spare();
     return 0;
 }
 static void image_pool_release(nvk_image *out)
