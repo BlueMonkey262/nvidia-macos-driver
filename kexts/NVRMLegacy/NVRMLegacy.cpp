@@ -271,6 +271,7 @@ public:
     // The bridge's own copy-engine channel, opened with the kernel side. fCeLock is held for one whole copy and is taken
     // without fKLock, or inside it (vramAlloc); fKLock is never taken with fCeLock held.
     IOLock *fCeLock = nullptr;
+    IOLock *fCeNap = nullptr;          // only for the short sleeps of ceWait
     bool fCeUp = false;
     NvU32 fCeClass = 0, fCePut = 0, fCeSeq = 0;
     uint8_t *fCeCtl = nullptr, *fCeStage = nullptr;
@@ -475,8 +476,9 @@ bool NVRMLegacy::start(IOService *provider)
     fLock = IOLockAlloc();
     fKLock = IOLockAlloc();
     fCeLock = IOLockAlloc();
+    fCeNap = IOLockAlloc();
     fT = (Tables *)IOMalloc(sizeof *fT);
-    if (!fLock || !fKLock || !fCeLock || !fT) return false;
+    if (!fLock || !fKLock || !fCeLock || !fCeNap || !fT) return false;
     bzero(fT, sizeof *fT);
     if (!PE_parse_boot_argn("nvrmlchan", &gChanValve, sizeof gChanValve)) gChanValve = 0;
     if (gChanValve) LOG("nvrmlchan=%u: GPU channels for every account (%s)", gChanValve,
@@ -570,6 +572,7 @@ void NVRMLegacy::stop(IOService *provider)
     while (Grant *g = fGrants) { fGrants = g->next; IOFree(g, sizeof *g); }
     if (fKLock) { IOLockFree(fKLock); fKLock = nullptr; }
     if (fCeLock) { IOLockFree(fCeLock); fCeLock = nullptr; }
+    if (fCeNap) { IOLockFree(fCeNap); fCeNap = nullptr; }
     if (fLock) { IOLockFree(fLock); fLock = nullptr; }
     IOService::stop(provider);
 }
@@ -798,11 +801,20 @@ NvU32 NVRMLegacy::ceSend(NvU64 src, NvU64 dst, NvU32 bytes)
     return seq;
 }
 
-// A piece takes about 0.1 ms, so this does not sleep at first.
+// A piece takes about 0.1 ms on 16 lanes and 0.3 ms on 4: a short look first, then naps, so that waiting for a whole
+// picture does not keep a processor busy.
 bool NVRMLegacy::ceWait(NvU32 seq)
 {
     volatile NvU32 *sem = (volatile NvU32 *)(fCeCtl + kCeSem);
-    for (unsigned i = 0; i < 1000; i++) { if (nvrml_ce_reached(*sem, seq)) return true; IODelay(2); }
+    for (unsigned i = 0; i < 20; i++) { if (nvrml_ce_reached(*sem, seq)) return true; IODelay(2); }
+    for (unsigned i = 0; i < 40; i++) {
+        uint64_t until = 0;
+        clock_interval_to_deadline(100, kMicrosecondScale, &until);
+        IOLockLock(fCeNap);
+        IOLockSleepDeadline(fCeNap, fCeNap, until, THREAD_UNINT);     // nobody wakes it: this is a short sleep
+        IOLockUnlock(fCeNap);
+        if (nvrml_ce_reached(*sem, seq)) return true;
+    }
     for (unsigned i = 0; i < 250; i++) { if (nvrml_ce_reached(*sem, seq)) return true; IOSleep(1); }
     fCeUp = false;                     // its memory stays: the channel may still write to it
     LOG("copy engine: a copy did not finish (at %u, wanted %u); the CPU copies from now on", *sem, seq);

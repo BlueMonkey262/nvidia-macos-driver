@@ -2979,6 +2979,12 @@ static void nvAccelCopyRun(void *p0, void *)
     }
 }
 
+// At the priority of ordinary programs: the plain allocator's threads run above WindowServer and everything it serves.
+static struct thread_call *nvAccelCopyCall(NVCopyHead *c)
+{
+    return thread_call_allocate_with_options(nvAccelCopyRun, c, THREAD_CALL_PRIORITY_USER, (thread_call_options_t)0);
+}
+
 // Leaves a frame to the helper thread. False: the caller copies it itself.
 static bool nvAccelCopyQueue(IOService *fb, unsigned head, IOSurface *s)
 {
@@ -2990,7 +2996,7 @@ static bool nvAccelCopyQueue(IOService *fb, unsigned head, IOSurface *s)
     if (!gCopyLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gCopyLock)) IOLockFree(l); }
     NVCopyHead *c = &gCopy[head];
     if (!gCopyLock) return false;
-    if (!c->call && !(c->call = thread_call_allocate(nvAccelCopyRun, c))) return false;
+    if (!c->call && !(c->call = nvAccelCopyCall(c))) return false;
     if (c->fb != fb) {                                      // the framebuffer is kept: the helper may still use it when it goes away
         nvAccelCopyDrain(head);
         fb->retain();
