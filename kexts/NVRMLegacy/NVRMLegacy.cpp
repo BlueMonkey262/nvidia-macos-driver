@@ -211,6 +211,8 @@ public:
         return 0;
     }
     IOReturn esc(uint32_t cmd, void *data, uint32_t size);
+    static IOService *copyAccel();
+    static const OSSymbol *gSurfFn;        // set once copyAccel() has returned an accelerator
     IOReturn surface(uint32_t cmd, struct NVRMSurfShareEsc *p);
     NV_STATUS control(NVOS54_PARAMETERS *p, void *userParams);
     NV_STATUS alloc(NVOS21_PARAMETERS *p);
@@ -1737,6 +1739,28 @@ IOReturn NVRMLegacyClient::clientMemoryForType(UInt32, IOOptionBits *, IOMemoryD
 // ---------------------------------------------------------------------------------------------------------------
 // Escape dispatch
 
+// NVAccel, retained for the caller. The window server marks every surface it draws, so the search through the registry is
+// made once, not for each mark; an accelerator that is going away is looked for again.
+const OSSymbol *NVRMLegacyClient::gSurfFn;
+IOService *NVRMLegacyClient::copyAccel()
+{
+    static IOLock *volatile lock;
+    static IOService *kept;
+    if (!lock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&lock)) IOLockFree(l);
+        if (!lock) return nullptr;
+    }
+    IOLockLock(lock);
+    if (kept && kept->isInactive()) { kept->release(); kept = nullptr; }
+    if (!kept) if (OSDictionary *m = IOService::serviceMatching("NVAccel")) { kept = IOService::copyMatchingService(m); m->release(); }
+    if (!gSurfFn) gSurfFn = OSSymbol::withCStringNoCopy(NVACCEL_SS_FN);
+    IOService *accel = gSurfFn ? kept : nullptr;
+    if (accel) accel->retain();
+    IOLockUnlock(lock);
+    return accel;
+}
+
 // A surface's video memory for the caller's RM client, or the mark that it was just drawn into: NVAccel answers both.
 // Without fLock: NVAccel takes the accelerator family's lock, and its holders call back into this kext.
 IOReturn NVRMLegacyClient::surface(uint32_t cmd, struct NVRMSurfShareEsc *p)
@@ -1752,12 +1776,10 @@ IOReturn NVRMLegacyClient::surface(uint32_t cmd, struct NVRMSurfShareEsc *p)
         // that is slower than the plugin's own copy, so the mark is refused then.
         if (!fOwner->fCeUp) return kIOReturnSuccess;
     }
-    OSDictionary *m = IOService::serviceMatching("NVAccel");
-    IOService *accel = m ? IOService::copyMatchingService(m) : nullptr;
-    if (m) m->release();
-    const OSSymbol *fn = accel ? OSSymbol::withCStringNoCopy(NVACCEL_SS_FN) : nullptr;
-    if (fn) { accel->callPlatformFunction(fn, false, p, (void *)fTask, (void *)(uintptr_t)cmd, nullptr); fn->release(); }
-    if (accel) accel->release();
+    if (IOService *accel = copyAccel()) {
+        accel->callPlatformFunction(gSurfFn, false, p, (void *)fTask, (void *)(uintptr_t)cmd, nullptr);
+        accel->release();
+    }
     return kIOReturnSuccess;
 }
 
