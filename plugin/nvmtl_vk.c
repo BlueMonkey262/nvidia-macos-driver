@@ -9333,16 +9333,27 @@ int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t r
 // into every bind of a changed surface: Chromium with CPU raster binds a fresh tile surface per draw and its GPU
 // process spent its scroll frames in these waits. The copy now takes the async region
 // path: it has its own staging buffer, queue order and its SHADER_READ barrier put it before the draw that samples
-// the image, and the handle is finished before a readback, destroy or re-upload. Apps only: WindowServer's surfaces
-// keep the synchronous upload. NVMTL_ASYNC_SURFACE_UPLOAD=0 turns it off.
+// the image, and the handle is finished before a readback, destroy or re-upload. WindowServer waits, except behind
+// NVRMLegacy: an app that opens brings dozens of surfaces, and the desktop stood still for each round trip. A surface
+// whose VRAM other processes share is then marked current for them only once its copy is done (nvmtlSurfaceIn). NVMTL_ASYNC_SURFACE_UPLOAD=0 turns it off, =1 turns it on for every surface.
 static __thread int g_up_force_async;   // set by nvmtl_vk_image_write for one surface upload
+static __thread int g_up_ws;            // set by nvmtlSurfaceIn around one upload: 1 = no other process reads this image, 2 = others do
+static __thread uint64_t g_up_token;    // the ring slot the last such upload is on its way in, 0 = it is complete
+void nvmtl_vk_surface_upload_kind(int kind) { g_up_ws = kind; g_up_token = 0; }
+uint64_t nvmtl_vk_surface_upload_token(void) { return g_up_token; }
+static int image_pool_legacy_rm(void);
 static int nvmtl_async_surface_upload(void)
 {
-    static int on = -1;
+    static int on = -1, ws_on = -1;
+    if (on == 0 && g_up_ws) {
+        if (ws_on < 0) { const char *e = getenv("NVMTL_ASYNC_SURFACE_UPLOAD"); ws_on = !e && image_pool_legacy_rm(); }
+        return ws_on;
+    }
     if (on < 0) {
         const char *e = getenv("NVMTL_ASYNC_SURFACE_UPLOAD"), *me = getprogname();
         on = e ? e[0] == '1' : !(me && !strcmp(me, "WindowServer"));
         nvlog("vk: async surface upload %s (NVMTL_ASYNC_SURFACE_UPLOAD=%s)", on ? "ON" : "OFF", e ? e : "unset");
+        if (!on && g_up_ws) return nvmtl_async_surface_upload();
     }
     return on;
 }
@@ -9563,13 +9574,74 @@ static void nvmtl_asyncup_store(nvk_image *img, uint64_t token)
 }
 // Finish (fence-wait) and free a handle taken from an image. Called OUTSIDE the lock so one image's wait
 // never blocks uploads to another; a no-op on 0 (which is every call on the synchronous path).
+static void nvmtl_upring_finish(uint64_t token);
 static void nvmtl_asyncup_finish(uint64_t token)
 {
     if (!token) return;
+    if (token & 1) { nvmtl_upring_finish(token); return; }   // a surface upload's staging buffer from the ring below
     nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
     nvmtl_vk_submit_finish(&au->infl);
     nvmtl_vk_buffer_destroy(&au->stage);
     free(au);
+}
+/* Staging buffers of asynchronous surface uploads, used again as soon as their copy is done. A new buffer per upload was
+   the larger part of its cost: the CPU fills fresh memory at 1.4 GB/s here and memory it has used before at 7, so a 4K
+   video wallpaper took the window server 19 ms a plane. It also stayed with the texture until the next upload or the end.
+   An image's token names the slot and its use (odd, so never a pointer); one that is no longer current is a finished copy. */
+#define NVMTL_UPRING_N 8
+#define NVMTL_UPRING_BYTES (64u << 20)
+typedef struct { nvmtl_asyncup up; uint64_t use; int busy; } nvmtl_upslot;
+static nvmtl_upslot g_upring[NVMTL_UPRING_N]; static pthread_mutex_t g_upring_lock = PTHREAD_MUTEX_INITIALIZER;
+static void nvmtl_upring_finish(uint64_t token)
+{
+    nvmtl_upslot *s = &g_upring[(token >> 1) % NVMTL_UPRING_N];
+    pthread_mutex_lock(&g_upring_lock);
+    if (s->busy == 2 && s->use == token) { nvmtl_vk_submit_finish(&s->up.infl); s->busy = 0; }
+    pthread_mutex_unlock(&g_upring_lock);
+}
+// 1 while that upload has not reached the image yet.
+int nvmtl_vk_surface_upload_pending(uint64_t token)
+{
+    if (!(token & 1)) return 0;
+    nvmtl_upslot *s = &g_upring[(token >> 1) % NVMTL_UPRING_N];
+    pthread_mutex_lock(&g_upring_lock);
+    const int yes = s->busy == 2 && s->use == token && pvkWaitForFences(g_dev, 1, &s->up.infl.fence, VK_TRUE, 0) == VK_TIMEOUT;
+    pthread_mutex_unlock(&g_upring_lock);
+    return yes;
+}
+// A slot with at least this much room, held (busy 1) until nvmtl_upring_sent; NULL: none is free, the caller makes its own.
+static nvmtl_upslot *nvmtl_upring_get(size_t bytes)
+{
+    const size_t want = (bytes + (1u << 20) - 1) & ~(size_t)((1u << 20) - 1);
+    if (want > NVMTL_UPRING_BYTES / 2) return NULL;
+    nvmtl_upslot *best = NULL, *spare = NULL; size_t held = 0;
+    pthread_mutex_lock(&g_upring_lock);
+    for (int i = 0; i < NVMTL_UPRING_N; i++) {
+        nvmtl_upslot *s = &g_upring[i];
+        if (s->busy == 2 && pvkWaitForFences(g_dev, 1, &s->up.infl.fence, VK_TRUE, 0) == VK_SUCCESS) { nvmtl_vk_submit_finish(&s->up.infl); s->busy = 0; }
+        held += s->up.stage.size;
+        if (s->busy) continue;
+        if (s->up.stage.buf && s->up.stage.size >= bytes) { if (!best || s->up.stage.size < best->up.stage.size) best = s; }
+        else if (!spare || s->up.stage.size < spare->up.stage.size) spare = s;
+    }
+    if (!best && spare && held - spare->up.stage.size + want <= NVMTL_UPRING_BYTES) {
+        if (spare->up.stage.buf) nvmtl_vk_buffer_destroy(&spare->up.stage);
+        memset(&spare->up, 0, sizeof spare->up);
+        if (nvmtl_vk_buffer_create(want, 1, &spare->up.stage)) memset(&spare->up.stage, 0, sizeof spare->up.stage);
+        else best = spare;
+    }
+    if (best) best->busy = 1;
+    pthread_mutex_unlock(&g_upring_lock);
+    return best;
+}
+static uint64_t nvmtl_upring_sent(nvmtl_upslot *s, int ok)
+{
+    static uint64_t uses;
+    pthread_mutex_lock(&g_upring_lock);
+    s->use = (++uses * NVMTL_UPRING_N + (uint64_t)(s - g_upring)) << 1 | 1; s->busy = ok ? 2 : 0;
+    const uint64_t token = s->use;
+    pthread_mutex_unlock(&g_upring_lock);
+    return ok ? token : 0;
 }
 // Public guard for the consumers (readback, surface-out, migration, destroy): finish a pending upload first.
 void nvmtl_vk_image_upload_barrier(nvk_image *img) { nvmtl_asyncup_finish(nvmtl_asyncup_take(img)); }
@@ -9594,14 +9666,18 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     nvmtl_up_state upst = { img->up_token };
     uint64_t finish_first = 0;
     const nvmtl_up_submit mode = nvmtl_up_before_upload(&upst, nvmtl_async_tex_upload() || g_up_force_async, &finish_first);
-    nvmtl_asyncup *au = NULL;
+    nvmtl_asyncup *au = NULL; nvmtl_upslot *slot = NULL;
     nvk_buffer *stageb, stage_sync;
     nvk_cmdbuf local_cb, *c;
     if (mode == NVMTL_UP_SUBMIT_ASYNC) {
         // a prior async upload to THIS image must land before we overwrite the texture or its staging
         if (finish_first) nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
-        au = (nvmtl_asyncup *)calloc(1, sizeof *au);
-        if (!au || nvmtl_vk_buffer_create(bytes, 1, &au->stage)) { free(au); au = NULL; }   // fall back to sync
+        static int in_ws = -1; if (in_ws < 0) { const char *me = getprogname(); in_ws = me && !strcmp(me, "WindowServer"); }
+        const int must_land = in_ws && g_up_ws == 2;             // only a slot can tell when it is done; without one, wait
+        if (g_up_force_async && (slot = nvmtl_upring_get(bytes))) au = &slot->up;
+        else if (!must_land) au = (nvmtl_asyncup *)calloc(1, sizeof *au);
+        if (slot || must_land) ;
+        else if (!au || nvmtl_vk_buffer_create(bytes, 1, &au->stage)) { free(au); au = NULL; }   // fall back to sync
     }
     if (au) { stageb = &au->stage; c = &au->cb; }
     else {
@@ -9609,9 +9685,19 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
         stageb = &stage_sync; c = &local_cb;
     }
     uint8_t *dst = (uint8_t *)stageb->map;
-    for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
-    if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
-    img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+    if (g_up_force_async) for (uint32_t r = 0; r < rows; r++) nvmtl_copy_from_surface(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
+    else for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
+    if (nvmtl_vk_cmd_begin(q, c)) { if (slot) nvmtl_upring_sent(slot, 0); else if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
+    if (g_up_force_async && nvmtl_surfin_ordered_on()) {
+        // a surface's new contents wait for the frames still sampling the old ones (NVMTL_SURFIN_ORDERED). Not through img_to:
+        // that drops the wait when nothing earlier in this command buffer used the image, and those frames are in others.
+        VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            (VkImageLayout)img->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img,
+            { nvmtl_barrier_aspect(img), 0, img->mips ? img->mips : 1, 0, img->layers ? img->layers : 1 } };
+        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toDst);
+        img->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    }
+    else img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), level, img->mtl_type == 7 ? 0u : layer, 1 }, { (int32_t)x, (int32_t)y, img->mtl_type == 7 ? (int32_t)layer : 0 }, { w, h, 1 } };
     pvkCmdCopyBufferToImage(c->cb, (VkBuffer)stageb->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
@@ -9620,7 +9706,9 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     if (au) {
         // submit without waiting; queue order + the SHADER_READ barrier above order the copy before any later
         // draw that samples this image, and the handle is finished before a readback, destroy or re-upload.
-        if (nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async")) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
+        const int sent = nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async");
+        if (slot) { const uint64_t token = nvmtl_upring_sent(slot, !sent); if (sent) return -1; nvmtl_asyncup_store(img, token); g_up_token = token; return 0; }
+        if (sent) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
         nvmtl_asyncup_store(img, (uint64_t)(uintptr_t)au);
         return 0;
     }
