@@ -22,11 +22,11 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 
-enum { kRing = 16, kParticles = 1 << 22, kGlow = 6 };
+enum { kRing = 64, kEffects = 16, kParticles = 1 << 22, kGlow = 6 };
 static atomic_uint gShown, gDone, gUndated, gFailed, gMoves, gRingShown;
 static atomic_int gHeld = -1;             // the window the mouse has now; the ring leaves it alone
 static atomic_bool gStop;
-static int gWindows = kRing;                 // how many of them there are
+static int gWindows = 16;                    // how many of them there are, up to kRing; past 16 the effects repeat
 
 static NSString *const kShader = @"#include <metal_stdlib>\nusing namespace metal;\n"
     "struct V { float4 p [[position]]; float2 u; };\n"
@@ -284,10 +284,10 @@ int main(int argc, char **argv)
 
         const CGFloat scale = screen.backingScaleFactor;
         Pane *middle = pane(NSMakeRect(size.width * 0.29, size.height * 0.27, size.width * 0.42, size.height * 0.46), @"Plasma", -1, scale);
-        static const char *const names[kRing] = { "Tunnel", "Stars", "Drops", "Waves", "Tiles", "Ripples", "Julia",
+        static const char *const names[kEffects] = { "Tunnel", "Stars", "Drops", "Waves", "Tiles", "Ripples", "Julia",
                                                   "Beads", "Torus", "Fire", "Cells", "Signs", "Mandelbrot", "Levels", "Crystal", "Spiral" };
         NSMutableArray<Pane *> *panes = [NSMutableArray new];
-        for (int i = 0; i < gWindows; i++) [panes addObject:pane(NSMakeRect(size.width / 2, size.height / 2, 240, 160), @(names[i]), i, scale)];
+        for (int i = 0; i < gWindows; i++) [panes addObject:pane(NSMakeRect(size.width / 2, size.height / 2, 240, 160), @(names[i % kEffects]), i % kEffects, scale)];
         Ring *ring = [Ring new]; ring->panes = panes; ring->middle = middle->window; ring->screen = size; ring->start = CACurrentMediaTime();
         [[screen displayLinkWithTarget:ring selector:@selector(tick:)] addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
         [app activateIgnoringOtherApps:YES];
