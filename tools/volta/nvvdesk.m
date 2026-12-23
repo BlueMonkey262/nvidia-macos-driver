@@ -256,6 +256,7 @@ int main(int argc, char **argv)
             else minimum = atof(argv[i]);
         }
         if (gWindows < 1 || gWindows > kRing) { fprintf(stderr, "1 to %d windows\n", kRing); return 2; }
+        if (!byProgram && !CGPreflightPostEventAccess()) { byProgram = true; printf("this program may not post mouse events (over ssh it never may): the windows only circle\n"); }
         if (seconds < 10) { fprintf(stderr, "at least 10 seconds\n"); return 2; }
         NSApplication *app = [NSApplication sharedApplication]; app.activationPolicy = NSApplicationActivationPolicyRegular;
         NSScreen *screen = NSScreen.screens.firstObject;

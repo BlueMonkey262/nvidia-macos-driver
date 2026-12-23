@@ -2106,6 +2106,7 @@ static IOReturn nvAccelGpuVaCall(NVAccel *owner, const char *fn, struct NVRMGpuV
 
 #define NVRM_SS_KERNEL_ABI 1
 #include "../nvrm_surfshare_abi.h"
+#include "../nvrm_app_surf.h"
 extern "C" {
 void *_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(void *root, unsigned int id, task_t task);
 void *_ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej(void *accel, void *surface, unsigned int plane);
@@ -2246,8 +2247,36 @@ static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
     if (p->surfaceID) nvSurfMark(p->surfaceID, (p->plane & 1u) != 0);
     return 0;
 }
+// nvrm_app_surf.h. A program changes the entry of a surface only when it holds that surface.
+static struct nvas_table gAppSurf;
+static IOSimpleLock *gAppSurfLock;
+static unsigned nvAppSurf(const struct NVRMSurfShareEsc *p, task_t task)
+{
+    if (!gAppSurfLock) { IOSimpleLock *l = IOSimpleLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gAppSurfLock)) IOSimpleLockFree(l); }
+    if (!gAppSurfLock) return NVRM_SS_OFF;
+    if (p->surfaceID && (p->plane >> 28 & 3u) != NVAS_QUERY) {
+        void *s = task && gNVSVRoot ? _ZN13IOSurfaceRoot13lookupSurfaceEjP4task(gNVSVRoot, p->surfaceID, task) : nullptr;
+        if (!s) return NVRM_SS_NO_SURFACE;
+        ((OSObject *)s)->release();
+    }
+    uint64_t now; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+    const int pid = proc_selfpid();
+    IOSimpleLockLock(gAppSurfLock);
+    const unsigned a = nvas_do(&gAppSurf, p->surfaceID, p->plane, pid, now);
+    IOSimpleLockUnlock(gAppSurfLock);
+    return a;
+}
 static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task_t task, unsigned cmd)
 {
+    if (p->version == NVRM_SURFSHARE_VERSION && cmd == NVRM_ESC_SURF_DIRTY && nvas_is_request(p->plane)) {
+        p->hSrcClient = p->hSrcMemory = 0;
+        if (!gNVSVRoot) {
+            OSDictionary *m = IOService::serviceMatching("IOSurfaceRoot");
+            if (m) { gNVSVRoot = IOService::waitForMatchingService(m, 5ULL * 1000 * 1000 * 1000); m->release(); }
+        }
+        p->status = nvAppSurf(p, task);
+        return kIOReturnSuccess;
+    }
     if (p->version == NVRM_SURFSHARE_VERSION && cmd == NVRM_ESC_SURF_DIRTY && (p->plane & NVRM_SS_PLANE_GPU_MARK)) {
         p->hSrcClient = p->hSrcMemory = 0;
         p->status = nvSurfGpuEscape(p);
