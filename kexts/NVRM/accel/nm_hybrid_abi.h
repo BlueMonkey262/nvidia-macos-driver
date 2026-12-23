@@ -18,6 +18,7 @@
 #pragma once
 
 #define NMH_FN_IMPORT      "nmHybridImport"
+#define NMH_FN_POINTER "nmHybridPointer"   /* NMGopFB: p1 set before a picture is copied to its screen, null after it, on one thread */
 #define NMH_ABI_VERSION    3u
 
 #define NMH_OP_QUERY 1u

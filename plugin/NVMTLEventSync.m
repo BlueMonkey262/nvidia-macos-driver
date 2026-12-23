@@ -447,6 +447,25 @@ static int nvmtl_skip_empty_on(void) {
     }
     [self nvmtlSealPartWithSignal:event value:value restart:YES];
 }
+// WindowServer's own threads run at 79; a dispatch queue's thread has a quality-of-service class there and runs at 46 at
+// best, level with the programs. When a starting app filled every core, WindowServer waited at 79 for a thread of ours that
+// waited at 46. So its queues get threads that take over its main thread's scheduling, as SkyLight's own queues do (a new
+// thread without that starts at 31). nil: another process, or the call is missing.
+static dispatch_queue_t nvmtl_ws_root_queue(void) {
+    static dispatch_once_t once; static dispatch_queue_t root;
+    dispatch_once(&once, ^{
+        if (!getprogname() || strcmp(getprogname(), "WindowServer") || getenv("NVMTL_WS_QOS_THREADS")) return;
+        dispatch_queue_t (*make)(const char *, unsigned long, const pthread_attr_t *, dispatch_block_t) = dlsym(RTLD_DEFAULT, "dispatch_pthread_root_queue_create");
+        int policy = 0; struct sched_param like;
+        pthread_t (*mainThread)(void) = dlsym(RTLD_DEFAULT, "pthread_main_thread_np");
+        if (make && mainThread && !pthread_getschedparam(mainThread(), &policy, &like)) root = make("nvmtl.windowserver", 0, NULL, ^{
+            const int rc = pthread_setschedparam(pthread_self(), policy, &like);
+            if (rc) nvlog("WindowServer's queues: scheduling %d/%d refused (%d)", policy, like.sched_priority, rc);
+        });
+        nvlog("WindowServer's queues: %s (%d/%d)", root ? "threads at its own priority" : "ordinary threads", policy, root ? like.sched_priority : 0);
+    });
+    return root;
+}
 - (void)nvmtlDispatchHandlers:(NSArray *)handlers scheduled:(BOOL)scheduled {
     if (!handlers.count) return;
     dispatch_queue_t order;
@@ -454,7 +473,7 @@ static int nvmtl_skip_empty_on(void) {
     // the class, not the queue: apps may hold @synchronized(queue) while they wait for this command buffer
     @synchronized ([NVMTLCommandQueue class]) {
         if (!_queue->_callbackOrderQueue)
-            _queue->_callbackOrderQueue = dispatch_queue_create("com.nvmtl.command-callbacks", DISPATCH_QUEUE_SERIAL);
+            _queue->_callbackOrderQueue = dispatch_queue_create_with_target("com.nvmtl.command-callbacks", DISPATCH_QUEUE_SERIAL, nvmtl_ws_root_queue());
         order = _queue->_callbackOrderQueue;
         target = _queue->_completionQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     }
@@ -895,7 +914,8 @@ static void nvmtl_pump_buffers(void) {
     if (async) dispatch_once(&once, ^{
         dispatch_queue_attr_t how = DISPATCH_QUEUE_SERIAL;
         if (getprogname() && !strcmp(getprogname(), "WindowServer")) how = dispatch_queue_attr_make_with_qos_class(how, QOS_CLASS_USER_INTERACTIVE, 0);
-        worker = dispatch_queue_create("nvmtl.execution", how);
+        worker = nvmtl_ws_root_queue() ? dispatch_queue_create_with_target("nvmtl.execution", DISPATCH_QUEUE_SERIAL, nvmtl_ws_root_queue())
+                                       : dispatch_queue_create("nvmtl.execution", how);
     });
     if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }
     @synchronized ([NVMTLCommandBuffer class]) {

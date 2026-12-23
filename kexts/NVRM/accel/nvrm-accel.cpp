@@ -1569,6 +1569,7 @@ static struct nmh_shadow *nvAccelHybridShadow(unsigned head, unsigned w, unsigne
 static void nvAccelHybridHome(IOService *fb, unsigned head);
 static void nvAccelIopHome(IOService *fb, unsigned head);
 static int gIopCopyAsync = 1;
+static int gIopCopyPrio = -4;           // see nvAccelCopyRun
 static SInt64 gCntIopFrames, gCntCopyLate, gCntCopyRedrawn;
 static bool nvAccelCopyQueue(IOService *fb, unsigned head, IOSurface *s);
 static void nvAccelCopyDrain(unsigned head);
@@ -1920,6 +1921,7 @@ NVACCEL_CNT(nvaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited h
 NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfWaitMaxUs, 0, "longest swap wait for a composite, us");
 static SInt64 gCntIopAsync, gCntIopAsyncRefused, gCntIopAsyncDrop;
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_prio, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyPrio, 0, "priority of that helper thread, relative to the kernel's own (81); an ordinary program's is -50");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_async, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyAsync, 0, "1 = a virtual machine's screen gets its copy from a helper thread, WindowServer does not wait for it; 0 = copied inside the swap");
 NVACCEL_CNT(nvaccel_iop_frames,       gCntIopFrames,   "frames WindowServer handed over, shown or not");
 NVACCEL_CNT(nvaccel_iop_copy_late,    gCntCopyLate,    "frames the helper thread never copied because a newer one was there");
@@ -1967,7 +1969,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_refused);
     sysctl_register_oid(&sysctl__debug_nvaccel_crc_head);       sysctl_register_oid(&sysctl__debug_nvaccel_crc);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_hit);   sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_miss);
-    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_async); sysctl_register_oid(&sysctl__debug_nvaccel_iop_frames);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_prio); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_async); sysctl_register_oid(&sysctl__debug_nvaccel_iop_frames);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_late); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_redrawn);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_flips);
     { extern struct sysctl_oid sysctl__debug_nvaccel_svdiag; sysctl_register_oid(&sysctl__debug_nvaccel_svdiag); }
@@ -2851,7 +2853,13 @@ static bool nvAccelHybridPresent(IOService *fb, unsigned head, const volatile un
     nvAccelHybridHome(fb, head);
     struct nmh_stats st;
     const uint64_t t0 = mach_absolute_time();
-    if (nmh_present(sh, src, w, h, pitch, from10 ? 1 : 0, d, dpitch, &st)) return false;
+    // a virtual machine's screen lays its own pointer over the picture: taken off for the copy, and nothing else draws meanwhile
+    static const OSSymbol *ptr;
+    if (!ptr) ptr = OSSymbol::withCStringNoCopy(NMH_FN_POINTER);
+    const bool held = ptr && fb->metaCast("NMGopFB") && fb->callPlatformFunction(ptr, false, (void *)1, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+    const int refused = nmh_present(sh, src, w, h, pitch, from10 ? 1 : 0, d, dpitch, &st);
+    if (held) fb->callPlatformFunction(ptr, false, nullptr, nullptr, nullptr, nullptr);
+    if (refused) return false;
     nvAccelPace(t0, mach_absolute_time());
     const SInt64 nf = OSAddAtomic64(1, &gCntHyFrames);
     OSAddAtomic64(st.words, &gCntHyWords);
@@ -2881,7 +2889,7 @@ static bool nvAccelIopVaried(const volatile unsigned int *src, unsigned w, unsig
 // P100 gave 23 frames a second, and 59 without the copy. The swap now only leaves the newest frame here. The helper
 // thread copies it without that lock, through memory of its own; when it falls behind, this screen skips a frame and
 // WindowServer (and whatever records or streams its frames) does not.
-struct NVCopyHead { IOSurface *next; IOService *fb; bool busy; struct thread_call *call; IOBufferMemoryDescriptor *buf; unsigned long long *pages; unsigned long long pageCount; };
+struct NVCopyHead { IOSurface *next; IOService *fb; bool busy, started; IOBufferMemoryDescriptor *buf; unsigned long long *pages; unsigned long long pageCount; };
 static NVCopyHead gCopy[kNvMaxFB];
 static IOLock *gCopyLock;
 
@@ -2965,24 +2973,41 @@ static void nvAccelCopyShow(NVCopyHead *c, unsigned head, IOSurface *s)
     if (md) md->complete(kIODirectionOut);
 }
 
-static void nvAccelCopyRun(void *p0, void *)
+// The thread's place among the others, relative to the kernel's own (81): -4 is just below WindowServer (79) and above every
+// program. As an ordinary program's thread it waited for a core whenever an app started, and the screen stood still although
+// WindowServer had its frames ready: opening System Settings stopped it for 850 of 6000 ms, and WindowServer for 250.
+extern "C" kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy, mach_msg_type_number_t count);
+static void nvAccelCopyRun(void *p0, wait_result_t)
 {
     NVCopyHead *c = (NVCopyHead *)p0;
+    int prio = 0;
     for (;;) {
+        if (prio != gIopCopyPrio) {
+            prio = gIopCopyPrio;
+            thread_precedence_policy_data_t want = { prio };
+            const kern_return_t kr = thread_policy_set(current_thread(), THREAD_PRECEDENCE_POLICY, (thread_policy_t)&want, THREAD_PRECEDENCE_POLICY_COUNT);
+            if (kr != KERN_SUCCESS) ALOG("iop: the helper thread's priority was refused (%d)", kr);
+        }
         IOLockLock(gCopyLock);
-        IOSurface *s = c->next; c->next = nullptr;
-        if (!s) { c->busy = false; IOLockWakeup(gCopyLock, (event_t)c, false); }
+        while (!c->next) {
+            c->busy = false; IOLockWakeup(gCopyLock, (event_t)c, false);
+            IOLockSleep(gCopyLock, (event_t)&c->next, THREAD_UNINT);
+        }
+        IOSurface *s = c->next; c->next = nullptr; c->busy = true;
         IOLockUnlock(gCopyLock);
-        if (!s) return;
         nvAccelCopyShow(c, (unsigned)(c - gCopy), s);
         ((OSObject *)s)->release();
     }
 }
 
-// At the priority of ordinary programs: the plain allocator's threads run above WindowServer and everything it serves.
-static struct thread_call *nvAccelCopyCall(NVCopyHead *c)
+// The swaps of one head come one at a time, so this runs once.
+static bool nvAccelCopyStart(NVCopyHead *c)
 {
-    return thread_call_allocate_with_options(nvAccelCopyRun, c, THREAD_CALL_PRIORITY_USER, (thread_call_options_t)0);
+    if (c->started) return true;
+    thread_t t = THREAD_NULL;
+    if (kernel_thread_start(nvAccelCopyRun, c, &t) != KERN_SUCCESS) return false;
+    thread_deallocate(t);
+    return c->started = true;
 }
 
 // Leaves a frame to the helper thread. False: the caller copies it itself.
@@ -2996,7 +3021,7 @@ static bool nvAccelCopyQueue(IOService *fb, unsigned head, IOSurface *s)
     if (!gCopyLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gCopyLock)) IOLockFree(l); }
     NVCopyHead *c = &gCopy[head];
     if (!gCopyLock) return false;
-    if (!c->call && !(c->call = nvAccelCopyCall(c))) return false;
+    if (!nvAccelCopyStart(c)) return false;
     if (c->fb != fb) {                                      // the framebuffer is kept: the helper may still use it when it goes away
         nvAccelCopyDrain(head);
         fb->retain();
@@ -3006,10 +3031,10 @@ static bool nvAccelCopyQueue(IOService *fb, unsigned head, IOSurface *s)
     ((OSObject *)s)->retain();
     IOLockLock(gCopyLock);
     IOSurface *old = c->next; c->next = s;
-    const bool start = !c->busy; c->busy = true;
+    c->busy = true;
+    IOLockWakeup(gCopyLock, (event_t)&c->next, true);
     IOLockUnlock(gCopyLock);
     if (old) { OSAddAtomic64(1, &gCntCopyLate); ((OSObject *)old)->release(); }
-    if (start) thread_call_enter(c->call);
     return true;
 }
 
