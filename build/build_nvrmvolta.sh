@@ -50,6 +50,11 @@ xcrun clang -arch x86_64 -mkernel -mmacosx-version-min=15.0 -c "$IMG/nvv_tables.
 xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -nostdlib -Xlinker -kext -lkmodc++ -lkmod -lcc_kext "${OBJS[@]}" "$OUT/nvv_tables.o" \
   -o "$OUT/NVRM.kext/Contents/MacOS/NVRM" 2>"$OUT/link.err" || { echo "STOP: link failed"; grep -v "built for newer" "$OUT/link.err" | head -40; exit 1; }
 cp "$SRC/NVRM/Info.plist" "$OUT/NVRM.kext/Contents/Info.plist"
+# a card without outputs (PCI class 3D controller) gets no screen: see NVRMNoScreen
+K=":IOKitPersonalities:NVRMNoScreen"; PL="$OUT/NVRM.kext/Contents/Info.plist"
+for e in "$K dict" "$K:CFBundleIdentifier string com.nullmoth.NVRM" "$K:IOClass string NVRMNoScreen" "$K:IOMatchCategory string IOFramebuffer" \
+  "$K:IOPCIClassMatch string 0x03020000&0xffff0000" "$K:IOPCIPrimaryMatch string 0x000010de&0x0000ffff" "$K:IOProbeScore integer 60000" \
+  "$K:IOProviderClass string IOPCIDevice"; do /usr/libexec/PlistBuddy -c "Add $e" "$PL" || exit 1; done; plutil -lint -s "$PL" || exit 1
 xcrun nm -u "$OUT/NVRM.kext/Contents/MacOS/NVRM" > "$OUT/imports.txt"; xcrun nm "$OUT/NVRM.kext/Contents/MacOS/NVRM" > "$OUT/symbols.txt"
 xcrun strip -S "$OUT/NVRM.kext/Contents/MacOS/NVRM"
 echo "NVRM (Volta) $(shasum -a 256 "$OUT/NVRM.kext/Contents/MacOS/NVRM" | cut -c1-16) $(stat -f %z "$OUT/NVRM.kext/Contents/MacOS/NVRM") B, $(cat "$OUT"/*.o.err | grep -c ': warning:') warnings"

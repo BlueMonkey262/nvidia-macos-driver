@@ -1,0 +1,26 @@
+diff -ru a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+@@ -629,7 +629,7 @@
+    	.has_alloc_tiled = true,
+    	/* 26.3: upstream gates ALL compression on this (nvk_image_can_compress); nvk-compress proved RM's
+    	 * compressed kinds on GB206 (kind 0x8, COMPR_REQUIRED, PREFER_ZBC), so the NVRM backend has it. */
+-   	.has_compression = !nvrm_xnu_is_legacy(),   /* compressed kinds are proven on the 610 RM only */
++   	.has_compression = pdev->base.dev_info.cls_eng3d >= 0xC597 /* TURING_A */,   /* compressed kinds are proven on the 610 RM only */
+    };
+ 
+    pdev->channelClass = nvkmd_nvrm_pdev_find_supported_class(pdev, ARRAY_SIZE(sChannelClasses), sChannelClasses);
+diff -ru a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+@@ -68,8 +68,8 @@
+ 		if (size_B >= (16ull << 20))
+ 			params.flags |= NVOS32_ALLOC_FLAGS_LAZY;
+ 	}
+-	if (nvrm_xnu_is_legacy()) {
+-		/* Kepler to Pascal number their page kinds differently (gp100 dev_mmu.h; nil's nvc0_choose_pte_kind). The RM
++	if (pdev->base.dev_info.cls_eng3d < 0xC597 /* TURING_A */) {
++		/* Kepler to Volta number their page kinds differently (gp100 dev_mmu.h; nil's nvc0_choose_pte_kind). The RM
+ 		 * derives them from these attributes, and the check below sees that it gave the one asked for. */
+ 		static const struct { uint8_t kind; NvU32 type, attr; } kinds[] = {
+ 			{ 0xfe, NVOS32_TYPE_IMAGE, 0 },   /* GENERIC_16BX2: every tiled colour image */

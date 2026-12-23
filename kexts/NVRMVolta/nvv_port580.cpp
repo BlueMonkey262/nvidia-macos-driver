@@ -12,6 +12,14 @@
 #include <kern/clock.h>
 #include <libkern/version.h>
 
+// macOS puts its plain screen driver (IONDRVFramebuffer) on every display-class PCI device it has nothing better for, a 3D controller without
+// a single output too. NVAccel's display machine then takes that screen for one of the card's, and the window server's first open of the real
+// screen panics in IOFramebuffer::getAttributeExt on the one nobody opened. This takes the place instead and does nothing with it;
+// NVRMAGDC knows by it that the card has no outputs.
+class NVRMNoScreen : public IOService { OSDeclareDefaultStructors(NVRMNoScreen)
+public: bool start(IOService *p) APPLE_KEXT_OVERRIDE { if (!IOService::start(p)) return false; registerService(); return true; } };
+OSDefineMetaClassAndStructors(NVRMNoScreen, IOService)
+
 extern "C" nv_file_private_t *nv_xnu_lookup_fd(NvS32 fd, void **priv, NvBool *isCtl);
 extern "C" void nv_xnu_put_client(void *priv);
 extern "C" void nv_xnu_note_map_len(NvU64 bytes);

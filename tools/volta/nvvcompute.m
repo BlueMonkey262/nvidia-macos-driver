@@ -1,9 +1,12 @@
 // nvvcompute: is Metal compute on the card right, and how fast does it really run?
 //   nvvcompute clock             the shader clock, worked out from how long a fixed piece of work takes
 //   nvvcompute soak MINUTES      compute with exactly known results for that long, all of it checked; a line every 10 s
-// The clock: one SIMD group runs a chain of multiply-adds in which each needs the result of the one before. Volta (like Turing and later)
-// starts such a step every 4 clocks, whatever else the card can do in parallel, so clock = 4 * steps / time. Nothing the driver says about
-// clocks goes into it. A second chain twice as long must take twice as long; the difference of the two takes start-up costs out.
+// The clock is worked out in two ways, and nothing the driver says about clocks goes into either.
+//   chain: one SIMD group runs multiply-adds in which each needs the result of the one before. Our shader compiler (NAK, sm70.rs, instr_latency)
+//          puts a fixed wait of 6 clocks into every such step on Volta, and the card waits exactly that long: clock = 6 * steps / time. A second
+//          chain twice as long must take twice as long; the difference of the two takes start-up costs out.
+//   floor: the whole card runs multiply-adds that do not wait for each other. A V100 has 5120 units for them and each finishes at most one per
+//          clock, so the clock cannot be lower than multiply-adds / time / 5120. This one needs no knowledge of the compiler.
 // Ends with 0 only when every result was right and no command buffer failed.
 // build: clang -arch x86_64 -O2 -fobjc-arc -framework Foundation -framework Metal -framework CoreGraphics nvvcompute.m -o nvvcompute
 #import <Foundation/Foundation.h>
@@ -21,6 +24,15 @@ kernel void chain(device float *out [[buffer(0)]], constant uint &loops [[buffer
     float x = float(i), a = k.x, b = k.y;
     for (uint n = 0; n < loops; n++) { S64(x) S64(x) S64(x) S64(x) }
     out[i] = x;
+}
+#define V4  p = fma(p, a, b); q = fma(q, a, b); r = fma(r, a, b); s = fma(s, a, b);
+#define V16 V4 V4 V4 V4
+#define V64 V16 V16 V16 V16
+kernel void peak(device float *out [[buffer(0)]], constant uint &loops [[buffer(1)]], constant float2 &k [[buffer(2)]], uint i [[thread_position_in_grid]])
+{
+    float4 p = float4(i, i + 1, i + 2, i + 3), q = p + 4, r = p + 8, s = p + 12; const float a = k.x, b = k.y;
+    for (uint n = 0; n < loops; n++) { V64 }
+    p += q + r + s; if (p.x + p.y + p.z + p.w == 12345.678f) out[i & 255] = 1;
 }
 inline uint mix1(uint x) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x * 2654435761u + 0x9e3779b9u; }
 kernel void hash(device uint *out [[buffer(0)]], constant uint2 &p [[buffer(1)]], uint i [[thread_position_in_grid]])
@@ -61,11 +73,22 @@ static double chainRun(id<MTLComputePipelineState> p, id<MTLBuffer> out, uint32_
     [c dispatchThreads:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; [c endEncoding];
     return finish(cb);
 }
+static int up(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
 static double clockMHz(id<MTLComputePipelineState> p, id<MTLBuffer> out)
 {
     const uint32_t n = 100000;                       // 25.6 million steps, about 75 ms
     const double one = chainRun(p, out, n), two = chainRun(p, out, 2 * n);
-    return two > one ? 4.0 * 256.0 * n / (two - one) / 1e6 : 0;
+    return two > one ? 6.0 * 256.0 * n / (two - one) / 1e6 : 0;
+}
+// 5120 units, 16 threads for each, 256 multiply-adds a loop (16 times V4, which is four steps of four floats)
+static double floorMHz(id<MTLComputePipelineState> p, id<MTLBuffer> out)
+{
+    const uint32_t loops = 20000, threads = 5120 * 16; const float k[2] = { 0.999f, 0.5f };
+    id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+    [c setComputePipelineState:p]; [c setBuffer:out offset:0 atIndex:0]; [c setBytes:&loops length:4 atIndex:1]; [c setBytes:k length:8 atIndex:2];
+    [c dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; [c endEncoding];
+    const double t = finish(cb);
+    return t > 0 ? 256.0 * loops * threads / t / 5120 / 1e6 : 0;
 }
 static uint32_t mix1(uint32_t x) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x * 2654435761u + 0x9e3779b9u; }
 
@@ -81,9 +104,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLComputePipelineState> chain = kernelNamed(@"chain");
     id<MTLBuffer> small = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
     if (!soak) {
-        double best = 0;
-        for (int i = 0; i < 12; i++) { const double m = clockMHz(chain, small); if (m > best) best = m; printf("clock_mhz %.0f\n", m); }
-        printf("best %.0f\nfailed %lu\n", best, failed);
+        // the median: while the card is still speeding up, the longer chain runs faster than the shorter one and the difference is too small
+        id<MTLComputePipelineState> peak = kernelNamed(@"peak"); double chainOf[11], floorOf[11];
+        for (int i = 0; i < 11; i++) { chainOf[i] = clockMHz(chain, small); floorOf[i] = floorMHz(peak, small); printf("chain_mhz %.0f  floor_mhz %.0f\n", chainOf[i], floorOf[i]); }
+        qsort(chainOf, 11, sizeof(double), up); qsort(floorOf, 11, sizeof(double), up); const double best = floorOf[5];
+        printf("chain %.0f\nfloor %.0f\nfailed %lu\n", chainOf[5], floorOf[5], failed);
         return failed || best <= 0;
     }
     id<MTLComputePipelineState> hash = kernelNamed(@"hash"), mat = kernelNamed(@"matmul"), fill = kernelNamed(@"fill"), check = kernelNamed(@"check");
