@@ -2533,6 +2533,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         }
         if (fDirtyGen != gen && mayUnwire) {   // drawn again while we copied: once more, holding the lock
             OSAddAtomic64(1, &gCntPoCopyAgain);
+            nvSurfWaitReady(_ZNK9IOSurface12getSurfaceIDEv(surf));   // that drawing may still run: the copy would hold half of it
             ok = staged = false; st = NVRM_SS_OFF;
             goto again;
         }

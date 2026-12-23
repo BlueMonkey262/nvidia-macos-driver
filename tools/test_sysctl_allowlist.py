@@ -78,7 +78,7 @@ arm("every shipped sysctl is reviewed: none user-writable, writable ones listed,
 def unregistered(src):
     made = set(re.findall(r"(?:SYSCTL_[A-Z]+\(_debug, OID_AUTO, |NVACCEL_CNT\()(\w+)", src)) - {"nm"}   # nm: NVACCEL_CNT's own definition
     return sorted(made - set(re.findall(r"sysctl_register_oid\(&sysctl__debug_(\w+)\)", src)))
-accel = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../kexts/NVRM/accel/nvrm-accel.cpp")).read()
+accel = (pathlib.Path(__file__).resolve().parent.parent / "kexts/NVRM/accel/nvrm-accel.cpp").read_text()
 arm("every sysctl NVAccel declares is registered too, or it does not exist on the running system", not unregistered(accel), ", ".join(unregistered(accel)))
 arm("one that is only declared is caught", unregistered('SYSCTL_INT(_debug, OID_AUTO, nvaccel_x, CTLFLAG_RD, &x, 0, "");') == ["nvaccel_x"])
 # the check itself fires (negative controls on synthetic sources)
