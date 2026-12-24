@@ -47,6 +47,10 @@ static bool nvrm_kernel_supported(void) { return version_major == 24 || version_
 #include "nvrm_gpuva_abi.h"
 #define NVRM_SS_KERNEL_ABI 1
 #include "nvrm_surfshare_abi.h"
+#ifdef NVV_CORE580
+#include "nvrm_vram_abi.h"
+extern "C" { void nvv_side_init(NvU32 gpuId, NvU64 bar1); void *nvv_side_device(void); int nvv_vram_alloc(struct NVRMVramRequest *); int nvv_vram_free(struct NVRMVramRequest *); }
+#endif
 extern "C" int nvrm_surfshare_rm(struct NVRMSurfShareRm *);
 extern "C" int nvrm_surfshare_pageoff(struct NVRMSurfPageoff *, void *nv);
 extern "C" task_t current_task(void);
@@ -758,6 +762,12 @@ IOService *NVRM::probe(IOService *provider, SInt32 *score)
     const NvU16 vendor   = pci->configRead16(0x00), device   = pci->configRead16(0x02);
     const NvU16 ssVendor = pci->configRead16(0x2C), ssDevice = pci->configRead16(0x2E);
     LOG("probe %04x:%04x class %02x.%02x subsystem %04x:%04x", vendor, device, cls, subclass, ssVendor, ssDevice);
+#ifdef NVV_CORE580
+    // The core is not in the kernel yet (nvv_loader.cpp reads it when a card starts), so the ids decide here: GV100 is 1d80-1dff.
+    if (vendor != 0x10de || (device & 0xff80) != 0x1d80 || cls != 0x03) { nvrmNoteProbe(provider, "refused: not a Volta card"); return NULL; }
+    nvrmNoteProbe(provider, "accepted");
+    return res;
+#endif
     if (!rm_is_supported_pci_device(cls, subclass, vendor, device, ssVendor, ssDevice, NV_TRUE)) {
         LOG("rm_is_supported_pci_device says NO — not claiming %04x:%04x", vendor, device);
         nvrmNoteProbe(provider, "refused: NVIDIA's RM does not support this device");
@@ -810,6 +820,13 @@ bool NVRM::startGPU(IOService *provider)
         return false;
     }
     if (!nvrm_kernel_supported()) return false;
+#ifdef NVV_CORE580
+    if (const int core = nvv_core_load()) {
+        nvrmNoteProbe(provider, "no start: the driver core could not be loaded (see NVRM-volta in the kernel log)");
+        LOG("the driver core did not load (0x%x): the card stays untouched", core);
+        return false;
+    }
+#endif
     nvrmNoteProbe(provider, "start began (a start that stops here failed before claiming the card)");
     nvrm_guard_count_start();
     if (!super::start(provider)) return false;
@@ -862,7 +879,11 @@ bool NVRM::startGPU(IOService *provider)
         const UInt16 cmd0 = fPCI->configRead16(0x04);
         if (cmd0 & 0x4) { fPCI->configWrite16(0x04, (UInt16)(cmd0 & ~0x4u)); LOG("bus mastering was on from firmware (command 0x%04x): off until the RM starts the card", cmd0); }
     }
+#ifdef NVV_CORE580
+    const bool bar1Placed = true;    // a V100 is never the boot screen: its windows stay where the firmware put them
+#else
     const bool bar1Placed = placeLargeBar1();
+#endif
     fBar1Placed = bar1Placed;
     readBARs();
     publishBarFacts();
@@ -1850,6 +1871,7 @@ void NVRM::publishGpuProfile()
     }
     const char *gen = "unknown", *pfx = "";
     switch (arch) {
+        case 0x140: gen = "Volta"; pfx = "GV"; break;
         case 0x160: gen = (impl == 7 || impl == 8) ? "Turing GTX 16" : "Turing"; pfx = "TU"; break;
         case 0x170: gen = "Ampere"; pfx = "GA"; break;
         case 0x180: gen = "Hopper"; pfx = "GH"; break;
@@ -2025,6 +2047,9 @@ IOReturn NVRM::go(uint32_t pass)
             // dead fails the GPU at the first timeout instead of the third (see nvrmGspTimeoutFatal). A live heartbeat keeps
             // the RM's own count. Set before nvregdwords so RmGspTimeoutClassification=0 there still wins.
             rm_write_registry_dword(NULL, NULL, "RmGspTimeoutClassification", 1);
+#ifdef NVV_CORE580
+            rm_write_registry_dword(NULL, NULL, "RMDebugRusdPolling", 2);   // the shared status block (class 0xde) is off for Volta otherwise
+#endif
             {   // NVIDIA's registry options, as NVreg_RegistryDwords: nvregdwords=Key=Value;Key2=Value2
                 static char regdw[256];
                 if (PE_parse_boot_argn("nvregdwords", regdw, sizeof regdw) && regdw[0]) {
@@ -2091,6 +2116,11 @@ IOReturn NVRM::go(uint32_t pass)
         fPassDone = 2;
         enableAspmL1();
         rtd3Arm();
+#ifdef NVV_CORE580
+        nvrm_guard_display_up("the card runs; it has no display output that could be lit");
+        nvv_side_init(nv->gpu_id, nv->fb->size);
+        setProperty("nvrm-vram-source", kOSBooleanTrue);     // NVAccel asks this service for video memory
+#endif
         {
             NvU32 ramKb = 0, totalKb = 0, qst = 0;
             if (nvrm_query_vram_kb(nv->gpu_id, &ramKb, &totalKb, &qst) && ramKb) {
@@ -2694,6 +2724,19 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
                          || fn->isEqualTo(NVRM_SS_FN_RM) || fn->isEqualTo(NVRM_SS_FN_PAGEOFF);
         NvXnuPmUse pmUse(rmCall);
         struct NVRMGpuVaRequest *g = (struct NVRMGpuVaRequest *)p1;
+#ifdef NVV_CORE580
+        // no display engine, so no framebuffer kext that hands out video memory: this does (kexts/NVRMVolta/nvv_kernside.cpp)
+        if (fn->isEqualTo(NVRM_VRAM_FN_ALLOC) || fn->isEqualTo(NVRM_VRAM_FN_FREE) || fn->isEqualTo(NVRM_GPUVA_FN_HANDLES)) {
+            NvXnuPmUse use(true);
+            if (fPassDone < 2) return kIOReturnNotReady;
+            if (fn->isEqualTo(NVRM_VRAM_FN_ALLOC)) return nvv_vram_alloc((struct NVRMVramRequest *)p1) ? kIOReturnNoMemory : kIOReturnSuccess;
+            if (fn->isEqualTo(NVRM_VRAM_FN_FREE)) return nvv_vram_free((struct NVRMVramRequest *)p1) ? kIOReturnBadArgument : kIOReturnSuccess;
+            struct NVRMRmHandles *h = (struct NVRMRmHandles *)p1;
+            if (h->version != NVRM_GPUVA_ABI_VERSION) return kIOReturnBadArgument;
+            h->kapiDevice = nvv_side_device(); h->hClient = h->hDevice = h->hSubDevice = 0;
+            return h->kapiDevice ? kIOReturnSuccess : kIOReturnNotReady;
+        }
+#endif
         if (fn->isEqualTo(NVRM_GPUVA_FN_ALLOC))
             return nvrm_gpuva_alloc(g) ? kIOReturnIOError : kIOReturnSuccess;
         if (fn->isEqualTo(NVRM_GPUVA_FN_MAP))
@@ -3142,8 +3185,27 @@ IOReturn NVRMUserClient::sEsc(OSObject *target, void *reference, IOExternalMetho
     kern_os_free(buf);
     return r;
 }
+static void nvSurfCall(struct NVRMSurfShareEsc *ss, uint32_t cmd)
+{
+    static IOService *accel;
+    if (!accel) { OSDictionary *m = IOService::serviceMatching("NVAccel");
+                  if (m) { accel = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); } }
+    if (!accel) return;
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVACCEL_SS_FN);
+    if (sym) { accel->callPlatformFunction(sym, false, ss, (void *)current_task(), (void *)(uintptr_t)cmd, NULL); sym->release(); }
+}
 IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
 {
+    // The top bit of the plane: a mark or a question that NVAccel answers from a table of its own. It uses nothing of
+    // this client and nothing of the RM, so it does not wait here. Another thread of the same program can hold the gate
+    // for as long as the accelerator lock is taken, and WindowServer asks from the thread that draws the desktop.
+    if (cmd == NVRM_ESC_SURF_DIRTY && size == sizeof(struct NVRMSurfShareEsc) &&
+        (((struct NVRMSurfShareEsc *)data)->plane & NVRM_SS_PLANE_GPU_MARK) && fOwner && fOwner->fPassDone >= 2) {
+        struct NVRMSurfShareEsc *ss = (struct NVRMSurfShareEsc *)data;
+        ss->status = NVRM_SS_OFF;
+        nvSurfCall(ss, cmd);
+        return kIOReturnSuccess;
+    }
     Gate g(fGate);
     NvMapPendingScope pendingScope;   // a mapping-length slot never outlives this escape
     if (!fOwner || fOwner->fPassDone < 2) { static bool once; if (!once) { once = true; kprintf("NVRM-xnu: esc 0x%x refused: adapter not up (run nvrmctl go 2)\n", cmd); } return kIOReturnNotReady; }
@@ -3187,12 +3249,7 @@ IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
             static int logged; if (logged < 8) { logged++; kprintf("NVRM-xnu: surface share refused for pid %d: client %#x is not this connection's [%d/8]\n", fPid, ss->hClient, logged); }
             return kIOReturnSuccess;
         }
-        static IOService *accel;
-        if (!accel) { OSDictionary *m = IOService::serviceMatching("NVAccel");
-                      if (m) { accel = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); } }
-        if (!accel) return kIOReturnSuccess;
-        const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVACCEL_SS_FN);
-        if (sym) { accel->callPlatformFunction(sym, false, ss, (void *)current_task(), (void *)(uintptr_t)cmd, NULL); sym->release(); }
+        nvSurfCall(ss, cmd);
         return kIOReturnSuccess;
     }
     default: {

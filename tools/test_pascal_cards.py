@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory() as d:
     out = subprocess.run([str(d / 't')], capture_output=True, text=True).stdout if r.returncode == 0 else ''
 got = {l.split()[0]: tuple(l.split()[1:]) for l in out.splitlines()}
 for name, want in {'P100': ('1', '3', 'c0b5'), 'GTX1060': ('1', '3', 'c1b5'), 'GTX1050': ('1', '3', 'c1b5'), 'GT1030': ('1', '2', 'c1b5'),
-                   'noDriver': ('1', '0', '0'), 'TITANV': ('0', '2', '0')}.items():
+                   'noDriver': ('1', '0', '0'), 'TITANV': ('0', '2', 'c3b5')}.items():
     check(f'{name}: Pascal, encoder + 2 x decoder, copy engine', got.get(name) == want, f'{got.get(name)}, not {want}')
 check('the copy channel uses the class of the card', '0xc0b5, &cp' not in gc and 'SET_OBJECT, 1, cls' in gc)
 print(f'{fails} failed'); sys.exit(fails != 0)

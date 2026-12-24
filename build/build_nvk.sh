@@ -24,6 +24,7 @@
 #   NVK_JOBS        parallel jobs (default 6)
 #   NVK_FLOOR       macOS deployment floor (default 15.0, the release)
 #   NVK_EXTRA_PATCHES  space-separated names of extra patches in nvk/ applied last (e.g. nvk-upstream-nak); Pascal behind NVRMLegacy: "nvk-legacy-rm nvk-legacy-kind-va nvk-wait-no-yield nvk-legacy-prio nvk-dropped-root-cache"
+#   NVK_RM580       1 builds for the closed 580 core (kexts/NVRMVolta): the second argument is then the 580.196.11 tree, used as it is
 #   NVK_REF_EXPORTS optional file with the exported symbols to compare against (one name per line, sorted)
 #   NVK_NOUVEAU     1 builds the nouveau backend as well (nvk/nvk-nouveau-macos.patch, -Dnvk-macos-nouveau=true; docs/NVK-NOUVEAU.md) and puts the
 #                   macOS libdrm.2.dylib beside libvulkan_nouveau.dylib in <out dir>. Default 0: the build, the patch chain and the output are
@@ -81,7 +82,7 @@ git -C "$MESA_GIT" archive "$BASE" | tar -x -C "$S"
 
 # Headers: NVK compiles against the 610 open kernel module headers with the 620 nvos.h change applied.
 cp -R "$OGKM" "$OUT/ogkm"
-patch -p1 -s --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-nvos-620.patch"
+[ "${NVK_RM580:-0}" = 1 ] || patch -p1 -s --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-nvos-620.patch"
 [ "$REL" = 2.8 ] || patch -p1 -s --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-warnings.patch"   # DRF_MASK, also defined by Mesa's drf.h
 
 for p in $CHAIN; do

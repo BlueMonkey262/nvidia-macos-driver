@@ -69,6 +69,7 @@ int NV_API_CALL nv_printf(NvU32 debuglevel, const char *printf_format, ...)
     IOLog("%s", buf);
     return 0;
 }
+#ifndef NVV_CORE580     // new in branch 620
 int NV_API_CALL nv_dev_vprintf(struct nv_state_t *nv, NV_LOG_LEVEL level, const char *format, va_list ap)
 { NV_XNU_TRC;
     char buf[512];
@@ -78,6 +79,7 @@ int NV_API_CALL nv_dev_vprintf(struct nv_state_t *nv, NV_LOG_LEVEL level, const 
     IOLog("%s", buf);
     return 0;
 }
+#endif
 NV_STATUS NV_API_CALL nv_log_error(nv_state_t *nv, NvU32 error_number, const char *format, va_list ap)
 { NV_XNU_TRC;
     char buf[512];
@@ -447,7 +449,11 @@ NV_STATUS NV_API_CALL os_registry_init(void) { NV_XNU_TRC; return NV_OK; }
 NvBool NV_API_CALL os_is_vgx_hyper(void) { NV_XNU_TRC; return NV_FALSE; }
 NvBool NV_API_CALL os_is_grid_supported(void) { NV_XNU_TRC; return NV_FALSE; }
 NvBool NV_API_CALL os_is_efi_enabled(void) { NV_XNU_TRC; return NV_TRUE; }
+#ifdef NVV_CORE580
+NV_STATUS NV_API_CALL os_get_is_openrm(NvBool *b) { NV_XNU_TRC; *b = NV_FALSE; return NV_OK; }
+#else
 NV_STATUS NV_API_CALL os_get_is_openrm(NvBool *b) { NV_XNU_TRC; *b = NV_TRUE; return NV_OK; }
+#endif
 void   NV_API_CALL os_disable_console_access(void) { NV_XNU_TRC;}
 void   NV_API_CALL os_enable_console_access(void) { NV_XNU_TRC;}
 NV_STATUS NV_API_CALL os_flush_cpu_cache_all(void) { NV_XNU_TRC; return NV_OK; }

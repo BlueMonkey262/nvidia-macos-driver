@@ -35,9 +35,9 @@ if sel and shutil.which('clang') and platform.system() == 'Darwin':
     harness = ('#include <stdbool.h>\n#include <stdio.h>\n#include <string.h>\n' + gen + sel +
                'int main(void) {\n'
                '  const char *sels[] = { NULL, "", "0", "1", "obs,Parsec", "VTDecoderXPCService" };\n'
-               '  const char *gens[] = { "Ada", "Ampere", "Blackwell", "Turing GTX 16", "Turing", NULL, "Pascal" };\n'
+               '  const char *gens[] = { "Ada", "Ampere", "Blackwell", "Turing GTX 16", "Turing", NULL, "Pascal", "Volta" };\n'
                '  const char *procs[] = { "Parsec", "VTDecoderXPCService", "Safari" };\n'
-               '  for (int s = 0; s < 6; s++) for (int g = 0; g < 7; g++) for (int p = 0; p < 3; p++)\n'
+               '  for (int s = 0; s < 6; s++) for (int g = 0; g < 8; g++) for (int p = 0; p < 3; p++)\n'
                '    printf("%d %d %d %d\\n", s, g, p, nvmtl_nvencvt_selected(sels[s], procs[p], gens[g]));\n'
                '  return 0; }\n')
     with tempfile.TemporaryDirectory() as d:
@@ -49,11 +49,12 @@ if sel and shutil.which('clang') and platform.system() == 'Darwin':
             out = subprocess.run([str(d / 'h')], capture_output=True, text=True).stdout.split('\n')
             got = {tuple(map(int, l.split()[:3])): bool(int(l.split()[3])) for l in out if l.strip()}
             # sels: 0 unset, 1 empty, 2 "0", 3 "1", 4 list, 5 decode service named
-            # gens: 0 Ada, 1 Ampere, 2 Blackwell, 3 Turing GTX 16, 4 Turing, 5 none published
+            # gens: 0 Ada, 1 Ampere, 2 Blackwell, 3 Turing GTX 16, 4 Turing, 5 none published, 6 Pascal, 7 Volta
             # procs: 0 Parsec, 1 VTDecoderXPCService, 2 Safari
             check('unset: Ada and Ampere get the codecs in every process', all(got[(0, g, p)] for g in (0, 1) for p in range(3)))
             check('unset: Blackwell, Turing and an unknown card get nothing', not any(got[(0, g, p)] for g in (2, 3, 4, 5) for p in range(3)))
             check('unset: Pascal gets the encoder', all(got[(0, 6, p)] for p in range(3)))
+            check('unset: Volta gets the codecs', all(got[(0, 7, p)] for p in range(3)))
             check('an empty value is the same as unset', all(got[(1, g, p)] == got[(0, g, p)] for g in range(6) for p in range(3)))
             check('0 turns it off everywhere, Ada included', not any(got[(2, g, p)] for g in range(6) for p in range(3)))
             check('1 turns it on for every card and process, GTX 16 included', all(got[(3, g, p)] for g in range(6) for p in range(3)))

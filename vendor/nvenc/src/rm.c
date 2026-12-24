@@ -313,7 +313,7 @@ NvU32 rm_class(Rm *rm, int kind)
             { 0xcfb0, 0xc9b0, 0xc7b0, 0xc6b0, 0xc5b0, 0xc4b0, 0xc3b0, 0xc2b0, 0xc1b0 },     // NVDEC (the last two Pascal's)
             { 0xc96f, 0xc56f, 0xc46f, 0xc36f, 0xc06f },                             // GPFIFO: Blackwell, Ampere, Turing, Volta, Pascal
             { 0xc561, 0xc461, 0xc361 },                                     // usermode (doorbell page)
-            { 0xc0b5, 0xc1b5 } };                                           // copy engine: GP100, the other Pascal chips
+            { 0xc3b5, 0xc0b5, 0xc1b5 } };                                   // copy engine: Volta, GP100, the other Pascal chips
         static NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS cl; memset(&cl, 0, sizeof cl);
         if (rm_ctrl(rm, rm->device, NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2, &cl, sizeof cl) == NV_OK)
             for (int k = 0; k < 5; k++)

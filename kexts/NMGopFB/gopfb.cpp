@@ -235,6 +235,12 @@ public:
 
 OSDefineMetaClassAndStructors(NMGopFB, IOFramebuffer)
 
+// The same screen for a card that has no framebuffer of its own at all (Tesla V100). CoreDisplay learns the vendors of the
+// system from the class names of the framebuffers ("NVDA", "AMD", "Intel"; GetSystemGPUVendors); with none known it leaves its
+// display pipe off, and the window server draws with the CPU. A Pascal Tesla has NVIDIA's framebuffers there and does not need this.
+class NMGopNVDAFB : public NMGopFB { OSDeclareDefaultStructors(NMGopNVDAFB) };
+OSDefineMetaClassAndStructors(NMGopNVDAFB, NMGopFB)
+
 IOService *NMGopFB::probe(IOService *provider, SInt32 *score)
 {
     if (version_major != 24 && version_major != 25) return nullptr;   // macOS 15 (Darwin 24) and macOS 26 (Darwin 25) only

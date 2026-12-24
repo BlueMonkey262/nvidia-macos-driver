@@ -75,7 +75,7 @@ static FILE *gLogF;   // NVENCVT_LOG: stderr; flag file /tmp/nvencvt.log (apps s
 enum { VT_MAX_B = 3 };
 // The GPUs the codecs register on. GPU_BLACKWELL (RTX 50) and GPU_TURING (TU10x and TU116: RTX 20, GTX 1660) get
 // decoders only: this library has no encoder setup for their NVENC classes (0xcfb7, 0xc4b7).
-enum { GPU_NONE = 0, GPU_ADA = 1, GPU_TU117 = 2, GPU_AMPERE = 3, GPU_BLACKWELL = 4, GPU_TURING = 5, GPU_PASCAL = 6 };   // Pascal: H.264 and HEVC, encoding and decoding (through NVRMLegacy)
+enum { GPU_NONE = 0, GPU_ADA = 1, GPU_TU117 = 2, GPU_AMPERE = 3, GPU_BLACKWELL = 4, GPU_TURING = 5, GPU_PASCAL = 6, GPU_VOLTA = 7 };   // Pascal: H.264 and HEVC, encoding and decoding (through NVRMLegacy)
 extern int gNvencvtGpu;                               // which of them (set by NVEncVT_Register)
 
 typedef struct {
@@ -445,7 +445,7 @@ static OSStatus e_startSession(VTVideoEncoderRef e, VTEncoderSessionRef session,
     State *s = state(e);
     s->session = session; s->width = dims.width; s->height = dims.height;
     // NVENC 6.6 (GTX 1650) encodes H.264 up to 4096x4096 (larger: a microcode error on every frame, T15.11); HEVC goes to 8192x8192
-    if (gNvencvtGpu == GPU_TU117 && !s->hevc && !s->av1 && (s->width > 4096 || s->height > 4096)) {
+    if ((gNvencvtGpu == GPU_TU117 || gNvencvtGpu == GPU_VOLTA) && !s->hevc && !s->av1 && (s->width > 4096 || s->height > 4096)) {
         LOG("startSession %dx%d: H.264 on the GTX 1650 stops at 4096x4096", s->width, s->height);
         return kVTCouldNotFindVideoEncoderErr;
     }
@@ -514,7 +514,7 @@ static OSStatus open_encoder(State *s)
         // GTX 1650 (NVENC 6.6): H.264 with B pictures (they always get NVIDIA's p4 controls) costs ~5.4 ms per 1080p frame, 21 at
         // 4K (T15.10), twice the RTX 4090's; where that does not keep up, P only with the card's real-time controls (14 ms at 4K)
         const double msB = 5.4 * s->width * s->height / (1920.0 * 1080.0);
-        if (gNvencvtGpu == GPU_TU117 && !s->hevc && !s->av1 && (s->bf > 0 || c.quality) && msB * fps > 800 && !getenv("NVENCVT_QUALITY")) {
+        if ((gNvencvtGpu == GPU_TU117 || gNvencvtGpu == GPU_VOLTA) && !s->hevc && !s->av1 && (s->bf > 0 || c.quality) && msB * fps > 800 && !getenv("NVENCVT_QUALITY")) {
             LOG("GTX 1650: B pictures and quality controls off (H.264 %.1f ms per frame at %.0f fps)", msB, fps);
             s->bf = 0; c.bframes = 0; c.quality = false;
         }
@@ -992,7 +992,8 @@ static int gpu_nvenc_kind(void)
     const NvU32 cls = rm_class(&rm, RM_CLS_NVENC);
     rm_close(&rm);
     return cls == 0xc9b7 ? GPU_ADA : cls == 0xb4b7 ? GPU_TU117 : cls == 0xc7b7 ? GPU_AMPERE
-         : cls == 0xcfb7 ? GPU_BLACKWELL : cls == 0xc4b7 ? GPU_TURING : cls == 0xc1b7 || cls == 0xc2b7 ? GPU_PASCAL : GPU_NONE;
+         : cls == 0xcfb7 ? GPU_BLACKWELL : cls == 0xc4b7 ? GPU_TURING : cls == 0xc1b7 || cls == 0xc2b7 ? GPU_PASCAL
+         : cls == 0xc3b7 ? GPU_VOLTA : GPU_NONE;
 }
 
 // What a Pascal card can use of its video engines, 0 where NVRMLegacy does not run.
@@ -1061,7 +1062,8 @@ static int gpu_kind_for_device(unsigned id)
     return id >= 0x2600 && id <= 0x28ff ? GPU_ADA : id >= 0x1f80 && id <= 0x1fff ? GPU_TU117
          : id >= 0x2200 && id <= 0x25ff ? GPU_AMPERE : id >= 0x2b00 && id <= 0x2fff ? GPU_BLACKWELL
          : (id >= 0x1e00 && id <= 0x1f7f) || (id >= 0x2180 && id <= 0x21ff) ? GPU_TURING
-         : (id >= 0x15f0 && id <= 0x15ff) || (id >= 0x1b00 && id <= 0x1d7f) ? GPU_PASCAL : GPU_NONE;
+         : (id >= 0x15f0 && id <= 0x15ff) || (id >= 0x1b00 && id <= 0x1d7f) ? GPU_PASCAL
+         : id >= 0x1d81 && id <= 0x1dff ? GPU_VOLTA : GPU_NONE;   // GV100: TITAN V, Tesla V100, Quadro GV100
 }
 
 static int pci_gpu_kind(void)
@@ -1231,7 +1233,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
     // GA10x (RTX 30): the NVENC there is not Ada's, and our encoder setups are written for NVENC 8.2 (Ada) and 6.6
     // (TU117). Registering them anyway would make VideoToolbox pick an encoder that cannot start (NullMoth's own
     // encoders stay for these cards), so only the decoders register on GA10x. NVENCVT_AMPERE_ENC=1 tries them anyway.
-    const bool encoders = gpu == GPU_ADA || gpu == GPU_TU117 || (engines & PASCAL_ENC) || (gpu == GPU_AMPERE && getenv("NVENCVT_AMPERE_ENC"));
+    const bool encoders = gpu == GPU_ADA || gpu == GPU_TU117 || (engines & PASCAL_ENC) || gpu == GPU_VOLTA || (gpu == GPU_AMPERE && getenv("NVENCVT_AMPERE_ENC"));
     if (gpu == GPU_AMPERE && !encoders) LOG("GA10x (RTX 30): the decoders only (NVENCVT_AMPERE_ENC=1 registers the encoders too)");
     if (gpu == GPU_BLACKWELL || gpu == GPU_TURING) LOG("%s: the decoders only (no encoder setup for this NVENC class)", gpu == GPU_BLACKWELL ? "Blackwell" : "Turing");
     OSStatus st = encoders ? register_one(kCMVideoCodecType_H264, CFSTR(ENCODER_ID), na, rating) : kVTCouldNotFindVideoEncoderErr;

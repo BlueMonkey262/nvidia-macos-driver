@@ -11,6 +11,9 @@ Changes made here, in this order of importance:
                  with no B pictures. Without the declaration VideoToolbox drops the encoder from the candidates of any
                  client that asks for low-latency rate control (FFmpeg's low_delay, Sunshine), and answers -12902.
 
+  vt/nvencvt.c, src/enc.c  Volta (GV100, NVENC class 0xc3b7): registered as its own kind, with the encoder controls of the GTX 1650
+                 (TU117), whose encoder is Volta's.
+
   src/hevcparse.c, src/h264parse.c, src/av1parse.c  Fixes found by running the parsers under AddressSanitizer with a coverage-guided
                  fuzzer (tools/test_nvenc_parsers.py holds one case for each; to be sent upstream):
                  - ue() clamps to 2^28: a code up to 2^32 - 2 became a negative int, passed "id > max" checks and indexed the SPS / PPS

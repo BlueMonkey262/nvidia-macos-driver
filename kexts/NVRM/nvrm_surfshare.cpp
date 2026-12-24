@@ -13,7 +13,7 @@ extern "C" {
 #include "nvmisc.h"
 #include "nv-kernel-rmapi-ops.h"
 #include "rs_access.h"
-void NV_API_CALL rm_kernel_rmapi_op(nvidia_stack_t *sp, void *ops_cmd);
+void NV_API_CALL (rm_kernel_rmapi_op)(nvidia_stack_t *sp, void *ops_cmd);
 unsigned int nvrm_kapi_mem_handle(const void *mem);
 int nvrm_kapi_dev_handles(const void *dev, unsigned int *c, unsigned int *d, unsigned int *s);
 }

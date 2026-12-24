@@ -928,10 +928,11 @@ int enc_submit_ex(Enc *e, bool force_idr, bool isB, int disp, NvU32 *ticket)
         // GTX 1650: NVIDIA's own p4 controls for that card, also 30 % faster. Pascal takes its ME and MD controls as well. On a
         // P100, 1080p at 15 Mbit/s: 370-460 pictures per second instead of 226, luma PSNR the same or 0.3 dB better; with the
         // 8x8 intra modes (EncConfig.quality) 255-370 and 0.3-0.7 dB better. nv66_q costs it a third of the speed for 0.1-0.2 dB.
-        if (cls == 0xb4b7 || gp10x) {
+        const bool nv66 = cls == 0xb4b7 || cls == 0xc3b7;   // TU117 and Volta, whose encoder TU117 took over
+        if (nv66 || gp10x) {
             memcpy(base + OFF_ME, idr ? h264_nv66_me_idr : h264_nv66_me_p, 0x100);
             memcpy(base + OFF_MD, idr ? h264_nv66_md_idr : h264_nv66_md_p, 0x100);
-            memcpy(base + OFF_Q, cls == 0xb4b7 ? h264_nv66_q : h264_tmpl_q, 0x100);
+            memcpy(base + OFF_Q, nv66 ? h264_nv66_q : h264_tmpl_q, 0x100);
             if ((e->cfg.h264_profile == 100 && (!gp10x || e->cfg.quality)) || e->cfg.chroma444) { nvenc_h264_md_control_s *md = (void *)(base + OFF_MD); md->intra_luma8x8_mode_enable = 0x1ff; }
         } else {   // Ada: NVIDIA's p4 quant table (as quality mode). RTX 4090, VideoToolbox at the same rate: +3.1 / +2.7 VMAF
             // (crowd / park 1080p), +2.1 (crowd 4K), same speed. ENC_H264_RT_QTABLE=0 leaves the control empty as before.

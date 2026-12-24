@@ -13,7 +13,7 @@ extern "C" {
 #include "nvos.h"
 #include "nvmisc.h"
 #include "nv-kernel-rmapi-ops.h"
-void NV_API_CALL rm_kernel_rmapi_op(nvidia_stack_t *sp, void *ops_cmd);
+void NV_API_CALL (rm_kernel_rmapi_op)(nvidia_stack_t *sp, void *ops_cmd);
 }
 
 #include "nvrm_gpuva_abi.h"

@@ -1,7 +1,7 @@
-/* nvmtl-smi: a read-only report of the GPU's temperature, power, clocks, pstate, utilisation, throttle reasons and fan,
+/* nvmtl-smi: a read-only report of the GPU's name, memory, temperature, power, clocks, pstate, utilisation, throttle reasons and fan,
  * from NVIDIA's user-shared-data block (class 0xde, polled by the resource manager). Our own code on the public class
  * header; it reaches RM the way NVK does (the nvrm_xnu and nvRmApi layers), and only reads.
- * build: build.sh <patched Mesa tree>   run: nvmtl-smi [gpu index]
+ * build: build.sh <patched Mesa tree>   run: nvmtl-smi [gpu index [seconds between reports]]
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,13 +11,15 @@
 #include "ctrl/ctrl0000/ctrl0000gpu.h"
 #include "class/cl0080.h"
 #include "class/cl2080.h"
+#include "ctrl/ctrl2080/ctrl2080gpu.h"
+#include "ctrl/ctrl2080/ctrl2080fb.h"
 #include <sys/sysctl.h>
 #include "rusd_format.h"
 #include "tgp_format.h"
 
 int main(int argc, char **argv)
 {
-    unsigned want = argc > 1 ? (unsigned)atoi(argv[1]) : 0;
+    unsigned want = argc > 1 ? (unsigned)atoi(argv[1]) : 0, every = argc > 2 ? (unsigned)atoi(argv[2]) : 0;
     struct NvRmApi rm; memset(&rm, 0, sizeof rm);
     rm.fd = NVRM_OPEN(NVRM_CTL_NODE_NAME);
     if (rm.fd < 0) { fprintf(stderr, "nvmtl-smi: cannot open %s (is the driver loaded?)\n", NVRM_CTL_NODE_NAME); return 2; }
@@ -35,17 +37,34 @@ int main(int argc, char **argv)
     if (nvRmApiAlloc(&rm, hClient, &hDevice, NV01_DEVICE_0, &dp) != NV_OK || nvRmApiAlloc(&rm, hDevice, &hSub, NV20_SUBDEVICE_0, &sp) != NV_OK) {
         fprintf(stderr, "nvmtl-smi: no device\n"); return 2;
     }
+    NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS name; memset(&name, 0, sizeof name);
+    name.gpuNameStringFlags = NV2080_CTRL_GPU_GET_NAME_STRING_FLAGS_TYPE_ASCII;
+    if (nvRmApiControl(&rm, hSub, NV2080_CTRL_CMD_GPU_GET_NAME_STRING, &name, sizeof name) == NV_OK) printf("name %.64s\n", (const char *)name.gpuNameString.ascii);
+    else printf("name n/a\n");
+    static NV2080_CTRL_FB_GET_INFO_V2_PARAMS fb;
+    fb.fbInfoListSize = 2; fb.fbInfoList[0].index = NV2080_CTRL_FB_INFO_INDEX_TOTAL_RAM_SIZE; fb.fbInfoList[1].index = NV2080_CTRL_FB_INFO_INDEX_HEAP_FREE;
+    if (nvRmApiControl(&rm, hSub, NV2080_CTRL_CMD_FB_GET_INFO_V2, &fb, sizeof fb) == NV_OK) printf("memory_mib %u free %u\n", fb.fbInfoList[0].data >> 10, fb.fbInfoList[1].data >> 10);
+    else printf("memory_mib n/a\n");
     NV00DE_ALLOC_PARAMETERS rp = { .polledDataMask = NV00DE_RUSD_POLL_CLOCK | NV00DE_RUSD_POLL_PERF | NV00DE_RUSD_POLL_POWER |
                                    NV00DE_RUSD_POLL_THERMAL | NV00DE_RUSD_POLL_FAN };
     NvU32 st = nvRmApiAlloc(&rm, hSub, &hRusd, RM_USER_SHARED_DATA, &rp);
     if (st != NV_OK) { fprintf(stderr, "nvmtl-smi: the resource manager refused the shared-data block (0x%x)\n", st); return 3; }
     struct NvRmApiMapping map; memset(&map, 0, sizeof map);
-    st = nvRmApiMapMemory(&rm, hDevice, hRusd, 0, sizeof(NV00DE_SHARED_DATA), false, 0, &map);
+#ifdef NVV_CORE580
+    const bool sys = true;      /* the block is system memory, and branch 580 maps that through the control node only */
+#else
+    const bool sys = false;
+#endif
+    st = nvRmApiMapMemory(&rm, hDevice, hRusd, 0, sizeof(NV00DE_SHARED_DATA), sys, sys ? DRF_DEF(OS33, _FLAGS, _ACCESS, _READ_ONLY) : 0, &map);
     if (st != NV_OK || !map.address) { fprintf(stderr, "nvmtl-smi: cannot map the shared-data block (0x%x)\n", st); return 3; }
     usleep(1500 * 1000);   /* polling starts at allocation; give it a pass */
     NV00DE_SHARED_DATA snap;
-    memcpy(&snap, map.address, sizeof snap);
-    rusd_format(&snap, stdout);
+    for (;; sleep(every)) {
+        memcpy(&snap, map.address, sizeof snap);
+        rusd_format(&snap, stdout);
+        fflush(stdout);
+        if (!every) break;
+    }
     /* the notebook power budget manager (boot-arg nvrmtgp=1) publishes its state as sysctls */
     struct tgp_view tv; memset(&tv, 0, sizeof tv);
     size_t len = sizeof tv.state;

@@ -39,6 +39,10 @@ arm("a virtual display is screen 0 of its own group (a group without a screen 0 
     and 'if (newService->metaCast("NMGopFB")) idx = 4;' in accel)
 arm("a copied-to screen's pipe gets a stand-in buffer (macOS refuses every frame of a pipe without memory), other panels do not",
     0 <= accel.find("fb == a->copyScreen()) {") < accel.find("// Another GPU's panel (NMIntelFB on a laptop without a MUX)"))
+arm("a copy to a virtual machine's screen takes the pointer off first and hands the screen back after it, whatever the copy says",
+    re.search(r"held = ptr && .*?NMGopFB.*?\n\s*const int refused = nmh_present\(.*?\n\s*if \(held\) .*?nullptr, nullptr.*?\n\s*if \(refused\) return false;", accel) is not None)
+arm("setCursorState only notes the place: macOS holds locks of its own there",
+    "IOLockLock" not in src[src.index("IOReturn NMGopFB::setCursorState("):].split("\n}\n")[0])
 arm("scan-out is answered with a CPU mapping and no VRAM address", "r->phys = 0; r->actualSize = 0;" in src and "NVRM_VRAM_FN_SCANOUT" in src)
 arm("import is refused with a reason (the accelerator copies) and going home is always honoured",
     "q->result = NMH_E_PROVIDER;" in src and "q->op == NMH_OP_HOME" in src)
@@ -50,7 +54,7 @@ arm("the MIT notice and the link to PrimeBridge are in the file header",
 arm("the logic header is plain C (no kernel headers)", "#include <IOKit" not in hdr and "#include <stdint.h>" in hdr)
 arm("the accelerator counts NMGopFB as a head of its own only with the switch on (never when it is off)",
     'if (gNmHybrid && s->metaCast("NMGopFB")) break;' in accel and "if (gNmHybrid) if (OSDictionary *gm = serviceMatching(\"NMGopFB\"))" in accel
-    and 'strcmp(owner, "NMGopFB") == 0))) {' in accel)
+    and 'strcmp(owner, "NMGopFB") == 0 || strcmp(owner, "NMGopNVDAFB") == 0))) {' in accel)
 arm("the accelerator reads nmhybrid before it decides whether to watch for NMGopFB",
     0 <= accel.find("nvaccelInstallSysctl();   // reads nmhybrid") < accel.find('serviceMatching("NMGopFB")'))
 arm("NMIntelFB is untouched", "NMGopFB" not in ifb)

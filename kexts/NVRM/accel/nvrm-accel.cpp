@@ -577,7 +577,7 @@ public:
             // refuses WindowServer on a headless GPU, and WindowServer aborted at start ("Failed to create MetalDevice")
             // every ten seconds. With no other GPU there is no display to hand frames to, so the name stays withheld:
             // WindowServer runs unaccelerated on the firmware framebuffer and the desktop comes up, as before the check.
-            if (!other && strcmp(owner, "NMIntelFB") != 0 && !(gNmHybrid && (strcmp(owner, "NMXGPUFB") == 0 || strcmp(owner, "NMGopFB") == 0))) {
+            if (!other && strcmp(owner, "NMIntelFB") != 0 && !(gNmHybrid && (strcmp(owner, "NMXGPUFB") == 0 || strcmp(owner, "NMGopFB") == 0 || strcmp(owner, "NMGopNVDAFB") == 0))) {
                 ALOG("headless check: no NVIDIA display head after %u s and no other GPU shows the desktop (%s) -- "
                      "MetalPluginName stays withheld so WindowServer starts on the firmware framebuffer",
                      me->fHeadlessWaited, owner);
@@ -744,11 +744,12 @@ public:
         if (fFB || !gNmHybrid || !fFBs[4] || !fFBs[4]->metaCast("NMGopFB")) return nullptr;
         return vramSource() ? fFBs[4] : nullptr;
     }
-    // Who hands out video memory: the NVIDIA framebuffer, or NVRMLegacy on cards whose framebuffer is NVIDIA's own.
+    // Who hands out video memory: the NVIDIA framebuffer; NVRMLegacy on cards whose framebuffer is NVIDIA's own; or NVRM itself
+    // on a Tesla V100, which has no display engine at all (nvrm-vram-source).
     IOService *vramSource() {
         if (fFB) return fFB;
         IOService *rm = locateNVRM();
-        return rm && !strcmp(rm->getMetaClass()->getClassName(), "NVRMLegacy") ? rm : nullptr;
+        return rm && (rm->getProperty("nvrm-vram-source") == kOSBooleanTrue || !strcmp(rm->getMetaClass()->getClassName(), "NVRMLegacy")) ? rm : nullptr;
     }
     IOReturn askFramebufferForVram(struct NVRMVramRequest *r, bool alloc) {
         IOService *src = vramSource();
@@ -1947,8 +1948,10 @@ static bool nvSurfIsPending(unsigned int id)
 // NVResource::pageoff, which the family calls with the accelerator lock held; the wait (up to 100 ms) held that lock and
 // every RM call that needs it (VRAM imports, allocations, dirty marks) queued behind it. With this on, the page-off lets go
 // of the lock while it waits, only when the current thread owns it at one level, and takes it back before it goes on.
-// Off by default until it has run on a card: debug.nvaccel_pageoff_unlocked_wait=1 turns it on.
-static int gPoUnlocked = 0;
+// On by default since it ran on a V100: with the lock held, WindowServer's own marks queued behind the wait until it timed
+// out, and a dragged glass window fell to 31-47 frames a second (56-65 without the lock, no timeouts).
+// debug.nvaccel_pageoff_unlocked_wait=0 goes back to waiting with the lock.
+static int gPoUnlocked = 1;
 static SInt64 gCntPoUnlocked, gCntPoNotOwner;
 static int gPoUnlockedMaxUs;
 // The copy itself without the accelerator lock. A CPU lock of a full-screen picture (a capture app locks every frame) copies
@@ -2164,6 +2167,8 @@ static IOReturn nvAccelGpuVaCall(NVAccel *owner, const char *fn, struct NVRMGpuV
     return r;
 }
 
+#define NVRM_SS_KERNEL_ABI 1
+#include "../nvrm_surfshare_abi.h"
 #include "../nvrm_surf_delta.h"
 #include "../nvrm_app_surf.h"
 extern "C" {

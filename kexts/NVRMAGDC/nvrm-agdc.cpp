@@ -116,7 +116,7 @@ static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in,
     return r == NVK5_R_BADARG ? kIOReturnBadArgument : kIOReturnNotFound;
 }
 
-// A card without outputs (NVRMLegacy) whose one screen is another device's framebuffer that takes copied frames (NMGopFB).
+// A card without outputs (behind NVRMLegacy, or a Volta one: NVRMNoScreen) whose one screen is another device's framebuffer that takes copied frames (NMGopFB).
 // gAgdcOnScreen: 0 = the control object sits on the NVIDIA card, 1 = on the screen's own PCI device.
 static int gAgdcOnScreen = 0;
 static IOService *copyOne(const char *cls)
@@ -130,7 +130,7 @@ static IOService *pciOf(IOService *p)
     return p && p->metaCast("IOPCIDevice") ? p : nullptr;
 }
 static bool gAgdcCopyScreen = false;   // set when the targets are chosen
-static IOService *gAgdcCard = nullptr; // the NVIDIA card's PCI device in that case (kept alive by its NVRMLegacy driver)
+static IOService *gAgdcCard = nullptr; // the NVIDIA card's PCI device in that case (kept alive by its driver)
 
 static void nvdaAgdcScan(IOService *pci);
 // WindowServer reads AGDC command 0x980 when it (re)starts and builds one display pipe per entry in the reply. The
@@ -229,7 +229,8 @@ static void nvdaAgdcTargets(IOService **pci, IOService **fb)
 {
     *pci = nullptr; *fb = nullptr;
     gAgdcCopyScreen = false;
-    if (IOService *rm = copyOne("NVRMLegacy")) {
+    IOService *rm = copyOne("NVRMLegacy"); if (!rm) rm = copyOne("NVRMNoScreen");
+    if (rm) {
         IOService *f = copyOne("NMGopFB"), *card = pciOf(rm), *own = pciOf(f);
         rm->release();
         if (f && card && own) {
