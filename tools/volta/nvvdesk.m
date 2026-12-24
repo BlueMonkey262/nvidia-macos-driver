@@ -8,9 +8,11 @@
  * also taken by its title bar and dragged with mouse events, as a person would do it. Counts the plasma's frames that reached the screen
  * in every second.
  *
- *   nvvdesk [SECONDS] [MINIMUM FPS] [--move] [--windows N]        default 600 s, 55 FPS, 16 circling windows
+ *   nvvdesk [SECONDS] [MINIMUM FPS] [--move | --still | --paused] [--windows N] [--heavy N]        default 600 s, 55 FPS, 16 circling windows
  *
  * --move leaves the mouse alone and only circles the windows from the program, for a session that may not post mouse events; the result says so.
+ * To see what limits the speed: --still leaves the circling windows where they are (they go on drawing), --paused also stops their drawing,
+ * --heavy N works the plasma out N times for each frame, which costs the graphics card N times as much and the processor nothing.
  * Exit 0 only when the average of every 10 seconds reached the minimum, the windows moved all the time and no command buffer failed.
  *
  * clang -arch x86_64 -O2 -fobjc-arc -framework AppKit -framework Metal -framework QuartzCore -framework CoreGraphics nvvdesk.m -o nvvdesk
@@ -26,6 +28,7 @@ enum { kRing = 64, kEffects = 16, kParticles = 1 << 22, kGlow = 6 };
 static atomic_uint gShown, gDone, gUndated, gFailed, gMoves, gRingShown;
 static atomic_int gHeld = -1;             // the window the mouse has now; the ring leaves it alone
 static atomic_bool gStop;
+static bool gStill, gPaused; static int gHeavy = 1;
 static int gWindows = 16;                    // how many of them there are, up to kRing; past 16 the effects repeat
 
 static NSString *const kShader = @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -121,6 +124,7 @@ static void draw(Pane *p)
         field = [gDev newTextureWithDescriptor:td]; dots = [gDev newBufferWithLength:kParticles * 16 options:MTLResourceStorageModePrivate];
     }
     while (!atomic_load(&gStop)) @autoreleasepool {
+        if (gPaused && mode >= 0 && CACurrentMediaTime() - t0 > 2) { usleep(100000); continue; }
         id<CAMetalDrawable> d = [p->layer nextDrawable];
         if (!d) { usleep(2000); continue; }
         id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -128,7 +132,7 @@ static void draw(Pane *p)
         if (mode < 0) {
             id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
             [c setComputePipelineState:gPlasma]; [c setTexture:field atIndex:0]; [c setBytes:&a length:sizeof a atIndex:0];
-            [c dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            for (int k = 0; k < gHeavy; k++) [c dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [c setComputePipelineState:gFly]; [c setBuffer:dots offset:0 atIndex:1];
             [c dispatchThreadgroups:MTLSizeMake(kParticles / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [c endEncoding];
             MTLRenderPassDescriptor *over = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -168,12 +172,12 @@ static void draw(Pane *p)
 @implementation Ring
 - (void)tick:(CADisplayLink *)link
 {
-    const double t = CACurrentMediaTime() - start; const int held = atomic_load(&gHeld);
+    const double t = gStill ? 1 : CACurrentMediaTime() - start; const int held = atomic_load(&gHeld);
     const bool look = ++ticks % 12 == 0; unsigned moved = 0;
     for (int i = 0; i < gWindows; i++) {
         NSWindow *w = panes[i]->window; const NSPoint now = w.frame.origin;
         if (look) { moved += hypot(now.x - seen[i].x, now.y - seen[i].y) >= 1; seen[i] = now; }
-        if (i == held) continue;
+        if (i == held || (gStill && ticks > 2)) continue;
         const int inner = gWindows / 2, outerOnes = gWindows - inner; const bool outer = i < outerOnes;
         const double a = (outer ? t * 0.45 : -t * 0.6) + (outer ? i * 2 * M_PI / outerOnes : (i - outerOnes) * 2 * M_PI / inner), tilt = outer ? 0.09 : -0.12, wide = outer ? 0.40 : 0.30, high = outer ? 0.33 : 0.24;
         const double x = cos(a) * screen.width * wide, y = sin(a) * screen.height * high + cos(a) * screen.height * tilt;
@@ -230,7 +234,7 @@ static int measure(int seconds, double minimum, bool byProgram, NSWindow *middle
         const double now = CACurrentMediaTime(); const unsigned sh = atomic_load(&gShown), dn = atomic_load(&gDone), mv = atomic_load(&gMoves);
         const double fps = (sh - shown0) / (now - at);
         if (fps < minimum) slow++;
-        if (mv - moves0 < 20) still++;            // the ring looks up to 100 times (at 120 Hz) whether all are at a new place
+        if (!gStill && mv - moves0 < 20) still++;            // the ring looks up to 100 times (at 120 Hz) whether all are at a new place
         printf("%4d s  shown %.1f FPS  drawn %.1f  moved in checks %u%s\n", s, fps, (dn - done0) / (now - at), mv - moves0, fps < minimum ? "  SLOW" : "");
         fflush(stdout); at = now; shown0 = sh; done0 = dn; moves0 = mv;
     }
@@ -241,7 +245,7 @@ static int measure(int seconds, double minimum, bool byProgram, NSWindow *middle
     if (!shown) printf("no frame reported a time on the screen: the FPS that was shown is unknown\n");
     if (still) printf("windows stood still in %u of %d parts%s\n", still, seconds / 10, byProgram ? "" : " (may this program post mouse events?)");
     const bool ok = shown && !slow && !still && !atomic_load(&gFailed);
-    printf("%s: %d s, at least %.0f FPS, windows moved by %s\n", ok ? "PASS" : "FAIL", seconds, minimum, byProgram ? "the program" : "the program and mouse events");
+    printf("%s: %d s, at least %.0f FPS, windows moved by %s\n", ok ? "PASS" : "FAIL", seconds, minimum, gStill ? "nobody (--still)" : byProgram ? "the program" : "the program and mouse events");
     return ok ? 0 : 1;
 }
 
@@ -251,6 +255,9 @@ int main(int argc, char **argv)
         int seconds = 600; double minimum = 55; bool byProgram = false; int n = 0;
         for (int i = 1; i < argc; i++) {
             if (!strcmp(argv[i], "--move")) byProgram = true;
+            else if (!strcmp(argv[i], "--still")) byProgram = gStill = true;
+            else if (!strcmp(argv[i], "--paused")) byProgram = gStill = gPaused = true;
+            else if (!strcmp(argv[i], "--heavy") && i + 1 < argc) gHeavy = MAX(1, atoi(argv[++i]));
             else if (!strcmp(argv[i], "--windows") && i + 1 < argc) gWindows = atoi(argv[++i]);
             else if (n++ == 0) seconds = atoi(argv[i]);
             else minimum = atof(argv[i]);
