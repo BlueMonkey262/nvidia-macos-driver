@@ -45,6 +45,17 @@ int main(void)
     nvmtl_ic_release(c, 0x10000 + 7, 500, gone); nvmtl_ic_release(c, 0x10000 + 9, 100, gone);
     ARM("a full table gives up the idle entry unused longest",
         nvmtl_ic_insert(c, 900, 64, 1, (uintptr_t)extra.buf, &extra, sizeof extra, ev, &evid) == 1 && evid == 0x10000 + 9 && ((H *)ev)->tag == 9);
+    /* 64 windows with four surfaces each, drawn in turn for ten frames: every surface is imported once and never given up */
+    free(c); c = calloc(1, sizeof *c); int imports = 0, given = 0;
+    for (int f = 0; f < 10; f++) for (uintptr_t i = 1; i <= 256; i++) {
+        H x = { (void *)(0x20000 + i), (int)i };
+        if (!nvmtl_ic_acquire(c, (uint32_t)i, 64, i, &out, sizeof out)) { imports++; nvmtl_ic_insert(c, (uint32_t)i, 64, i, (uintptr_t)x.buf, &x, sizeof x, ev, &evid); given += evid != 0; }
+        nvmtl_ic_release(c, (uintptr_t)x.buf, (uint64_t)f * 1000 + i, gone);
+    }
+    ARM("64 busy windows fit: 256 surfaces are imported once each over ten frames", imports == 256 && !given && c->top == 256);
+    for (int k = 0; k < 64; k++) nvmtl_ic_expire(c, 1ull << 40, 1, 0, list, 4);
+    nvmtl_ic_insert(c, 1, 64, 1, 0x77, &extra, sizeof extra, ev, &evid);
+    ARM("a slot that became free is used again before a new one", c->top == 256 && c->s[0].id == 0x77);
     free(c);
     return fails ? 1 : 0;
 }

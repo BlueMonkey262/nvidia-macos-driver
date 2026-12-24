@@ -1722,11 +1722,17 @@ static void nvmtl_ic_destroy_all(unsigned char (*gone)[NVMTL_IC_PAYLOAD], int n)
 }
 static void nvmtl_ic_expire_now(void)
 {
-    unsigned char gone[NVMTL_IC_SLOTS][NVMTL_IC_PAYLOAD];
-    os_unfair_lock_lock(&g_ic_lock);
-    const int n = nvmtl_ic_expire(&g_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), nvmtl_ic_idle_ns(), 0, gone, NVMTL_IC_SLOTS);
-    os_unfair_lock_unlock(&g_ic_lock);
-    nvmtl_ic_destroy_all(gone, n);
+    // looked through ten times a second, not for every texture: what has been idle for seconds can wait a little longer
+    static _Atomic uint64_t next;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); uint64_t due = atomic_load(&next);
+    if (now < due || !atomic_compare_exchange_strong(&next, &due, now + 100000000ull)) return;
+    unsigned char gone[64][NVMTL_IC_PAYLOAD]; int n;
+    do {
+        os_unfair_lock_lock(&g_ic_lock);
+        n = nvmtl_ic_expire(&g_ic, now, nvmtl_ic_idle_ns(), 0, gone, 64);
+        os_unfair_lock_unlock(&g_ic_lock);
+        nvmtl_ic_destroy_all(gone, n);
+    } while (n == 64);
 }
 // The plane-0 family VRAM of `surf` as a buffer: the shared import when the cache is on and has one, else a new import.
 // Release with nvmtl_ic_put. 0 = ok.

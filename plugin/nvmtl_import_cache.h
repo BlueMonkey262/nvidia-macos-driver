@@ -12,7 +12,9 @@
 #include <stddef.h>
 #include <string.h>
 
-#define NVMTL_IC_SLOTS 128
+/* Three or four surfaces per window that is being drawn: 64 such windows went through 128 slots, and WindowServer spent an
+   eighth of its time importing again what it had just given up. */
+#define NVMTL_IC_SLOTS 768
 #define NVMTL_IC_PAYLOAD 160
 typedef struct {
     uint32_t sid; size_t need; uint64_t cookie;
@@ -20,14 +22,14 @@ typedef struct {
     unsigned char payload[NVMTL_IC_PAYLOAD];
     int refs, stale; uint64_t idle_since;
 } nvmtl_ic_slot;
-typedef struct { nvmtl_ic_slot s[NVMTL_IC_SLOTS]; } nvmtl_ic;
+typedef struct { nvmtl_ic_slot s[NVMTL_IC_SLOTS]; int top; /* no slot from here on was ever used: the searches stop there */ } nvmtl_ic;
 
 /* A live, unexpired entry for this surface and size whose cookie matches: its refcount goes up and its payload is copied
    out (1). An entry whose cookie no longer matches belongs to a reused surface id: it is marked stale, so it is never
    handed out again and goes when its last wrapper does. 0 = nothing usable. */
 static inline int nvmtl_ic_acquire(nvmtl_ic *c, uint32_t sid, size_t need, uint64_t cookie, void *payload, size_t n)
 {
-    for (int i = 0; i < NVMTL_IC_SLOTS; i++) {
+    for (int i = 0; i < c->top; i++) {
         nvmtl_ic_slot *e = &c->s[i];
         if (!e->id || e->sid != sid || e->need != need || e->stale) continue;
         if (e->cookie != cookie) { e->stale = 1; continue; }
@@ -44,7 +46,8 @@ static inline int nvmtl_ic_insert(nvmtl_ic *c, uint32_t sid, size_t need, uint64
 {
     int slot = -1; *evicted_id = 0;
     if (!id) return 0;
-    for (int i = 0; i < NVMTL_IC_SLOTS && slot < 0; i++) if (!c->s[i].id) slot = i;
+    for (int i = 0; i < c->top && slot < 0; i++) if (!c->s[i].id) slot = i;
+    if (slot < 0 && c->top < NVMTL_IC_SLOTS) slot = c->top++;
     if (slot < 0) {
         uint64_t oldest = UINT64_MAX;
         for (int i = 0; i < NVMTL_IC_SLOTS; i++) if (!c->s[i].refs && c->s[i].idle_since < oldest) { oldest = c->s[i].idle_since; slot = i; }
@@ -61,7 +64,7 @@ static inline int nvmtl_ic_insert(nvmtl_ic *c, uint32_t sid, size_t need, uint64
    1 = the cache keeps it. 2 = it was stale and this was its last wrapper: copied to `gone`, the caller destroys it. */
 static inline int nvmtl_ic_release(nvmtl_ic *c, uintptr_t id, uint64_t now, void *gone)
 {
-    for (int i = 0; i < NVMTL_IC_SLOTS; i++) {
+    for (int i = 0; i < c->top; i++) {
         nvmtl_ic_slot *e = &c->s[i];
         if (!e->id || e->id != id) continue;
         if (e->refs > 0) e->refs--;
@@ -78,7 +81,7 @@ static inline int nvmtl_ic_release(nvmtl_ic *c, uintptr_t id, uint64_t now, void
 static inline int nvmtl_ic_expire(nvmtl_ic *c, uint64_t now, uint64_t idle_ns, int all, unsigned char (*out)[NVMTL_IC_PAYLOAD], int max)
 {
     int n = 0;
-    for (int i = 0; i < NVMTL_IC_SLOTS && n < max; i++) {
+    for (int i = 0; i < c->top && n < max; i++) {
         nvmtl_ic_slot *e = &c->s[i];
         if (!e->id || e->refs) continue;
         if (!(all || e->stale || (now >= e->idle_since && now - e->idle_since > idle_ns))) continue;
