@@ -1443,3 +1443,23 @@ mod ffi_guard_tests {
         }
     }
 }
+#[cfg(test)]
+mod argument_buffer_uniform_tests {
+    use super::*;
+
+    // MoltenVK puts a set's uniform blocks, textures and samplers in one argument buffer. The sampler makes the first
+    // attempt fail, and the retry's raw-buffer construction read the uniform block as a null constant: every Minecraft
+    // shader that multiplies a texture by a uniform colour came out transparent, in a module that validated.
+    #[test]
+    fn a_uniform_block_beside_a_texture_in_one_argument_buffer_is_read_through_its_pointer() {
+        let ll = include_str!("../../translator/tests/fixtures/argbuf/moltenvk_texture_and_uniform.ll");
+        let spv = translate_one(ll, Stage::Fragment).unwrap();
+        let text = metal2vulkan::disassemble(&spv).unwrap();
+        assert!(text.contains("OpImageSampleImplicitLod"), "{text}");
+        assert!(text.contains("OpConvertUToPtr") && text.contains("PhysicalStorageBuffer"), "{text}");
+        let nulls: Vec<&str> = text.lines().filter(|l| l.contains("OpConstantNull %") || l.contains("OpConstantNull  %"))
+            .filter_map(|l| l.split('=').next().map(str::trim)).collect();
+        let copies_null = text.lines().any(|l| l.contains("OpCopyObject") && l.split_whitespace().last().is_some_and(|v| nulls.contains(&v)));
+        assert!(!copies_null, "{text}");
+    }
+}

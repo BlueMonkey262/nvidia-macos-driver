@@ -108,6 +108,10 @@ impl<'a> ConstructionCtx<'a> {
             FinishConstruction::Primary,
         )
         .map_err(|failure| {
+            // Otherwise the error is lost when a later construction succeeds, though that shader may be a different one.
+            if crate::env_vars::retry_debug() {
+                eprintln!("[retry-debug] primary construction failed: {}", failure.error);
+            }
             match failure.kind {
                 FinishFailureKind::CfgConstruction => {
                     self.primary_cfg_construction_failure.set(true);

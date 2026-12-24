@@ -792,12 +792,19 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_sidecar(
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
     let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(san_ll);
     let mut parsed = LlModule::parse_with_stage_meta(&san_ll, kern, entry_name)?;
+    // As in the relooper tier below: without device addresses a uniform block reached through an argument buffer loads as a
+    // null constant, in a module that validates (MoltenVK's texture-and-uniform shaders: Minecraft's text and terrain).
+    let requires_device_addresses = requires_device_address_model(&parsed);
     mark_all_device_buffers_raw(&mut parsed, false);
+    let mut emitter = Emitter::new(parsed).with_known_plan_rejections(
+        known_ordinary_plan_rejections,
+        known_ownership_plan_rejections,
+    );
+    if requires_device_addresses {
+        emitter = emitter.with_bda_device_pointers();
+    }
     finalize_all_buffers_raw_emission(
-        Emitter::new(parsed).with_known_plan_rejections(
-            known_ordinary_plan_rejections,
-            known_ownership_plan_rejections,
-        ),
+        emitter,
         buffer_layouts,
         &san_ll,
     )
