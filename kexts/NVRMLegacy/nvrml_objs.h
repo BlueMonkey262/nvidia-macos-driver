@@ -34,6 +34,16 @@ public:
         for (uint32_t i = mix(c, h) & (cap - 1); t[i].h; i = (i + 1) & (cap - 1)) if (t[i].h == h && t[i].client == c) return &t[i];
         return nullptr;
     }
+    // Is there an object directly below h whose class ends in `low` (NVIDIA's engine classes: b0 decoder, b7 encoder)?
+    bool below(uint32_t c, uint32_t h, uint8_t low) const {
+        for (uint32_t i = 0; h && i < cap; i++) if (t[i].h && t[i].client == c && t[i].parent == h && (t[i].cls & 0xff) == low) return true;
+        return false;
+    }
+    // The channel of client c's nth object whose class ends in `low`, 0 when there are no more.
+    uint32_t above(uint32_t c, uint8_t low, uint32_t nth) const {
+        for (uint32_t i = 0; i < cap; i++) if (t[i].h && t[i].client == c && (t[i].cls & 0xff) == low && !nth--) return t[i].parent;
+        return 0;
+    }
     // Makes sure one more object fits: called before the RM creates it, so an object is never left unrecorded.
     bool room() {
         if (cap && used < cap / 4 * 3) return true;

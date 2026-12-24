@@ -1,0 +1,22 @@
+diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+@@ -862,6 +862,18 @@
+ 		/* USERD = the channel's control page, mapped from the channel object as NVIDIA's own driver does
+ 		 * (nvGpFifoChannel::MapControlRegisters: 0x200 bytes, uncached). No work-submit token: no doorbell. */
+ 		NV_CHECK(nvRmApiMapRegisters(&rm, pdev->hDevice, ctx->hChannel, 0, 0x200, &ctx->legacyUserD));
++		/* No channel group here (the legacy bridge has no context shares), so the interleave knob goes to the channel itself.
++		 * A refusal changes nothing. */
++		{
++			const char *hie = getenv("NVRM_TSG_Q0_HIGH");
++			if (!ctx->ceOnly && hie && (hie[0] == '1' || hie[0] == '0')) {
++				NvU32 was = ~0u, now = ~0u, lv = hie[0] == '1' ? 2 : 0;
++				(void)nvRmApiControl(&rm, ctx->hChannel, 0xa06f0110 /* GET_INTERLEAVE_LEVEL */, &was, sizeof was);
++				NV_STATUS r = nvRmApiControl(&rm, ctx->hChannel, 0xa06f0109 /* SET_INTERLEAVE_LEVEL */, &lv, sizeof lv);
++				(void)nvRmApiControl(&rm, ctx->hChannel, 0xa06f0110, &now, sizeof now);
++				fprintf(stderr, "nvrm: tsgsched channel 0x%x interleave %u -> 0x%x (was %d, is %d)\n", (unsigned)ctx->hChannel, (unsigned)lv, (unsigned)r, (int)was, (int)now);
++			}
++		}
+ 		goto legacy_channel_ready;
+ 	}
+ 	NVC36F_CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX_PARAMS notifParams = {

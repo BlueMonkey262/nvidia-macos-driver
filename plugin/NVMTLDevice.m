@@ -1667,22 +1667,19 @@ static void nvmtl_busy_write(IOSurfaceRef surf, NSUInteger plane, uint64_t seq, 
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_busy_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
 }
-static int nvmtl_busy_foreign(IOSurfaceRef surf, NSUInteger plane)
+// Waits until the process that draws the surface has finished. Returns whether another process has drawn it at all.
+static int nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
 {
     nvmtl_busy_tag t;
-    return nvmtl_busy_read(surf, plane, &t) && t.pid != getpid();
-}
-static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
-{
-    nvmtl_busy_tag t;
-    if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return;
+    if (!nvmtl_busy_read(surf, plane, &t) || t.pid == getpid()) return 0;
+    if (t.done) return 1;
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    if (t.stamp_ns <= t0 && t0 - t.stamp_ns > NVMTL_BUSY_STALE_NS) return;
+    if (t.stamp_ns <= t0 && t0 - t.stamp_ns > NVMTL_BUSY_STALE_NS) return 1;
     for (;;) {
         usleep(NVMTL_BUSY_POLL_US);
-        if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return;
+        if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return 1;
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        if (now - t0 > NVMTL_BUSY_WAIT_NS || (t.stamp_ns <= now && now - t.stamp_ns > NVMTL_BUSY_STALE_NS)) return;
+        if (now - t0 > NVMTL_BUSY_WAIT_NS || (t.stamp_ns <= now && now - t.stamp_ns > NVMTL_BUSY_STALE_NS)) return 1;
     }
 }
 // Shared family-VRAM imports (nvmtl_import_cache.h). NVMTL_SURF_IMPORT_CACHE=1 or 0 decides; unset, it is on where NVRMLegacy
@@ -1692,6 +1689,7 @@ static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
 // NVMTL_SURF_IMPORT_CACHE_MAX_MB (default 64, 16 below 8 GB of VRAM) are imported per wrapper as without the cache.
 #include "nvmtl_import_cache.h"
 #include <os/lock.h>
+void nvmtl_vk_imports_destroy_later(unsigned char (*gone)[NVMTL_IC_PAYLOAD], int n);   // nvmtl_vk.c, with the other such cache
 _Static_assert(sizeof(nvk_buffer) <= NVMTL_IC_PAYLOAD, "an import cache slot must hold a whole nvk_buffer");
 static nvmtl_ic g_ic;
 static os_unfair_lock g_ic_lock = OS_UNFAIR_LOCK_INIT;
@@ -1734,11 +1732,17 @@ static void nvmtl_ic_destroy_all(unsigned char (*gone)[NVMTL_IC_PAYLOAD], int n)
 }
 static void nvmtl_ic_expire_now(void)
 {
-    unsigned char gone[NVMTL_IC_SLOTS][NVMTL_IC_PAYLOAD];
-    os_unfair_lock_lock(&g_ic_lock);
-    const int n = nvmtl_ic_expire(&g_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), nvmtl_ic_idle_ns(), 0, gone, NVMTL_IC_SLOTS);
-    os_unfair_lock_unlock(&g_ic_lock);
-    nvmtl_ic_destroy_all(gone, n);
+    // looked through ten times a second, not for every texture: what has been idle for seconds can wait a little longer
+    static _Atomic uint64_t next;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); uint64_t due = atomic_load(&next);
+    if (now < due || !atomic_compare_exchange_strong(&next, &due, now + 100000000ull)) return;
+    unsigned char gone[64][NVMTL_IC_PAYLOAD]; int n;
+    do {
+        os_unfair_lock_lock(&g_ic_lock);
+        n = nvmtl_ic_expire(&g_ic, now, nvmtl_ic_idle_ns(), 0, gone, 64);
+        os_unfair_lock_unlock(&g_ic_lock);
+        nvmtl_vk_imports_destroy_later(gone, n);
+    } while (n == 64);
 }
 // The plane-0 family VRAM of `surf` as a buffer: the shared import when the cache is on and has one, else a new import.
 // Release with nvmtl_ic_put. 0 = ok.
@@ -1747,7 +1751,10 @@ static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
     const uint32_t sid = IOSurfaceGetID(surf);
     if (!nvmtl_ic_on() || need > nvmtl_ic_max_bytes()) return nvmtl_vk_surface_vram(sid, 0, need, out);
     nvmtl_ic_expire_now();
-    const uint64_t have = nvmtl_ic_cookie_read(surf);
+    os_unfair_lock_lock(&g_ic_lock);
+    const int known = nvmtl_ic_knows(&g_ic, sid);
+    os_unfair_lock_unlock(&g_ic_lock);
+    const uint64_t have = known ? nvmtl_ic_cookie_read(surf) : 0;
     os_unfair_lock_lock(&g_ic_lock);
     const int hit = have && nvmtl_ic_acquire(&g_ic, sid, need, have, out, sizeof *out);
     os_unfair_lock_unlock(&g_ic_lock);
@@ -1762,7 +1769,7 @@ static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
     os_unfair_lock_lock(&g_ic_lock);
     nvmtl_ic_insert(&g_ic, sid, need, cookie, (uintptr_t)out->buf, out, sizeof *out, evicted, &evicted_id);
     os_unfair_lock_unlock(&g_ic_lock);
-    if (evicted_id) nvmtl_ic_destroy_all(&evicted, 1);
+    if (evicted_id) nvmtl_vk_imports_destroy_later(&evicted, 1);
     return 0;
 }
 // A wrapper lets go of its buffer: 1 = the cache owns it now, 0 = it was never cached (destroy it).
@@ -1920,7 +1927,7 @@ static char nvmtl_surface_cache_key;
     if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
-    t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_clientWritten = nvmtl_busy_foreign(surf, plane) != 0; }
+    t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; }
     t->_plane = plane;
     t->_fmt = d.pixelFormat;
     t->_stex = t->_i.storage == 1;
@@ -2503,6 +2510,7 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
             (unsigned long)ad.offset, (unsigned long)ld.stride, (unsigned long)ld.stepFunction, (unsigned long)ld.stepRate];
     }
     ps->_vdesc = vdesc; ps->_descriptor = [d copy];
+    ps->_vertFn = (NVMTLFunction *)ps->_descriptor.vertexFunction; ps->_fragFn = (NVMTLFunction *)ps->_descriptor.fragmentFunction;
     /* _descriptor keeps the caller's (unlinked) functions; a pixel-sampler variant re-translates from these, the
      * stages the pipeline was actually built from (RenderBox's custom_fn fragments only translate once linked). */
     ps->_linkedVert = vf; ps->_linkedFrag = noFrag ? nil : ff;

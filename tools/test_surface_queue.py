@@ -22,7 +22,7 @@ static const char *test_progname(void){return "WindowServer";}
 static int markAnswer=-1; static NSMutableArray *markLog;
 // whether NVAccel publishes NVAccelSurfaceWait (its page-off waits for a pending surface): KERNEL_HALF=1 or 0
 static int nvmtl_vk_accel_surface_wait(void){return getenv("KERNEL_HALF")&&!strcmp(getenv("KERNEL_HALF"),"1");}
-static int nvmtl_vk_surface_gpu_mark(uint32_t sid,int pending){if(sid&&markLog)[markLog addObject:[NSString stringWithFormat:@"%u:%d",sid,pending]];return markAnswer;}
+static int nvmtl_vk_surface_gpu_mark(uint32_t sid,int pending,uint32_t times){(void)times;if(sid&&markLog)[markLog addObject:[NSString stringWithFormat:@"%u:%d",sid,pending]];return markAnswer;}
 static void nvlog(const char *f,...){(void)f;}
 struct __IOSurface {unsigned id,seed;};
 // the kernel dirty mark makes the surface device-current, and IOSurface moves the seed when that happens (measured on
@@ -114,6 +114,7 @@ int main(void){@autoreleasepool{
  assert([nvmtl_ws_pending_holds countForObject:@4]==2);
  nvmtl_surface_finish_writes(w1);
  assert(![markLog containsObject:@"4:0"]&&[nvmtl_ws_pending_holds countForObject:@4]==1);
+ assert([markLog.lastObject isEqual:@"4:2"]);        // the kernel hears that the older one has ended
  nvmtl_surface_finish_writes(w1);   // a second finish of the same buffer releases nothing more
  assert(![markLog containsObject:@"4:0"]&&[nvmtl_ws_pending_holds countForObject:@4]==1);
  nvmtl_surface_finish_writes(w2);
@@ -140,7 +141,7 @@ assert commit.index('_commitMarking = YES')<first_lock_end and second_lock<commi
 assert commit.count('nvmtl_vk_surface_dirty')==0
 pend=source[source.index('static void nvmtl_ws_mark_pending('):]
 pend=pend[:pend.index('\n}\n')]
-assert pend.index('nvmtl_vk_surface_dirty(')<pend.index('nvmtl_ws_mark(n.unsignedIntValue, YES)'), 'VRAM marks before pending marks'
+assert pend.index('nvmtl_vk_surface_dirty(')<pend.index('nvmtl_ws_mark(n.unsignedIntValue, 1, '), 'VRAM marks before pending marks'
 print('PASS: production commit order: kernel marks outside the class lock, VRAM marks before pending marks, records after both')
 with tempfile.TemporaryDirectory() as d:
  p=pathlib.Path(d);(p/'test.m').write_text(fixture+helpers+checks)

@@ -27,3 +27,4 @@ int  gpucopy_tile(GpuCopy *g, const GpuTile *p, int n);
 void gpucopy_target(GpuCopy *g, const void *owner, void *base, size_t size);
 // Wait until *p == want: a short spin, then sleeps, so that a waiting decoder does not keep a CPU core busy. False after 1 s.
 bool gpu_wait32(volatile NvU32 *p, NvU32 want);
+bool gpu_wait32_for(volatile NvU32 *p, NvU32 want, double ms);

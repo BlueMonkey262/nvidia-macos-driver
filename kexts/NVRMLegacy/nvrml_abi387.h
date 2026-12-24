@@ -33,6 +33,8 @@ static const NvrmlCtrl kNvrmlCtrls[] = {
     { 0x906f0106u, 104,  44 },   // NV906F GET_MMU_FAULT_INFO: no shader addresses
     { 0xa06f0103u,   3,   1 },   // NVA06F GPFIFO_SCHEDULE: bEnable only
     { 0xa06f0104u,   4,   4 },   // NVA06F BIND
+    { 0xa06f0109u,   4,   4 },   // NVA06F SET_INTERLEAVE_LEVEL: how often the caller's own channel gets its turn
+    { 0xa06f0110u,   4,   4 },   // NVA06F GET_INTERLEAVE_LEVEL
 };
 
 static inline const NvrmlCtrl *nvrml_ctrl_find(uint32_t cmd)

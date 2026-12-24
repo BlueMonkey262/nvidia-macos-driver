@@ -34,6 +34,8 @@ nap() { sleep "$1" & wait $!; }
 # picture the start keeps counting as failed.
 seen=0
 cut_short() {
+  # on a busy start one round of settle takes seconds, so the picture may have come after its last look
+  [ "${crashed:-0}" = 0 ] && [ "$(pictures)" -gt 0 ] && seen=1
   if [ "$seen" = 1 ]; then echo 0 > "$TRIES"; sync; say "shut down while checking, after a picture on the screen; counted as working"
   else say "shut down while checking, before a picture; counted as failed"; fi
   exit 0
@@ -44,7 +46,9 @@ cut_short() {
 settle() {
   local ws='' now frames blank i=0 crashed=0
   trap cut_short TERM
-  while [ $i -lt 23 ]; do
+  # 23 rounds, and up to 120 while the same login window lives without a picture: after a driver update every shader is
+  # translated again before the first one, which took longer than 23 s and counted a working start as failed
+  while [ $i -lt 23 ] || { [ $i -lt 120 ] && [ $crashed = 0 ] && [ -n "$ws" ] && [ "$(pictures)" -le 0 ] && ! { [ "$1" = restarted ] && logged_in; }; }; do
     nap 1; i=$((i + 1)); now=$(pgrep -x WindowServer)
     [ -n "$now" ] || continue                   # gone: a crash (another one follows) or the end of a shutdown
     [ -z "$ws" ] || [ "$now" = "$ws" ] || [ $i -le 8 ] || { crashed=1; seen=0; }

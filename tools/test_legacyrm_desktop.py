@@ -17,7 +17,7 @@ case $1 in
 esac'''
 
 
-def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', blank='1', cmd='run', logout=False, term=False, crash_loop=False):
+def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', blank='1', cmd='run', logout=False, term=False, crash_loop=False, late=0):
     with tempfile.TemporaryDirectory() as d:
         t = pathlib.Path(d); (t / 'bin').mkdir(); (t / 'sys').mkdir()
         keep = t / 'root/Library/NullMoth/legacyrm'; keep.mkdir(parents=True); (t / 'root/Library/LaunchDaemons').mkdir()
@@ -30,17 +30,18 @@ def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, cras
         if logout: (t / 'logout').touch()
         if term: (t / 'term').touch()
         if crash_loop: (t / 'crash').touch()
+        if late: (t / 'late').write_text(str(late))
         if tries is not None: (keep / 'desktop-tries').write_text(tries + '\n')
         (t / 'user').write_text(user + '\n'); (t / 'ws').write_text('100\n')
         kill = 'echo killed >> "$T/kills"; echo 200 > "$T/ws"' + ('; touch "$T/crash"' if crash else '') + ('; touch "$T/dock"' if login_at_kill else '')
-        tools = {'sysctl': SYSCTL, 'sleep': '[ -e "$T/term" ] && { echo x >> "$T/naps"; [ "$(wc -l < "$T/naps")" -ge 10 ] && { : > "$T/ws"; kill -TERM $PPID; exec /usr/bin/sleep 3; }; }; if [ -e "$T/logout" ]; then echo root > "$T/user"; [ -e "$T/dock" ] && mv "$T/dock" "$T/gone"; mv "$T/logout" "$T/out"; elif [ -e "$T/dock" ] || [ "$(cat "$T/user")" != root ]; then exec /bin/sleep 0.2; fi; [ -e "$T/crash" ] && echo $RANDOM$RANDOM > "$T/ws"; :', 'logger': ':', 'sync': ':', 'launchctl': ':',
+        tools = {'sysctl': SYSCTL, 'sleep': '[ -e "$T/late" ] && { echo x >> "$T/late_naps"; [ "$(wc -l < "$T/late_naps")" -lt "$(cat "$T/late")" ] || echo 50 > "$T/sys/debug.nvaccel_iop_ok"; }; [ -e "$T/term" ] && { echo x >> "$T/naps"; [ "$(wc -l < "$T/naps")" -ge 10 ] && { : > "$T/ws"; kill -TERM $PPID; exec /usr/bin/sleep 3; }; }; if [ -e "$T/logout" ]; then echo root > "$T/user"; [ -e "$T/dock" ] && mv "$T/dock" "$T/gone"; mv "$T/logout" "$T/out"; elif [ -e "$T/dock" ] || [ "$(cat "$T/user")" != root ]; then exec /bin/sleep 0.2; fi; [ -e "$T/crash" ] && echo $RANDOM$RANDOM > "$T/ws"; :', 'logger': ':', 'sync': ':', 'launchctl': ':',
                  'stat': 'cat "$T/user"', 'killall': kill,
                  'pgrep': 'case $2 in Dock) [ -e "$T/dock" ];; WindowServer) cat "$T/ws";; esac'}
         for n, b in tools.items():
             p = t / 'bin' / n; p.write_text('#!/bin/bash\n' + b + '\n'); p.chmod(0o755)
         s = t / 's.sh'; s.write_text(SCRIPT.read_text().replace('PATH=/usr/bin:/bin:/usr/sbin:/sbin;', f'PATH={t}/bin:/usr/bin:/bin;', 1))
         stays = (dock or user != 'root') and not logout
-        r = subprocess.run((['timeout', '2'] if stays else []) + ['bash', str(s), cmd], capture_output=True, text=True, timeout=20,
+        r = subprocess.run((['timeout', '2'] if stays else []) + ['bash', str(s), cmd], capture_output=True, text=True, timeout=90,
                            env={**os.environ, 'T': str(t), 'NULLMOTH_DESKTOP_ROOT': str(t / 'root'), 'NULLMOTH_DESKTOP_WAIT': '3'})
         rd = lambda p: p.read_text() if p.exists() else ''
         return dict(rc='waiting' if r.returncode == 124 else r.returncode, out=r.stdout, kills=rd(t / 'kills').count('killed'), tries=rd(keep / 'desktop-tries').strip(), writes=rd(t / 'writes').split(),
@@ -69,6 +70,10 @@ r = run(tries='1', frames='0'); arm('no frames is counted too', r['kills'] == 1 
 r = run(tries='2'); arm('after two failures it stays off', r['kills'] == 0 and not r['writes'] and r['tries'] == '2', r)
 r = run(tries='1', login_at_kill=True, frames='0'); arm('a login during the check counts as working', r['tries'] == '0', r)
 held = {'nvrml_hold': '1'}
+for n in (30, 100):
+    r = run(sysctls=held, late=n, frames='0'); arm(f'a first picture after {n} rounds still counts as working', r['tries'] == '0' and 'draws the desktop' in r['out'], r)
+r = run(sysctls=held, late=200, frames='0'); arm('a first picture after 200 rounds is too late', r['tries'] == '1' and 'did not settle' in r['out'], r)
+r = run(crash_loop=True, frames='0'); arm('a login window that keeps restarting gets no extra time', r['tries'] == '1', r)
 r = run(sysctls=held); arm('held back: the switches, then the release, and no restart', r['kills'] == 0 and r['writes'] == want + ['debug.nvrml_hold=0'] and r['tries'] == '0', r)
 r = run(sysctls=held, dock=False, frames='0'); arm('held back: a login window without frames is counted', r['kills'] == 0 and r['tries'] == '1', r)
 r = run(sysctls=held, crash=False, tries='2'); arm('held back after two failures: only the release', r['writes'] == ['debug.nvrml_hold=0'] and r['tries'] == '2', r)

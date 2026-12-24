@@ -38,6 +38,7 @@ static void nvrml_objs_free(void *p, size_t n) { IOFree(p, n); }
 #include "nvrm_gpuva_abi.h"
 #define NVRM_SS_KERNEL_ABI 1
 #include "nvrm_surfshare_abi.h"
+#include "nvrm_surf_delta.h"
 
 extern "C" {
 #include "nvtypes.h"
@@ -267,21 +268,42 @@ public:
     // The accelerator's side: one RM client, device and address space of the bridge's own. fKLock may be taken with
     // fLock held (NV_ESC_RM_DUP_OBJECT), never the other way round.
     IOLock *fKLock = nullptr;
-    NvU32 fKClient = 0, fKSpace = 0, fKNext = 0;
+    NvU32 fKClient = 0, fKSpace = 0;
+    volatile SInt32 fKNext = 0;
+    NvU32 nextObj() { return 0x4e4c1000u /* kKObjects */ + (NvU32)OSIncrementAtomic(&fKNext) % 0x100000u; }
     Grant *fGrants = nullptr;
     NvU64 fGranted = 0, fBudget = 0;
     bool kernelSideLocked();
     NV_STATUS grInfo(NVXXXX_CTRL_XXX_INFO *list, NvU32 n);
+    bool decodes(NvU32 engine);
+    NvU32 decoder();
+    NvU32 fDecoder = 0;
+    volatile SInt32 fDecoderResets[2] = {};   // begun, finished
     Grant *grantLocked(const void *handle) const;
     bool sharedWith(NvU32 hSrcClient, NvU32 hSrcObject, NvU32 hClient);
     IOReturn vramAlloc(struct NVRMVramRequest *r);
     IOReturn vramFree(struct NVRMVramRequest *r);
+    // Blocks made ahead (fReady) and blocks to free (fDead), both the work of one thread. Only new memory is made ready:
+    // a program may still hold a duplicate of a freed block. Under fKLock.
+    Grant *fReady = nullptr, *fDead = nullptr;
+    struct nvrml_stock fStock = {};
+    uint64_t fAsked = 0;               // when a block was last asked for, in ms
+    unsigned fTaken = 0, fMissed = 0, fMade = 0, fDeadCount = 0;
+    enum { kDeadMost = 64 };           // more than this are freed without waiting for a quiet moment
+    bool fKeeper = false, fKeeperStop = false;
+    Grant *grantMake(NvU64 len, NV_STATUS *st, const char **why);
+    void grantUnmake(Grant *g);
+    bool grantDropLocked();
+    bool keepOnceLocked(uint64_t now);
+    unsigned stock(char *b, unsigned cap);
+    static void keeperThread(void *self, wait_result_t);
     IOReturn gpuVa(const OSSymbol *fn, struct NVRMGpuVaRequest *g);
     IOReturn surfShare(struct NVRMSurfShareRm *r);
     IOReturn surfPageoff(struct NVRMSurfPageoff *p);
+    IOReturn surfPageon(struct NVRMSurfPageon *p);
 
     // The bridge's own copy-engine channel, opened with the kernel side. fCeLock is held for one whole copy and is taken
-    // without fKLock, or inside it (vramAlloc); fKLock is never taken with fCeLock held.
+    // without fKLock, or inside it (while the channel opens); fKLock is never taken with fCeLock held.
     IOLock *fCeLock = nullptr;
     IOLock *fCeNap = nullptr;          // only for the short sleeps of ceWait
     bool fCeUp = false;
@@ -577,13 +599,22 @@ static int statusSysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvrml_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, statusSysctl, "A",
             "load, power, clocks, memory and link of the card; see nvrml_status.h");
+static int stockSysctl SYSCTL_HANDLER_ARGS
+{
+    char b[192];
+    if (req->newptr) return EPERM;
+    if (!gStatusOf) return ENXIO;
+    return SYSCTL_OUT(req, b, gStatusOf->stock(b, sizeof b) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrml_stock, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, stockSysctl, "A",
+            "video memory kept ready for new surfaces");
 
 void NVRMLegacy::sysctlsGone()
 {
     if (!fSysctl) return;
     sysctl_unregister_oid(&sysctl__debug_nvrml_hold);
     sysctl_unregister_oid(&sysctl__debug_nvrml_calls);
-    if (gStatusOf == this) { sysctl_unregister_oid(&sysctl__debug_nvrml_status); gStatusOf = nullptr; }
+    if (gStatusOf == this) { sysctl_unregister_oid(&sysctl__debug_nvrml_status); sysctl_unregister_oid(&sysctl__debug_nvrml_stock); gStatusOf = nullptr; }
     fSysctl = false;
 }
 
@@ -617,7 +648,7 @@ bool NVRMLegacy::start(IOService *provider)
     PE_parse_boot_argn("nvrmlearly", &early, sizeof early);
     sysctl_register_oid(&sysctl__debug_nvrml_hold);
     sysctl_register_oid(&sysctl__debug_nvrml_calls);
-    if (!gStatusOf) { gStatusOf = this; sysctl_register_oid(&sysctl__debug_nvrml_status); }
+    if (!gStatusOf) { gStatusOf = this; sysctl_register_oid(&sysctl__debug_nvrml_status); sysctl_register_oid(&sysctl__debug_nvrml_stock); }
     fSysctl = true;
     if (hybrid && accel && early && OSCompareAndSwap(0, 1, &gHold)) { fHolding = true; getResourceService()->adjustBusy(1); }
     thread_t t;
@@ -686,13 +717,21 @@ void NVRMLegacy::stop(IOService *provider)
         IOLockUnlock(fLock);
         sysctlsGone();
     }
+    if (fKLock) {
+        IOLockLock(fKLock);
+        fKeeperStop = true;
+        IOLockWakeup(fKLock, &fKeeper, false);
+        while (fKeeper) IOLockSleep(fKLock, &fKeeperStop, THREAD_UNINT);
+        IOLockUnlock(fKLock);
+    }
     fCeUp = false;
     if (fStClient) NvRmFree(fStClient, fStClient, fStClient);
     fStClient = 0;
     if (fStLock) { IOLockFree(fStLock); fStLock = nullptr; }
     if (fKClient) NvRmFree(fKClient, fKClient, fKClient);   // everything under it goes with it
     fKClient = fKSpace = 0;
-    while (Grant *g = fGrants) { fGrants = g->next; IOFree(g, sizeof *g); }
+    Grant **const lists[] = { &fGrants, &fReady, &fDead };
+    for (Grant **l : lists) while (Grant *g = *l) { *l = g->next; IOFree(g, sizeof *g); }
     if (fKLock) { IOLockFree(fKLock); fKLock = nullptr; }
     if (fCeLock) { IOLockFree(fCeLock); fCeLock = nullptr; }
     if (fCeNap) { IOLockFree(fCeNap); fCeNap = nullptr; }
@@ -755,6 +794,7 @@ IOReturn NVRMLegacy::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
             return gpuVa(fn, (struct NVRMGpuVaRequest *)p1);
         if (fn->isEqualTo(NVRM_SS_FN_RM)) return surfShare((struct NVRMSurfShareRm *)p1);
         if (fn->isEqualTo(NVRM_SS_FN_PAGEOFF)) return surfPageoff((struct NVRMSurfPageoff *)p1);
+        if (fn->isEqualTo(NVRM_SS_FN_PAGEON)) return surfPageon((struct NVRMSurfPageon *)p1);
     }
     // Anything else (nvScanoutInfo, nvFlipToSurface, ...) gets IOService's answer: unsupported.
     return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
@@ -796,6 +836,14 @@ bool NVRMLegacy::kernelSideLocked()
     fCeUp = !why;
     if (why) LOG("copy engine: not available, the CPU copies instead: %s (status 0x%x)", why, st);
     else LOG("copy engine: ready (class 0x%x)", fCeClass);
+    int stock = 1;
+    PE_parse_boot_argn("nvrmlstock", &stock, sizeof stock);
+    fStock.most = fBudget / 32;
+    thread_t t = THREAD_NULL;
+    if (stock && !fKeeper && !fKeeperStop) {
+        fKeeper = true;
+        if (kernel_thread_start(keeperThread, this, &t) == KERN_SUCCESS) thread_deallocate(t); else fKeeper = false;
+    }
     return true;
 }
 
@@ -811,7 +859,7 @@ NV_STATUS NVRMLegacy::ceMap(NvU32 hMemory, NvU64 len, bool system, NvU32 *hVirt,
     m.type = NVOS32_TYPE_IMAGE;
     m.flags = NVOS32_ALLOC_FLAGS_VIRTUAL;
     m.size = len;
-    const NvU32 h = kKObjects + fKNext++ % 0x100000u;
+    const NvU32 h = nextObj();
     NV_STATUS st = allocMem(fKClient, kKDevice, h, 0x50a0 /* NV50_MEMORY_VIRTUAL */, &m);
     if (st != NV_OK) return st;
     NvU64 at = 0;
@@ -824,7 +872,7 @@ NV_STATUS NVRMLegacy::ceMap(NvU32 hMemory, NvU64 len, bool system, NvU32 *hVirt,
 
 NV_STATUS NVRMLegacy::ceSysmem(NvU64 len, uint8_t **kva, NvU64 *va, NvU32 *h)
 {
-    *h = kKObjects + fKNext++ % 0x100000u;
+    *h = nextObj();
     void *p = nullptr;
     NvU64 limit = len - 1;
     NvU32 virt = 0;
@@ -851,7 +899,7 @@ const char *NVRMLegacy::ceOpenLocked(NV_STATUS *st)
     if (!chan || !fCeClass) return "no copy class for this chip";
     void *none = nullptr;
     NvU64 limit = 0;
-    const NvU32 whole = kKObjects + fKNext++ % 0x100000u, wholeDma = kKObjects + fKNext++ % 0x100000u;
+    const NvU32 whole = nextObj(), wholeDma = nextObj();
     if ((*st = NvRmAllocMemory64(fKClient, kKDevice, whole, 0x0070, 0x11010, &none, &limit)) != NV_OK) return "address space";
     if ((*st = NvRmAllocContextDma2(fKClient, wholeDma, 0x0002, DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE), whole, 0, limit)) != NV_OK)
         return "address space object";
@@ -859,7 +907,7 @@ const char *NVRMLegacy::ceOpenLocked(NV_STATUS *st)
     if ((*st = ceSysmem(kCeControl, &fCeCtl, &fCeCtlVa, &hCtl)) != NV_OK) return "control memory";
     if ((*st = ceSysmem((NvU64)kCePiece * kCePieces, &fCeStage, &fCeStageVa, &hStage)) != NV_OK) return "staging memory";
     bzero(fCeCtl, kCeControl);
-    const NvU32 err = kKObjects + fKNext++ % 0x100000u;
+    const NvU32 err = nextObj();
     if ((*st = NvRmAllocContextDma2(fKClient, err, 0x0002, DRF_DEF(OS03, _FLAGS, _MAPPING, _KERNEL) | DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE),
                                     hCtl, kCeNotify, 0xfff)) != NV_OK) return "error notifier";
     // A copy engine of its own, so a copy never waits behind drawing. This RM numbers its engines differently from the
@@ -883,7 +931,7 @@ const char *NVRMLegacy::ceOpenLocked(NV_STATUS *st)
         if (!copy) continue;
         NV_CHANNEL_ALLOC_PARAMS c = {};
         c.hObjectError = err; c.hObjectBuffer = wholeDma; c.gpFifoOffset = fCeCtlVa; c.gpFifoEntries = kCeRing;
-        const NvU32 hChan = kKObjects + fKNext++ % 0x100000u;
+        const NvU32 hChan = nextObj();
         if ((*st = NvRmAlloc(fKClient, kKDevice, hChan, chan, &c)) != NV_OK) { step = "channel"; continue; }
         NVB0B5_ALLOCATION_PARAMETERS ce = {};
         ce.version = NVB0B5_ALLOCATION_PARAMETERS_VERSION_1; ce.engineType = types[i];
@@ -891,7 +939,7 @@ const char *NVRMLegacy::ceOpenLocked(NV_STATUS *st)
         bind.engineType = types[i];
         NvU8 on = 1;   // GPFIFO_SCHEDULE is one byte here (nvrml_abi387.h)
         void *regs = nullptr;
-        if ((*st = NvRmAlloc(fKClient, hChan, kKObjects + fKNext++ % 0x100000u, fCeClass, &ce)) != NV_OK) step = "copy object";
+        if ((*st = NvRmAlloc(fKClient, hChan, nextObj(), fCeClass, &ce)) != NV_OK) step = "copy object";
         else if ((*st = NvRmControl(fKClient, hChan, NVA06F_CTRL_CMD_BIND, &bind, sizeof bind)) != NV_OK) step = "bind";
         else if ((*st = NvRmControl(fKClient, hChan, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &on, sizeof on)) != NV_OK) step = "schedule";
         else if ((*st = NvRmMapMemory(fKClient, kKDevice, hChan, 0, 0x200, &regs, 0)) != NV_OK || !regs) step = "channel registers";
@@ -984,10 +1032,166 @@ NV_STATUS NVRMLegacy::grInfo(NVXXXX_CTRL_XXX_INFO *list, NvU32 n)
     return st;
 }
 
+// Is this one of the RM's engine numbers for a video decoder (its class list has a class ending in b0)?
+bool NVRMLegacy::decodes(NvU32 engine)
+{
+    IOLockLock(fKLock);
+    const bool up = kernelSideLocked();
+    const NvU32 c = fKClient;
+    IOLockUnlock(fKLock);
+    NvU32 cls[64] = {};
+    NV2080_CTRL_GPU_GET_ENGINE_CLASSLIST_PARAMS p = {};
+    p.engineType = engine; p.numClasses = 64; p.classList = NV_PTR_TO_NvP64(cls);
+    if (!up || NvRmControl(c, kKSubdevice, NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST, &p, sizeof p) != NV_OK) return false;
+    for (NvU32 i = 0; i < NV_MIN(p.numClasses, (NvU32)64); i++) if ((cls[i] & 0xff) == 0xb0) return true;
+    return false;
+}
+
+// The RM's number of the first video decoder, 0 = none.
+NvU32 NVRMLegacy::decoder()
+{
+    for (NvU32 e = 1; !fDecoder && e < 64; e++) if (decodes(e)) fDecoder = e;
+    return fDecoder;
+}
+
 Grant *NVRMLegacy::grantLocked(const void *handle) const
 {
     for (Grant *g = fGrants; g; g = g->next) if (g == handle) return g;
     return nullptr;
+}
+
+static uint64_t nowMs() { uint64_t t = 0, ns = 0; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return ns / 1000000; }
+
+// Allocates, maps and clears one block. Needs no lock; the caller has counted it in fGranted.
+Grant *NVRMLegacy::grantMake(NvU64 len, NV_STATUS *st, const char **why)
+{
+    Grant *g = (Grant *)IOMallocZero(sizeof *g);
+    if (!g) { *why = "no kernel memory"; return nullptr; }
+    NV_MEMORY_ALLOCATION_PARAMS m = {};
+    m.owner = fKClient;
+    m.type = NVOS32_TYPE_IMAGE;
+    m.size = len;
+    m.alignment = NVRML_VRAM_GRAIN;
+    m.flags = NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
+    // One physical run: NVAccel gives the family a single base address for the block.
+    m.attr = DRF_DEF(OS32, _ATTR, _LOCATION, _VIDMEM) | DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS)
+           | DRF_DEF(OS32, _ATTR, _FORMAT, _PITCH) | DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
+    const NvU32 h = nextObj();
+    *why = "NvRmAlloc";
+    *st = allocMem(fKClient, kKDevice, h, 0x0040 /* NV01_MEMORY_LOCAL_USER */, &m);
+    if (*st != NV_OK) { IOFree(g, sizeof *g); return nullptr; }
+    g->hMemory = h; g->len = len;
+    *why = "NvRmMapMemory";
+    *st = NvRmMapMemory(fKClient, kKDevice, h, 0, len, &g->kva, 0);
+    if (*st != NV_OK) g->kva = nullptr;
+    if (g->kva) {
+        *why = "the mapping is not one physical run";
+        const ppnum_t first = pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)g->kva);
+        bool run = first != 0;
+        for (NvU64 o = PAGE_SIZE; run && o < len; o += PAGE_SIZE)
+            run = pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)g->kva + o) == first + (ppnum_t)(o / PAGE_SIZE);
+        if (run) {
+            // Old contents belong to someone else, and a dead aperture must not be handed out.
+            volatile NvU64 *q = (volatile NvU64 *)g->kva;
+            if (fCeUp) ceMap(h, len, false, &g->hCeVirt, &g->ceVa);
+            if (!g->ceVa || !ceClear(g->ceVa, len)) for (NvU64 i = 0; i < len / 8; i++) q[i] = 0;
+            q[0] = 0x5A5AA5A5C0FFEE01ull;
+            *why = "a written value did not read back";
+            run = q[0] == 0x5A5AA5A5C0FFEE01ull;
+            q[0] = 0;
+        }
+        if (run) { g->phys = ptoa_64(first) + ((uintptr_t)g->kva & PAGE_MASK); return g; }
+    }
+    grantUnmake(g);
+    return nullptr;
+}
+
+void NVRMLegacy::grantUnmake(Grant *g)
+{
+    if (g->ceVa) { NvRmUnmapMemoryDma(fKClient, kKDevice, g->hCeVirt, g->hMemory, 0, g->ceVa); NvRmFree(fKClient, kKDevice, g->hCeVirt); }
+    if (g->kva) NvRmUnmapMemory(fKClient, kKDevice, g->hMemory, g->kva, 0);
+    NvRmFree(fKClient, kKDevice, g->hMemory);          // a duplicate keeps the memory itself alive
+    IOFree(g, sizeof *g);
+}
+
+// Frees one block that nobody uses, for a request that does not fit. False when there is none.
+bool NVRMLegacy::grantDropLocked()
+{
+    Grant *d = fDead;
+    if (d) { fDead = d->next; fDeadCount--; }
+    else if ((d = fReady)) {
+        fReady = d->next;
+        for (auto &e : fStock.s) if (e.len == d->len && e.have) { e.have--; e.keep = 0; fStock.bytes -= d->len; break; }
+    } else return false;
+    fGranted -= d->len;
+    grantUnmake(d);
+    return true;
+}
+
+unsigned NVRMLegacy::stock(char *b, unsigned cap)
+{
+    IOLockLock(fKLock);
+    const int n = snprintf(b, cap, "taken %u missed %u made %u ready %llu KB of %llu MB waiting %u granted %llu MB", fTaken, fMissed, fMade,
+                           fStock.bytes >> 10, fStock.most >> 20, fDeadCount, fGranted >> 20);
+    IOLockUnlock(fKLock);
+    return n < 0 ? 0 : (unsigned)n < cap ? (unsigned)n : cap - 1;
+}
+
+// One piece of the thread's work, with fKLock dropped while the RM is busy. False when there is nothing to do.
+bool NVRMLegacy::keepOnceLocked(uint64_t now)
+{
+    // What is missing comes before what is to be freed, unless that piles up.
+    NvU64 len = fDeadCount > kDeadMost ? 0 : nvrml_stock_make(&fStock);
+    if (len && nvrml_vram_admit(len, fGranted, fBudget / 2) != len) len = 0;
+    Grant *g = len ? nullptr : fDead;
+    if (g) { fDead = g->next; fDeadCount--; }
+    else if (len) {}
+    else if (const NvU64 old = nvrml_stock_drop(&fStock, now, 300000)) {
+        for (Grant **p = &fReady; *p; p = &(*p)->next) if ((*p)->len == old) { g = *p; *p = g->next; break; }
+    }
+    if (g) {
+        const NvU64 freed = g->len;
+        IOLockUnlock(fKLock);
+        grantUnmake(g);
+        IOLockLock(fKLock);
+        fGranted -= freed;
+        return true;
+    }
+    if (!len) return false;
+    fGranted += len;
+    IOLockUnlock(fKLock);
+    NV_STATUS st = NV_OK;
+    const char *why = "";
+    g = grantMake(len, &st, &why);
+    IOLockLock(fKLock);
+    if (!g) { fGranted -= len; fStock.most = 0; LOG("accelerator memory: nothing is kept ready any more: %s (status 0x%x)", why, st); return false; }
+    fMade++;
+    if (nvrml_stock_made(&fStock, len)) { g->next = fReady; fReady = g; }
+    else { g->next = fDead; fDead = g; fDeadCount++; }
+    return true;
+}
+
+// Works only after 3 ms without a request: the RM does one thing at a time, and a program that waits goes first.
+void NVRMLegacy::keeperThread(void *self, wait_result_t)
+{
+    NVRMLegacy *me = (NVRMLegacy *)self;
+    IOLockLock(me->fKLock);
+    while (!me->fKeeperStop) {
+        const uint64_t now = nowMs();
+        unsigned nap = 2;
+        if (now >= me->fAsked + 3 || me->fDeadCount > kDeadMost) {
+            nvrml_stock_quiet(&me->fStock);
+            if (me->keepOnceLocked(now)) continue;
+            nap = 60000;
+        }
+        uint64_t until = 0;
+        clock_interval_to_deadline(nap, kMillisecondScale, &until);
+        IOLockSleepDeadline(me->fKLock, &me->fKeeper, until, THREAD_UNINT);
+    }
+    me->fKeeper = false;
+    IOLockWakeup(me->fKLock, &me->fKeeperStop, false);
+    IOLockUnlock(me->fKLock);
+    thread_terminate(current_thread());
 }
 
 IOReturn NVRMLegacy::vramAlloc(struct NVRMVramRequest *r)
@@ -995,71 +1199,45 @@ IOReturn NVRMLegacy::vramAlloc(struct NVRMVramRequest *r)
     if (r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnUnsupported;
     r->phys = r->actualSize = r->mappedTotal = r->allocationCookie = 0;
     r->kva = r->handle = nullptr;
-    Grant *g = (Grant *)IOMallocZero(sizeof *g);
-    if (!g) return kIOReturnNoMemory;
-    IOLockLock(fKLock);
+    Grant *g = nullptr;
     const char *why = "the RM is not ready";
     NV_STATUS st = NV_OK;
+    IOLockLock(fKLock);
     if (kernelSideLocked()) {
-        const NvU64 len = nvrml_vram_admit(r->size, fGranted, fBudget);
+        fAsked = nowMs();
         why = "the BAR1 budget is spent";
-        if (len) {
-            NV_MEMORY_ALLOCATION_PARAMS m = {};
-            m.owner = fKClient;
-            m.type = NVOS32_TYPE_IMAGE;
-            m.size = len;
-            m.alignment = NVRML_VRAM_GRAIN;
-            m.flags = NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
-            // One physical run: NVAccel gives the family a single base address for the block.
-            m.attr = DRF_DEF(OS32, _ATTR, _LOCATION, _VIDMEM) | DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS)
-                   | DRF_DEF(OS32, _ATTR, _FORMAT, _PITCH) | DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
-            const NvU32 h = kKObjects + fKNext++ % 0x100000u;
-            why = "NvRmAlloc";
-            st = allocMem(fKClient, kKDevice, h, 0x0040 /* NV01_MEMORY_LOCAL_USER */, &m);
-            if (st == NV_OK) {
-                why = "NvRmMapMemory";
-                st = NvRmMapMemory(fKClient, kKDevice, h, 0, len, &g->kva, 0);
-                if (st == NV_OK && g->kva) {
-                    why = "the mapping is not one physical run";
-                    const ppnum_t first = pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)g->kva);
-                    bool run = first != 0;
-                    for (NvU64 o = PAGE_SIZE; run && o < len; o += PAGE_SIZE)
-                        run = pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)g->kva + o) == first + (ppnum_t)(o / PAGE_SIZE);
-                    if (run) {
-                        // Old contents belong to someone else, and a dead aperture must not be handed out.
-                        volatile NvU64 *q = (volatile NvU64 *)g->kva;
-                        if (fCeUp) ceMap(h, len, false, &g->hCeVirt, &g->ceVa);
-                        if (!g->ceVa || !ceClear(g->ceVa, len)) for (NvU64 i = 0; i < len / 8; i++) q[i] = 0;
-                        q[0] = 0x5A5AA5A5C0FFEE01ull;
-                        why = "a written value did not read back";
-                        run = q[0] == 0x5A5AA5A5C0FFEE01ull;
-                        q[0] = 0;
-                    }
-                    if (run) {
-                        g->hMemory = h; g->len = len;
-                        g->phys = ptoa_64(first) + ((uintptr_t)g->kva & PAGE_MASK);
-                        g->next = fGrants; fGrants = g;
-                        fGranted += len;
-                        r->handle = g; r->kva = g->kva; r->phys = g->phys; r->actualSize = len; r->mappedTotal = fGranted;
-                        // NVAccel tells "the plugin drew into this memory" by this number: 0 means nobody ever did, and
-                        // the display then shows the surface's empty system-memory copy (a black screen).
-                        static unsigned long long cookies;     // under fKLock
-                        r->allocationCookie = ++cookies;
-                    } else {
-                        if (g->ceVa) { NvRmUnmapMemoryDma(fKClient, kKDevice, g->hCeVirt, h, 0, g->ceVa); NvRmFree(fKClient, kKDevice, g->hCeVirt); }
-                        NvRmUnmapMemory(fKClient, kKDevice, h, g->kva, 0);
-                    }
-                }
-                if (!r->handle) NvRmFree(fKClient, kKDevice, h);
-            }
+        NvU64 len = nvrml_vram_admit(r->size, 0, fBudget);
+        if (len && fKeeper && nvrml_stock_len(len) <= fStock.most) len = nvrml_stock_len(len);
+        if (const NvU64 ready = len && fKeeper ? nvrml_stock_take(&fStock, len, fAsked) : 0) {
+            for (Grant **p = &fReady; *p; p = &(*p)->next) if ((*p)->len == ready) { g = *p; *p = g->next; fTaken++; break; }
         }
+        // What waits to be freed or used counts as granted, so it goes first when the rest does not fit.
+        if (!g) fMissed++;
+        while (!g && len) {
+            if (!nvrml_vram_admit(len, fGranted, fBudget)) { if (grantDropLocked()) continue; break; }
+            fGranted += len;
+            IOLockUnlock(fKLock);
+            g = grantMake(len, &st, &why);
+            IOLockLock(fKLock);
+            if (g) break;
+            fGranted -= len;
+            if (!grantDropLocked()) break;
+        }
+        if (g) {
+            g->next = fGrants; fGrants = g;
+            r->handle = g; r->kva = g->kva; r->phys = g->phys; r->actualSize = g->len; r->mappedTotal = fGranted;
+            // NVAccel tells "the plugin drew into this memory" by this number: 0 means nobody ever did, and
+            // the display then shows the surface's empty system-memory copy (a black screen).
+            static unsigned long long cookies;     // under fKLock
+            r->allocationCookie = ++cookies;
+        }
+        IOLockWakeup(fKLock, &fKeeper, false);
     }
     IOLockUnlock(fKLock);
-    if (r->handle) return kIOReturnSuccess;
+    if (g) return kIOReturnSuccess;
     static unsigned refused;
     if (refused++ < 8 || (refused & 255) == 0)
         LOG("accelerator memory: %llu bytes refused: %s (status 0x%x, #%u)", r->size, why, st, refused);
-    IOFree(g, sizeof *g);
     return kIOReturnNoMemory;
 }
 
@@ -1071,11 +1249,10 @@ IOReturn NVRMLegacy::vramFree(struct NVRMVramRequest *r)
     if (g) {
         for (Grant **p = &fGrants; *p; p = &(*p)->next) if (*p == g) { *p = g->next; break; }
         while (g->busy) IOLockSleep(fKLock, &g->busy, THREAD_UNINT);
-        fGranted -= g->len;
-        if (g->ceVa) { NvRmUnmapMemoryDma(fKClient, kKDevice, g->hCeVirt, g->hMemory, 0, g->ceVa); NvRmFree(fKClient, kKDevice, g->hCeVirt); }
-        NvRmUnmapMemory(fKClient, kKDevice, g->hMemory, g->kva, 0);
-        NvRmFree(fKClient, kKDevice, g->hMemory);          // a duplicate keeps the memory itself alive
-        IOFree(g, sizeof *g);
+        if (fKeeper) {
+            g->next = fDead; fDead = g; fDeadCount++;
+            IOLockWakeup(fKLock, &fKeeper, false);
+        } else { fGranted -= g->len; grantUnmake(g); }
     }
     IOLockUnlock(fKLock);
     if (!g) return kIOReturnBadArgument;
@@ -1109,7 +1286,7 @@ IOReturn NVRMLegacy::gpuVa(const OSSymbol *fn, struct NVRMGpuVaRequest *g)
                 m.alignment = g->align;
                 m.flags |= NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
             }
-            const NvU32 h = kKObjects + fKNext++ % 0x100000u;
+            const NvU32 h = nextObj();
             st = allocMem(fKClient, kKDevice, h, 0x50a0 /* NV50_MEMORY_VIRTUAL */, &m);
             if (st == NV_OK) { g->hVirt = h; g->gpuva = m.offset; }
         }
@@ -1225,6 +1402,49 @@ IOReturn NVRMLegacy::surfPageoff(struct NVRMSurfPageoff *p)
     return kIOReturnSuccess;
 }
 
+// The other way for a few pieces: what a program changed in a picture it had locked. At most NVSD_MAX_BYTES, which fits the
+// staging memory at once.
+IOReturn NVRMLegacy::surfPageon(struct NVRMSurfPageon *p)
+{
+    if (p->version != NVRM_SS_RM_VERSION) { p->status = NVRM_SS_BAD_VERSION; return kIOReturnSuccess; }
+    p->status = NVRM_SS_OFF;
+    if (p->kapiDevice != this || !p->from || !p->runs || p->runCount > NVSD_RUNS) return kIOReturnSuccess;
+    NvU64 total = 0;
+    for (NvU64 i = 0; i < p->runCount; i++) {
+        if (!p->runs[i].len || (NvU64)p->runs[i].off + p->runs[i].len > p->length) return kIOReturnSuccess;
+        total += p->runs[i].len;
+    }
+    if (total > (NvU64)kCePiece * kCePieces) return kIOReturnSuccess;
+    IOLockLock(fKLock);
+    Grant *g = grantLocked(p->kapiMemory);
+    if (!g) p->status = NVRM_SS_NO_VRAM;
+    else if (p->length > g->len) { p->status = NVRM_SS_TOO_SMALL; g = nullptr; }
+    else g->busy++;
+    IOLockUnlock(fKLock);
+    if (!g) return kIOReturnSuccess;
+    if (g->ceVa) {
+        IOLockLock(fCeLock);
+        bool ok = fCeUp;
+        NvU32 last = fCeSeq, unseen = 0;
+        NvU64 at = 0;
+        for (NvU64 i = 0; ok && i < p->runCount; i++)
+            for (NvU32 done = 0; ok && done < p->runs[i].len; ) {
+                const NvU32 left = p->runs[i].len - done, n = left < kCePiece ? left : (NvU32)kCePiece, off = p->runs[i].off + done;
+                if (unseen == kCePieces) { ok = ceWait(last); unseen = 0; if (!ok) break; }
+                memcpy(fCeStage + at, p->from + off, n);
+                last = ceSend(fCeStageVa + at, g->ceVa + off, n);
+                at += n; done += n; unseen++;
+            }
+        if (unseen && fCeUp) ok = ceWait(last, 150) && ok;
+        IOLockUnlock(fCeLock);
+        if (ok) p->status = 0;
+    }
+    IOLockLock(fKLock);
+    if (!--g->busy) IOLockWakeup(fKLock, &g->busy, false);
+    IOLockUnlock(fKLock);
+    return kIOReturnSuccess;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Connection
 
@@ -1293,6 +1513,16 @@ IOReturn NVRMLegacyClient::clientClose(void)
         // pages are let go last: until the RM has freed them the GPU can still write to them.
         for (NvU32 &h : fClients) {
             if (!h) continue;
+            // A decoder channel still here belongs to a program that was killed or crashed, perhaps in the middle of a picture.
+            // Freed like that, H.264 left the engine and then the encoder unusable until a restart.
+            NvU32 ch;
+            for (NvU32 n = 0; (ch = fObjs.above(h, 0xb0, n)); n++) {
+                struct { NvU32 engine, subdevice; } r = { fOwner->decoder(), 0 };
+                OSIncrementAtomic(&fOwner->fDecoderResets[0]);
+                const NV_STATUS st = r.engine ? NvRmControl(h, ch, NV906F_CTRL_CMD_RESET_CHANNEL, &r, sizeof r) : NV_ERR_NOT_SUPPORTED;
+                OSIncrementAtomic(&fOwner->fDecoderResets[1]);
+                LOG("pid %d went away with a decoder: engine %u reset -> %#x", fPid, r.engine, st);
+            }
             releaseMaps(h, 0);
             NvRmFree(h, h, h);
             releaseHostMem(h, 0);
@@ -1392,6 +1622,7 @@ IOReturn NVRMLegacyClient::sEsc(OSObject *target, void *, IOExternalMethodArgume
 
 // Largest parameter block a pass-through control may carry (the V2 list controls are the biggest, ~1 KB).
 enum { kMaxCtrlParams = 4096 };
+enum : NvU32 { kCtrlDecoderResets = 0x4e4d0001 };   // vendor/nvenc/src/channel.c has the same number
 
 NV_STATUS NVRMLegacyClient::control(NVOS54_PARAMETERS *p, void *kparams)
 {
@@ -1469,6 +1700,27 @@ NV_STATUS NVRMLegacyClient::control(NVOS54_PARAMETERS *p, void *kparams)
         if (st == NV_OK && copyout(clk, list, bytes)) return NV_ERR_INVALID_ADDRESS;
         return st;
     }
+    case NV906F_CTRL_CMD_RESET_CHANNEL: {
+        // The way out for a video decoder that stopped in the middle of a picture. Without it the RM waits for the engine
+        // when the channel is freed, holding its lock, and the desktop stands still. Only for a decoder's own channel.
+        struct { NvU32 engine, subdevice; } r;   // this RM's block; the reason came later
+        if (p->paramsSize != sizeof r) return NV_ERR_INVALID_PARAM_STRUCT;
+        if (!fObjs.below(p->hClient, p->hObject, 0xb0)) return NV_ERR_INSUFFICIENT_PERMISSIONS;
+        memcpy(&r, kparams, sizeof r);
+        if (r.subdevice || !fOwner->decodes(r.engine)) return NV_ERR_INVALID_ARGUMENT;
+        OSIncrementAtomic(&fOwner->fDecoderResets[0]);
+        const NV_STATUS st = NvRmControl(p->hClient, p->hObject, p->cmd, &r, sizeof r);
+        OSIncrementAtomic(&fOwner->fDecoderResets[1]);
+        LOG("pid %d: decoder engine %u reset -> %#x", fPid, r.engine, st);
+        return st;
+    }
+    case kCtrlDecoderResets:
+        // Not the RM's: how many resets of the decoder engine have begun and finished. A picture of another program that a
+        // reset cut short is reported complete, every block of it, so its owner compares this from before and after.
+        if (p->paramsSize != 2 * sizeof(NvU32)) return NV_ERR_INVALID_PARAM_STRUCT;
+        ((NvU32 *)kparams)[1] = (NvU32)OSAddAtomic(0, &fOwner->fDecoderResets[1]);   // first: one under way then shows as a difference
+        ((NvU32 *)kparams)[0] = (NvU32)OSAddAtomic(0, &fOwner->fDecoderResets[0]);
+        return NV_OK;
     case NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2: {
         if (p->paramsSize != sizeof(NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS)) return NV_ERR_INVALID_PARAM_STRUCT;
         auto *v2 = (NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS *)kparams;

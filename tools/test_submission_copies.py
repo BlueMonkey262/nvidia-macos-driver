@@ -36,6 +36,7 @@ typedef struct { void *map; size_t size; } Buffer;
     IOSurfaceRef _surf; NSUInteger _plane; BOOL _vramOn; int _tag;
 } @end
 @implementation NVMTLTexture @end
+static NSUInteger nvmtl_vram_plane(const NVMTLTexture *r) { return r->_vramOn ? 0 : r->_plane; }
 // a used heap's pin (NVMTLObjects.m): its members with a host copy; none in these fixtures
 @interface NVMTLHeapPin : NSObject - (NSArray *)allCopyCandidates; @end
 @implementation NVMTLHeapPin - (NSArray *)allCopyCandidates { return @[]; } @end
@@ -58,7 +59,9 @@ static int nvmtl_vk_copy_buffer(void *q, Buffer *from, size_t off,
 static NSMutableArray *events; static unsigned dirtyCalls; static BOOL wsKernelWaits;
 static int nvmtl_vk_surface_dirty(uint32_t s,uint32_t p){(void)p;dirtyCalls++;if(events)[events addObject:[NSString stringWithFormat:@"d%u",s]];return 0;}
 static BOOL nvmtl_ws_kernel_waits(void){return wsKernelWaits;}
-static uint32_t nvmtl_vk_surface_gpu_mark(uint32_t sid,int pending){if(events)[events addObject:[NSString stringWithFormat:@"m%u:%d",sid,pending]];return 0;}
+@class NVMTLCommandBuffer, NVMTLSubmissionPart;
+static void nvmtl_ws_time_part(NVMTLCommandBuffer *cb,NVMTLSubmissionPart *part){(void)cb;(void)part;}
+static uint32_t nvmtl_vk_surface_gpu_mark(uint32_t sid,int pending,uint32_t times){(void)times;if(events)[events addObject:[NSString stringWithFormat:@"m%u:%d",sid,pending]];return 0;}
 static int nvmtl_vk_accel_surface_wait(void){return getenv("KERNEL_HALF")&&!strcmp(getenv("KERNEL_HALF"),"1");}
 static void nvtrace(const char *f,...){(void)f;}
 '''

@@ -38,7 +38,7 @@ static NV_STATUS chan_create_legacy(Rm *rm, Chan *c, NvU32 nth, NvU32 objClass, 
     CHK(rm_mem_alloc(rm, &c->push, 0x10000, 0x1000, true, true, true));
     memset(c->notifier.cpu, 0, c->notifier.size); memset(c->gpfifo.cpu, 0, c->gpfifo.size);
     c->cur = c->segStart = c->push.cpu; c->end = (NvU32 *)c->push.cpu + c->push.size / 4;
-    const NvU32 engine = legacy_engine(rm, objClass, nth);
+    const NvU32 engine = c->engine = legacy_engine(rm, objClass, nth);
     if (!engine) { fprintf(stderr, "chan: no engine %u with class 0x%x\n", nth, objClass); return NV_ERR_INVALID_CLASS; }
     NV_CONTEXT_DMA_ALLOCATION_PARAMS cd = { .flags = DRF_DEF(OS03, _FLAGS, _MAPPING, _KERNEL) | DRF_DEF(OS03, _FLAGS, _HASH_TABLE, _DISABLE),
                                            .hMemory = c->notifier.hPhys, .limit = c->notifier.size - 1 };
@@ -156,6 +156,25 @@ bool chan_rewind(Chan *c)
 }
 
 void chan_done(Chan *c) { c->settled = true; }
+
+NV_STATUS chan_reset(Chan *c)
+{
+    struct { NvU32 engine, subdevice; } r = { c->engine, 0 };   // the 387 RM's block has no reason
+    if (!c->regs || !c->engine) return NV_ERR_NOT_SUPPORTED;
+    const NV_STATUS st = rm_ctrl(c->rm, c->hChannel, NV906F_CTRL_CMD_RESET_CHANNEL, &r, sizeof r);
+    if (st) return st;
+    c->gpPut = 0;                                                // the RM starts the ring over
+    memset(c->notifier.cpu, 0, c->notifier.size);                // it notes the reset as an error
+    return NV_OK;
+}
+
+NvU32 chan_resets(Chan *c, bool *busy)
+{
+    NvU32 n[2] = { 0, 0 };
+    if (rm_ctrl(c->rm, c->hChannel, 0x4e4d0001, n, sizeof n)) n[0] = n[1] = 0;   // NVRMLegacy.cpp: kCtrlDecoderResets
+    *busy = n[0] != n[1];
+    return n[0];
+}
 
 NvU32 chan_gpget(Chan *c) { return chan_regs(c)->GPGet; }
 NvU32 chan_error(Chan *c) { return ((volatile NvNotification *)c->notifier.cpu)[0].status; }

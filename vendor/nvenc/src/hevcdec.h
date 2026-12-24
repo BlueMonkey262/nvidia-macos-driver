@@ -36,6 +36,7 @@ typedef struct {
     bool cur_no_output_prior;       // or, with NoOutputOfPriorPicsFlag, are discarded (C.5.2.2)
     int max_reorder, max_dec_pic, max_latency;   // of the active SPS (highest sub-layer; latency in pictures, 0 = none)
     unsigned err_status, ok_blocks;
+    unsigned again;                                      // pictures the engine had to be given a second time
     double engine_ms;
     // the access unit being collected (slice segments with start codes)
     uint8_t *au; size_t auCap, auN; int auSlices; HevcSlice auFirst;

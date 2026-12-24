@@ -59,5 +59,9 @@ arm("the accelerator reads nmhybrid before it decides whether to watch for NMGop
     0 <= accel.find("nvaccelInstallSysctl();   // reads nmhybrid") < accel.find('serviceMatching("NMGopFB")'))
 arm("NMIntelFB is untouched", "NMGopFB" not in ifb)
 arm("NMIntelFB still declines unless the switch is on", re.search(r"nmh_level_parse\(present, lv\);\s*if \(!fHyLevel\) return nullptr;", ifb) is not None)
+arm("a copy to a virtual machine's screen takes the pointer off first and hands the screen back after it, whatever the copy says",
+    re.search(r"held = ptr && .*?NMGopFB.*?\n\s*const int refused = nmh_present\(.*?\n\s*if \(held\) .*?nullptr, nullptr.*?\n\s*if \(refused\) return false;", accel) is not None)
+arm("setCursorState only notes the place: macOS holds locks of its own there",
+    "IOLockLock" not in src[src.index("IOReturn NMGopFB::setCursorState("):].split("\n}\n")[0])
 print(f"{len(fails)} failed")
 sys.exit(1 if fails else 0)

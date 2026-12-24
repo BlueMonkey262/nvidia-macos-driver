@@ -61,7 +61,7 @@ check('the Intel panel driver case keeps the hand-over', 'strcmp(owner, "NMIntel
 # claimed by NMGopFB hands its Metal device over too; without the hybrid flag those owners still keep the name withheld
 cond = dl[withhold:dl.index('{', withhold)]
 check('hybrid: the hand-over is allowed for NMXGPUFB and NMGopFB only when gNmHybrid is set',
-      '!(gNmHybrid && (strcmp(owner, "NMXGPUFB") == 0 || strcmp(owner, "NMGopFB") == 0))' in cond)
+      '!(gNmHybrid && (strcmp(owner, "NMXGPUFB") == 0 || strcmp(owner, "NMGopFB") == 0 || strcmp(owner, "NMGopNVDAFB") == 0))' in cond)
 check('hybrid: the exception cannot widen to a plain desktop (it needs !other first and every owner test is a negation)',
       cond.startswith('if (!other &&') and cond.count('gNmHybrid') == 1)
 check('negative control: without the hybrid flag NMGopFB would hand over', 'strcmp(owner, "NMGopFB") == 0' in cond and 'gNmHybrid &&' in cond)

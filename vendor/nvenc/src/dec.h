@@ -43,6 +43,7 @@ typedef struct {
     // the picture just decoded
     int cur_surf, cur_top, cur_bot, cur_w, cur_h;
     unsigned mbs_ok, mbs_err, err_status;
+    unsigned again;                                      // pictures the engine had to be given a second time
     double engine_ms;
     bool verbose;
     int gobY, gobC;                 // how the bytes of a decoded luma / chroma plane lie (blocklinear.h, by generation)

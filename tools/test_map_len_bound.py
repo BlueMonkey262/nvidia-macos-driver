@@ -78,10 +78,13 @@ def generation_bumps_on_every_head_change(src):
 
 
 def slot_scoped_to_escape(src):
-    m = re.search(r'IOReturn NVRMUserClient::esc\(uint32_t cmd, void \*data, uint32_t size\)\n\{\n    Gate g\(fGate\);\n(.*?)\n', src)
+    m = re.search(r'IOReturn NVRMUserClient::esc\(uint32_t cmd, void \*data, uint32_t size\)\n\{\n(.*?)    Gate g\(fGate\);\n(.*?)\n', src, re.S)
     scope = re.search(r'struct NvMapPendingScope \{ NvMapPendingScope\(\) \{ mapPendingClearThread\(\); \} '
                       r'~NvMapPendingScope\(\) \{ mapPendingClearThread\(\); \} \};', src)
-    return bool(m and 'NvMapPendingScope pendingScope;' in m.group(1) and scope)
+    # what returns before the gate may only be the question NVAccel answers itself: it maps nothing, so it leaves no slot behind
+    early = m.group(1) if m else ''
+    marks = early.count('return') == 1 and 'NVRM_SS_PLANE_GPU_MARK' in early and not re.search(r'map(Pending|List|Gen|Len)', early)
+    return bool(m and (marks or not early.strip()) and 'NvMapPendingScope pendingScope;' in m.group(2) and scope)
 
 
 arms = [

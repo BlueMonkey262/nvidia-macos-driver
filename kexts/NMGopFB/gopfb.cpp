@@ -103,6 +103,18 @@ class NMGopFB : public IOFramebuffer {
         if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(frameNs() / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
         GFBLOG("vbl timer %s (%u Hz)", fVblTimer ? "armed" : "ALLOCATE FAILED", refreshHz());
     }
+    // About This Mac names the device that the main screen belongs to, and for a virtual machine that was "Display 16 MB". The
+    // pictures come from the accelerator's card, so the virtual device takes that card's name and memory. The accelerator
+    // starts later than this driver, and its card may be named later still: asked once a second, for two minutes at most.
+    thread_call_t fCardCall = nullptr;
+    unsigned fCardTries = 0;
+    bool takeCardName();
+    static void cardFire(thread_call_param_t p0, thread_call_param_t) {
+        NMGopFB *me = (NMGopFB *)p0;
+        if (me->fStopping || me->takeCardName() || ++me->fCardTries >= 120) return;
+        me->cardLater();
+    }
+    void cardLater() { uint64_t d; clock_interval_to_deadline(1, kSecondScale, &d); thread_call_enter_delayed(fCardCall, d); }
     // A virtual machine's screen has a pointer of its own (nm_cursor.h). macOS calls setCursorState with locks of its own held, so
     // that only notes the place; fCurCall draws. fCurLock covers the image, the drawn pointer and the screen while
     // NVAccel copies a picture (NMH_FN_POINTER). boot-arg nmgopcur=0 leaves the pointer to WindowServer.
@@ -361,14 +373,42 @@ bool NMGopFB::start(IOService *provider)
     setProperty("NMGopFBHybridLevel", (unsigned long long)fHyLevel, 32);
     setProperty("built-in", kOSBooleanTrue);
     armVbl();
+    if (fTiming[0] && (fCardCall = thread_call_allocate(cardFire, this))) cardLater();
     registerPowerDriver(this, kPowerStates, 2);
     GFBLOG("built-in panel published (%ux%u)", fWidth, fHeight);
     return true;
 }
 
+bool NMGopFB::takeCardName()
+{
+    IOPCIDevice *screen = OSDynamicCast(IOPCIDevice, getProvider());
+    OSDictionary *match = screen ? IOService::serviceMatching("NVAccel") : nullptr;
+    if (!match) return false;
+    OSIterator *found = IOService::getMatchingServices(match);
+    match->release();
+    if (!found) return false;
+    bool done = false;
+    while (OSObject *o = done ? nullptr : found->getNextObject()) {
+        IOPCIDevice *card = nullptr;
+        for (IOService *s = OSDynamicCast(IOService, o); s && !card; s = s->getProvider()) card = OSDynamicCast(IOPCIDevice, s);
+        if (!card || card == screen) continue;
+        OSObject *name = card->copyProperty("model");
+        if (!name) continue;
+        static const char *const memory[] = { "VRAM,totalsize", "VRAM,totalMB" };
+        for (const char *key : memory) if (OSObject *v = card->copyProperty(key)) { screen->setProperty(key, v); v->release(); }
+        screen->setProperty("model", name);
+        name->release();
+        done = true;
+        GFBLOG("this screen goes by the name of the card that draws it");
+    }
+    found->release();
+    return done;
+}
+
 void NMGopFB::stop(IOService *provider)
 {
     fStopping = true;
+    if (fCardCall) { thread_call_cancel(fCardCall); while (!thread_call_free(fCardCall)) { thread_call_cancel(fCardCall); IOSleep(5); } fCardCall = nullptr; }
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
     IOFramebuffer::stop(provider);
     pointerFree();
