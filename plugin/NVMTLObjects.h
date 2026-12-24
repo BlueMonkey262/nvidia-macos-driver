@@ -259,7 +259,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 @end
 
 NSArray<NSDictionary *> *nvmtl_embedded_bindings(NVMTLFunction *function);
-void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt);
+void nvmtl_bind_embedded(__unsafe_unretained NVMTLCommandBuffer *cb, uint32_t set, __unsafe_unretained NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt);
 void nvmtl_bind_embedded_enc(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLComputeCommandEncoder *e);
 // the NSArray form of one binding ({buffer, offset} or {buffer, offset, length, base}), for the few readers that want it
 static inline NSArray *nvmtl_bufat(NVMTLComputeCommandEncoder *e, NSUInteger i) {
@@ -303,7 +303,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLFunction () { @public id _sassKernel; } @end
 // this function's built-in samplers and argument-buffer plan (NVMTLEmbedded.m), read by every draw. The objects are
 // associated with the function, which owns them until it goes; these are their addresses, published once they are.
-@interface NVMTLFunction () { @public _Atomic(void *) _staticsAt, _planAt; } @end
+@interface NVMTLFunction () { @public _Atomic(void *) _staticsAt, _planAt, _flatAt; } @end
 @interface NVMTLLibrary () { @public NSString *_label; } @end
 @interface NVMTLCommandQueue () { @public NSString *_label; } @end
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end

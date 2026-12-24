@@ -4234,9 +4234,11 @@ static NSData *nvmtl_pixel_sampler_key(NSDictionary *vertex, NSDictionary *fragm
     nvmtl_hold(_cb, selected);
     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _ps->_vertFn, _vbufAt, _vbufOff);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _ps->_fragFn, _fbufAt, _fbufOff);
-    nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
+    __unsafe_unretained NVMTLCommandBuffer *cb = _cb; __unsafe_unretained NVMTLRenderPipelineState *ps = _ps;
+    __unsafe_unretained NVMTLFunction *vf = ps->_vertFn, *ff = ps->_fragFn;
+    nvmtl_bind_embedded(cb, NVMTL_SET_VERTEX,   vf, _vbufAt, _vbufOff);
+    nvmtl_bind_embedded(cb, NVMTL_SET_FRAGMENT, ff, _fbufAt, _fbufOff);
+    nvmtl_vk_cmd_bind_set(&cb->_c,&selected->_p);
     return YES;
 }
 - (BOOL)nvmtlSamplePositionError:(NSString *)message {
@@ -5229,11 +5231,11 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexType:(MTLIndexType)it indexBuffer:(id<MTLBuffer>)idx
           indexBufferOffset:(NSUInteger)ioff indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
-    NVMTLBuffer *ni = (NVMTLBuffer *)idx, *nb = (NVMTLBuffer *)buf;
+    __unsafe_unretained NVMTLBuffer *ni = (NVMTLBuffer *)idx, *nb = (NVMTLBuffer *)buf;
     if (!ni || !nb) { nvlog("drawIndexedPrimitives:indirectBuffer: nil"); return; }
     [self nvmtlHzForceFull];
-    nvmtl_retain_resource(_cb, ni);
-    nvmtl_retain_resource(_cb, nb);
+    nvmtl_hold(_cb, ni);
+    nvmtl_hold(_cb, nb);
     if (!_begun) { nvlog("drawIndexedPrimitives:indirectBuffer: no render pass"); return; }
     if (![self nvmtlBindSamplerPipeline]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
