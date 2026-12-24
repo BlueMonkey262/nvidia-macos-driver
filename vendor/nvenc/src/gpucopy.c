@@ -33,8 +33,12 @@ int gpucopy_open(GpuCopy *g, Rm *rm, size_t stageBytes, NvU32 ce)
 {
     memset(g, 0, sizeof *g); g->rm = rm; g->cur = -1;
     const NvU32 cls = rm_class(rm, RM_CLS_COPY) ? rm_class(rm, RM_CLS_COPY) : 0xc0b5;   // the same methods in both
-    NVC0B5_ALLOCATION_PARAMETERS cp = { .version = 0, .engineType = ce };   // version 0: the copy engine by its number
-    if (chan_create(rm, &g->chan, NV2080_ENGINE_TYPE_COPY0 + ce, cls, &cp)) { fprintf(stderr, "gpucopy: channel failed\n"); return -1; }
+    for (;; ce = 0) {
+        NVC0B5_ALLOCATION_PARAMETERS cp = { .version = 0, .engineType = ce };   // version 0: the copy engine by its number
+        if (!chan_create(rm, &g->chan, NV2080_ENGINE_TYPE_COPY0 + ce, cls, &cp)) break;
+        chan_destroy(&g->chan);
+        if (!ce) { fprintf(stderr, "gpucopy: channel failed\n"); return -1; }   // else a card without that engine shares the first one
+    }
     if (rm_mem_alloc(rm, &g->stage, stageBytes, 0x1000, true, true, true) || rm_mem_alloc(rm, &g->sem, 0x1000, 0x1000, true, true, true)) {
         fprintf(stderr, "gpucopy: alloc failed\n"); return -1;
     }
