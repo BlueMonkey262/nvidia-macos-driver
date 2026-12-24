@@ -116,7 +116,7 @@
                  let signed = alu.op == nir_op_imul_2x32_64;
 --- a/src/nouveau/compiler/nak/ir.rs
 +++ b/src/nouveau/compiler/nak/ir.rs
-@@ -4022,7 +4022,60 @@
+@@ -4022,6 +4022,59 @@
      }
  }
  impl_display_for_op!(OpIMad);
@@ -140,7 +140,7 @@
 +pub struct OpXMad {
 +    #[dst_type(GPR)]
 +    pub dst: Dst,
- 
++
 +    #[src_type(ALU)]
 +    pub srcs: [Src; 3],
 +
@@ -173,11 +173,35 @@
 +    }
 +}
 +impl_display_for_op!(OpXMad);
-+
+ 
  /// Only used on SM50
  #[repr(C)]
- #[derive(SrcsAsSlice, DstsAsSlice)]
-@@ -8159,6 +8212,7 @@
+@@ -4690,6 +4743,24 @@
+     pub integer_rnd: bool,
+ }
+ 
++impl OpF2F {
++    /// F2F is a variable-latency instruction with a quarter of the rate of an
++    /// addition.  GP100 adds 16-bit floats at full rate and can give the
++    /// result as f32, so there f16 to f32 is encoded as HADD2.F32 x + -0,
++    /// which is exact.  The other Pascals have HADD2, but it is slower than
++    /// F2F on them.
++    pub fn is_sm60_hadd2(&self, sm: u8) -> bool {
++        sm == 60
++            && self.src_type == FloatType::F16
++            && self.dst_type == FloatType::F32
++            && !self.integer_rnd
++            && match &self.src.src_ref {
++                SrcRef::Zero | SrcRef::SSA(_) | SrcRef::Reg(_) => true,
++                _ => false,
++            }
++    }
++}
++
+ impl SrcsAsSlice for OpF2F {
+     fn srcs_as_slice(&self) -> &[Src] {
+         std::slice::from_ref(&self.src)
+@@ -8159,6 +8230,7 @@
      IMad(Box<OpIMad>),
      IMad64(Box<OpIMad64>),
      IMul(Box<OpIMul>),
@@ -185,7 +209,7 @@
      IMnMx(Box<OpIMnMx>),
      ISetP(Box<OpISetP>),
      Lea(Box<OpLea>),
-@@ -8325,6 +8379,7 @@
+@@ -8325,6 +8397,7 @@
              // Integer ALU
              Op::BRev(_) | Op::Flo(_) | Op::PopC(_) => false,
              Op::IMad(_) | Op::IMul(_) => sm >= 70,
@@ -193,7 +217,15 @@
              Op::BMsk(_)
              | Op::IAbs(_)
              | Op::IAdd2(_)
-@@ -8508,6 +8563,7 @@
+@@ -8349,6 +8422,7 @@
+             | Op::Bfe(_) => true,
+ 
+             // Conversions are variable latency?!?
++            Op::F2F(op) if op.is_sm60_hadd2(sm) => true,
+             Op::F2F(_) | Op::F2I(_) | Op::I2F(_) | Op::I2I(_) | Op::FRnd(_) => {
+                 false
+             }
+@@ -8508,6 +8582,7 @@
              | Op::PopC(_)
              | Op::IMad(_)
              | Op::IMul(_)
@@ -201,7 +233,7 @@
              | Op::BMsk(_)
              | Op::IAbs(_)
              | Op::IAdd2(_)
-@@ -9082,6 +9138,7 @@
+@@ -9082,6 +9157,7 @@
              | Op::IMad(_)
              | Op::IMad64(_)
              | Op::IMul(_)
@@ -221,13 +253,10 @@
          | Op::IAdd2(_)
 --- a/src/nouveau/compiler/nak/sm50.rs
 +++ b/src/nouveau/compiler/nak/sm50.rs
-@@ -1447,6 +1447,73 @@
+@@ -1450,6 +1450,73 @@
+     }
+ }
  
-         e.set_dst(&self.dst);
-         e.set_reg_src(8..16, &self.srcs[0]);
-+    }
-+}
-+
 +impl SM50Op for OpXMad {
 +    fn legalize(&mut self, b: &mut LegalizeBuilder) {
 +        use RegFile::GPR;
@@ -292,10 +321,35 @@
 +        e.set_reg_src_ref(8..16, &self.srcs[0].src_ref);
 +        e.set_reg_src_ref(39..47, &self.srcs[2].src_ref);
 +        e.set_bit(53, self.high[0]);
-     }
- }
- 
-@@ -3327,6 +3394,7 @@
++    }
++}
++
+ impl SM50Op for OpIMnMx {
+     fn legalize(&mut self, b: &mut LegalizeBuilder) {
+         use RegFile::GPR;
+@@ -1762,6 +1829,21 @@
+     fn encode(&self, e: &mut SM50Encoder<'_>) {
+         // The swizzle is handled by the .high bit below.
+         let src = self.src.clone().without_swizzle();
++        if self.is_sm60_hadd2(e.sm.sm()) {
++            e.set_opcode(0x5d10);
++            e.set_dst(&self.dst);
++            e.set_reg_src_ref(8..16, &src.src_ref);
++            e.set_reg_src_ref(20..28, &SrcRef::Zero);
++            e.set_bit(31, true); // -0
++            e.set_bit(39, self.ftz);
++            e.set_bit(43, src.src_mod.has_fneg());
++            e.set_bit(44, src.src_mod.has_fabs());
++            // Source format: 2 = .h0, 3 = .h1
++            let high = self.src.src_swizzle == SrcSwizzle::Yy;
++            e.set_field(47..49, if high { 3_u8 } else { 2_u8 });
++            e.set_field(49..51, 1_u8); // f32 result
++            return;
++        }
+         match &src.src_ref {
+             SrcRef::Zero | SrcRef::Reg(_) => {
+                 e.set_opcode(0x5ca8);
+@@ -3327,6 +3409,7 @@
              Op::I2I($x) => $y,
              Op::IMad($x) => $y,
              Op::IMul($x) => $y,
