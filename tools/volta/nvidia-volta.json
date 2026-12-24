@@ -6,6 +6,10 @@
   "commands": {
     "status": ["/Library/NullMoth/volta/gpu-status"]
   },
+  "releases": {
+    "repository": "BlueMonkey262/nvidia-macos-driver",
+    "tag": "volta-"
+  },
   "boot_args": ["nmgophz", "nmgopcur"],
   "files": [
     "/Library/Extensions/NMGopFB.kext",
@@ -13,7 +17,7 @@
     "/Library/Extensions/NVRM.kext",
     "/Library/Extensions/NVRMAGDC.kext",
     "/Library/GPUBundles/NVMTLDriver.bundle",
-    "/Library/NullMoth/volta/core.img",
+    "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib",
     "/Library/NullMoth/volta/gpu-status"
   ]
 }
