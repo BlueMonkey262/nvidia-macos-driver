@@ -17,6 +17,9 @@
  * is sent back, and 0 means the video memory is now as new as the pages. Any other answer: nothing was promised, the caller
  * uploads the whole surface. Older kernels answer NVRM_SS_NO_CACHE. */
 #define NVRM_SS_PLANE_CHANGED  0x20000000u
+/* NVRM_ESC_SURF_VRAM with this in pad: a video encoder reads the picture. Pictures of a screen's size, many a second, mean that
+ * the desktop is being streamed (NVAccel then copies the machine's own screen less often). Older kernels do not look at pad. */
+#define NVRM_SS_PAD_ENCODER    1u
 #define NVRM_SS_BAD_VERSION   0x80000001u
 #define NVRM_SS_OFF           0x80000002u
 #define NVRM_SS_NO_SURFACE    0x80000003u
