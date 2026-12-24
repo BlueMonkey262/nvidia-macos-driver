@@ -101,6 +101,10 @@ int main(void)
         ARM("1920x1080 has all six rates at every starting rate", all);
         ARM("the list has room for every size at every rate", nmgop_vm_modes(1234, 700, 1u << 30, 75, m) == 14 * 7);
         ARM("every mode fits, none is listed twice, widths are multiples of 8", !big && !twice && !odd);
+        n = nmgop_vm_modes(1280, 800, 16u << 20, 120, m);
+        const unsigned same = nmgop_find_mode(m, n, (struct nmgop_mode){ 1920, 1080, 240 }), near = nmgop_find_mode(m, n, (struct nmgop_mode){ 1920, 1080, 75 });
+        ARM("a remembered size is found with its rate, or at another rate", m[same - 1].w == 1920 && m[same - 1].h == 1080 && m[same - 1].hz == 240 && m[near - 1].w == 1920 && m[near - 1].h == 1080);
+        ARM("a remembered size that is gone, or none, gives the firmware's", nmgop_find_mode(m, n, (struct nmgop_mode){ 5120, 2880, 60 }) == 1 && nmgop_find_mode(m, n, (struct nmgop_mode){ 0, 0, 0 }) == 1);
         ARM("an unusual firmware mode is kept, 4 MB offers three others", nmgop_vm_modes(1234, 700, 4u << 20, 120, m) == 4 * 6 && m[0].w == 1234);
     }
     printf("%d failed\n", fails);

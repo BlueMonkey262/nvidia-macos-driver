@@ -181,4 +181,14 @@ static inline unsigned nmgop_vm_modes(uint32_t bootW, uint32_t bootH, uint64_t v
     return n;
 }
 
+/* The mode (1 = the firmware's) that a remembered one is now: the same size at the same rate, else the same size, else the
+ * firmware's. */
+static inline unsigned nmgop_find_mode(const struct nmgop_mode *m, unsigned count, struct nmgop_mode was)
+{
+    unsigned size = 0;
+    for (unsigned i = 0; i < count; i++)
+        if (m[i].w == was.w && m[i].h == was.h) { if (m[i].hz == was.hz) return i + 1; if (!size) size = i + 1; }
+    return size ? size : 1;
+}
+
 #endif
