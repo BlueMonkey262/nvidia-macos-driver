@@ -995,6 +995,17 @@ static int gpu_nvenc_kind(void)
          : cls == 0xcfb7 ? GPU_BLACKWELL : cls == 0xc4b7 ? GPU_TURING : cls == 0xc1b7 || cls == 0xc2b7 ? GPU_PASCAL : GPU_NONE;
 }
 
+// What a Pascal card can use of its video engines, 0 where NVRMLegacy does not run.
+enum { PASCAL_ENC = 1, PASCAL_DEC = 2 };
+static int pascal_codecs(void)
+{
+    Rm rm = { 0 };
+    if (rm_open(&rm)) return 0;
+    const NvU32 enc = rm_class(&rm, RM_CLS_NVENC), dec = rm_class(&rm, RM_CLS_NVDEC);
+    rm_close(&rm);
+    return (enc == 0xc1b7 || enc == 0xc2b7 ? PASCAL_ENC : 0) | (dec ? PASCAL_DEC : 0);
+}
+
 static OSStatus register_one(FourCharCode codec, CFStringRef id, CFStringRef name, int rating)
 {
     CFNumberRef r = CFNumberCreate(NULL, kCFNumberIntType, &rating);
@@ -1043,14 +1054,14 @@ int gNvencvtGpu = GPU_NONE;   // what NVEncVT_Register found (vt/nvencvt_dec.c: 
 
 // The card's kind from its PCI device ID (NVIDIA's ID blocks, as the PCI ID database lists them): Ada 0x2600-0x28ff,
 // consumer Ampere 0x2200-0x25ff, TU117 0x1f80-0x1fff, the other Turing chips 0x1e00-0x1f7f (TU102 / TU104 / TU106) and
-// 0x2180-0x21ff (TU116), Blackwell 0x2b00-0x2fff, Pascal 0x15f0-0x15ff (GP100) and 0x1b00-0x1cff (GP102-GP107; GP108 has
-// no NVENC).
+// 0x2180-0x21ff (TU116), Blackwell 0x2b00-0x2fff, Pascal 0x15f0-0x15ff (GP100), 0x1b00-0x1cff (GP102-GP107) and
+// 0x1d00-0x1d7f (GP108: GT 1010, GT 1030, MX150; it decodes and has no NVENC). Volta starts at 0x1d80.
 static int gpu_kind_for_device(unsigned id)
 {
     return id >= 0x2600 && id <= 0x28ff ? GPU_ADA : id >= 0x1f80 && id <= 0x1fff ? GPU_TU117
          : id >= 0x2200 && id <= 0x25ff ? GPU_AMPERE : id >= 0x2b00 && id <= 0x2fff ? GPU_BLACKWELL
          : (id >= 0x1e00 && id <= 0x1f7f) || (id >= 0x2180 && id <= 0x21ff) ? GPU_TURING
-         : (id >= 0x15f0 && id <= 0x15ff) || (id >= 0x1b00 && id <= 0x1cff) ? GPU_PASCAL : GPU_NONE;
+         : (id >= 0x15f0 && id <= 0x15ff) || (id >= 0x1b00 && id <= 0x1d7f) ? GPU_PASCAL : GPU_NONE;
 }
 
 static int pci_gpu_kind(void)
@@ -1185,8 +1196,9 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
         LOG("GPU is not one this library knows (Ada, Ampere GA10x, Turing, Blackwell, Pascal): not registering");
         return kVTCouldNotFindVideoEncoderErr;
     }
-    // Pascal: only where NVRMLegacy runs and lists an encoder, or VideoToolbox would pick one that cannot start
-    if (gpu == GPU_PASCAL && gpu_nvenc_kind() != GPU_PASCAL) { LOG("Pascal without a usable NVENC: not registering"); return kVTCouldNotFindVideoEncoderErr; }
+    // Pascal: only what NVRMLegacy lists, or VideoToolbox would pick a codec that cannot start
+    const int engines = gpu == GPU_PASCAL ? pascal_codecs() : 0;
+    if (gpu == GPU_PASCAL && !engines) { LOG("Pascal without usable video engines: not registering"); return kVTCouldNotFindVideoEncoderErr; }
     gNvencvtGpu = gpu;
     // Not when the driver plugin was loaded from inside VTCompressionSessionCreate: VideoToolbox enumerates the Metal devices
     // while it creates a session, which loads the plugin (and so registers us) in processes without a Metal device of their
@@ -1219,7 +1231,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
     // GA10x (RTX 30): the NVENC there is not Ada's, and our encoder setups are written for NVENC 8.2 (Ada) and 6.6
     // (TU117). Registering them anyway would make VideoToolbox pick an encoder that cannot start (NullMoth's own
     // encoders stay for these cards), so only the decoders register on GA10x. NVENCVT_AMPERE_ENC=1 tries them anyway.
-    const bool encoders = gpu == GPU_ADA || gpu == GPU_TU117 || gpu == GPU_PASCAL || (gpu == GPU_AMPERE && getenv("NVENCVT_AMPERE_ENC"));
+    const bool encoders = gpu == GPU_ADA || gpu == GPU_TU117 || (engines & PASCAL_ENC) || (gpu == GPU_AMPERE && getenv("NVENCVT_AMPERE_ENC"));
     if (gpu == GPU_AMPERE && !encoders) LOG("GA10x (RTX 30): the decoders only (NVENCVT_AMPERE_ENC=1 registers the encoders too)");
     if (gpu == GPU_BLACKWELL || gpu == GPU_TURING) LOG("%s: the decoders only (no encoder setup for this NVENC class)", gpu == GPU_BLACKWELL ? "Blackwell" : "Turing");
     OSStatus st = encoders ? register_one(kCMVideoCodecType_H264, CFSTR(ENCODER_ID), na, rating) : kVTCouldNotFindVideoEncoderErr;
@@ -1250,7 +1262,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_RegisterDecoders(int rat
         LOG("GPU is not one this library knows (Ada, Ampere GA10x, Turing, Blackwell): no decoders to register");
         return kVTCouldNotFindVideoDecoderErr;
     }
-    if (gpu == GPU_PASCAL && gpu_nvenc_kind() != GPU_PASCAL) return kVTCouldNotFindVideoDecoderErr;   // NVRMLegacy does not run
+    if (gpu == GPU_PASCAL && !(pascal_codecs() & PASCAL_DEC)) return kVTCouldNotFindVideoDecoderErr;   // NVRMLegacy does not run
     gNvencvtGpu = gpu;
     extern OSStatus NVDecVT_Register(int rating);
     return NVDecVT_Register(rating);
