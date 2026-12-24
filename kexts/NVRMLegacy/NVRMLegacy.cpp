@@ -274,6 +274,8 @@ public:
     bool kernelSideLocked();
     NV_STATUS grInfo(NVXXXX_CTRL_XXX_INFO *list, NvU32 n);
     bool decodes(NvU32 engine);
+    NvU32 decoder();
+    NvU32 fDecoder = 0;
     Grant *grantLocked(const void *handle) const;
     bool sharedWith(NvU32 hSrcClient, NvU32 hSrcObject, NvU32 hClient);
     IOReturn vramAlloc(struct NVRMVramRequest *r);
@@ -1003,6 +1005,13 @@ bool NVRMLegacy::decodes(NvU32 engine)
     return false;
 }
 
+// The RM's number of the first video decoder, 0 = none.
+NvU32 NVRMLegacy::decoder()
+{
+    for (NvU32 e = 1; !fDecoder && e < 64; e++) if (decodes(e)) fDecoder = e;
+    return fDecoder;
+}
+
 Grant *NVRMLegacy::grantLocked(const void *handle) const
 {
     for (Grant *g = fGrants; g; g = g->next) if (g == handle) return g;
@@ -1355,6 +1364,14 @@ IOReturn NVRMLegacyClient::clientClose(void)
         // pages are let go last: until the RM has freed them the GPU can still write to them.
         for (NvU32 &h : fClients) {
             if (!h) continue;
+            // A decoder channel still here belongs to a program that was killed or crashed, perhaps in the middle of a picture.
+            // Freed like that, H.264 left the engine and then the encoder unusable until a restart.
+            NvU32 ch;
+            for (NvU32 n = 0; (ch = fObjs.above(h, 0xb0, n)); n++) {
+                struct { NvU32 engine, subdevice; } r = { fOwner->decoder(), 0 };
+                const NV_STATUS st = r.engine ? NvRmControl(h, ch, NV906F_CTRL_CMD_RESET_CHANNEL, &r, sizeof r) : NV_ERR_NOT_SUPPORTED;
+                LOG("pid %d went away with a decoder: engine %u reset -> %#x", fPid, r.engine, st);
+            }
             releaseMaps(h, 0);
             NvRmFree(h, h, h);
             releaseHostMem(h, 0);
