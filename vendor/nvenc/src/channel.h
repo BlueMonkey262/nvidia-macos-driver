@@ -34,6 +34,7 @@ size_t chan_push_used(Chan *c);                // bytes of push buffer in use
 // Pascal: resets the engine this channel is stuck on, and the channel with it; nothing submitted before runs after it. Other
 // programs' work on the engine at that moment is lost to them. 0 = the channel can be used again.
 NV_STATUS chan_reset(Chan *c);
+NvU32 chan_resets(Chan *c, bool *busy);        // Pascal: resets of the decoder begun so far, by anyone; busy: one is under way
 NvU32 chan_error(Chan *c);                     // RM's error notifier status (0 = none)
 // the channel's last MMU fault (NV906F_CTRL_CMD_GET_MMU_FAULT_INFO; RM clears it on read)
 NV_STATUS chan_fault(Chan *c, NvU64 *addr, NvU32 *type, char str[32]);

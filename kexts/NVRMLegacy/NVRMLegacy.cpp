@@ -276,6 +276,7 @@ public:
     bool decodes(NvU32 engine);
     NvU32 decoder();
     NvU32 fDecoder = 0;
+    volatile SInt32 fDecoderResets[2] = {};   // begun, finished
     Grant *grantLocked(const void *handle) const;
     bool sharedWith(NvU32 hSrcClient, NvU32 hSrcObject, NvU32 hClient);
     IOReturn vramAlloc(struct NVRMVramRequest *r);
@@ -1369,7 +1370,9 @@ IOReturn NVRMLegacyClient::clientClose(void)
             NvU32 ch;
             for (NvU32 n = 0; (ch = fObjs.above(h, 0xb0, n)); n++) {
                 struct { NvU32 engine, subdevice; } r = { fOwner->decoder(), 0 };
+                OSIncrementAtomic(&fOwner->fDecoderResets[0]);
                 const NV_STATUS st = r.engine ? NvRmControl(h, ch, NV906F_CTRL_CMD_RESET_CHANNEL, &r, sizeof r) : NV_ERR_NOT_SUPPORTED;
+                OSIncrementAtomic(&fOwner->fDecoderResets[1]);
                 LOG("pid %d went away with a decoder: engine %u reset -> %#x", fPid, r.engine, st);
             }
             releaseMaps(h, 0);
@@ -1471,6 +1474,7 @@ IOReturn NVRMLegacyClient::sEsc(OSObject *target, void *, IOExternalMethodArgume
 
 // Largest parameter block a pass-through control may carry (the V2 list controls are the biggest, ~1 KB).
 enum { kMaxCtrlParams = 4096 };
+enum : NvU32 { kCtrlDecoderResets = 0x4e4d0001 };   // vendor/nvenc/src/channel.c has the same number
 
 NV_STATUS NVRMLegacyClient::control(NVOS54_PARAMETERS *p, void *kparams)
 {
@@ -1556,10 +1560,19 @@ NV_STATUS NVRMLegacyClient::control(NVOS54_PARAMETERS *p, void *kparams)
         if (!fObjs.below(p->hClient, p->hObject, 0xb0)) return NV_ERR_INSUFFICIENT_PERMISSIONS;
         memcpy(&r, kparams, sizeof r);
         if (r.subdevice || !fOwner->decodes(r.engine)) return NV_ERR_INVALID_ARGUMENT;
+        OSIncrementAtomic(&fOwner->fDecoderResets[0]);
         const NV_STATUS st = NvRmControl(p->hClient, p->hObject, p->cmd, &r, sizeof r);
+        OSIncrementAtomic(&fOwner->fDecoderResets[1]);
         LOG("pid %d: decoder engine %u reset -> %#x", fPid, r.engine, st);
         return st;
     }
+    case kCtrlDecoderResets:
+        // Not the RM's: how many resets of the decoder engine have begun and finished. A picture of another program that a
+        // reset cut short is reported complete, every block of it, so its owner compares this from before and after.
+        if (p->paramsSize != 2 * sizeof(NvU32)) return NV_ERR_INVALID_PARAM_STRUCT;
+        ((NvU32 *)kparams)[1] = (NvU32)OSAddAtomic(0, &fOwner->fDecoderResets[1]);   // first: one under way then shows as a difference
+        ((NvU32 *)kparams)[0] = (NvU32)OSAddAtomic(0, &fOwner->fDecoderResets[0]);
+        return NV_OK;
     case NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2: {
         if (p->paramsSize != sizeof(NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS)) return NV_ERR_INVALID_PARAM_STRUCT;
         auto *v2 = (NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS *)kparams;

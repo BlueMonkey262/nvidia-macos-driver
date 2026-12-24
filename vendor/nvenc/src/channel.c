@@ -168,6 +168,14 @@ NV_STATUS chan_reset(Chan *c)
     return NV_OK;
 }
 
+NvU32 chan_resets(Chan *c, bool *busy)
+{
+    NvU32 n[2] = { 0, 0 };
+    if (rm_ctrl(c->rm, c->hChannel, 0x4e4d0001, n, sizeof n)) n[0] = n[1] = 0;   // NVRMLegacy.cpp: kCtrlDecoderResets
+    *busy = n[0] != n[1];
+    return n[0];
+}
+
 NvU32 chan_gpget(Chan *c) { return chan_regs(c)->GPGet; }
 NvU32 chan_error(Chan *c) { return ((volatile NvNotification *)c->notifier.cpu)[0].status; }
 
