@@ -94,7 +94,7 @@ static int nvmtl_vk_image_read(void *q, Image *i, void *base, size_t row) {
     memcpy(base,i->gpu,4); return 0;
 }
 @interface NVMTLTexture : NSObject {
-@public NVMTLTexture *_parent; IOSurfaceRef _surf; BOOL _vramOn, _surfSynced, _clientWritten, _clientAsked; void *_hostPages;
+@public NVMTLTexture *_parent; IOSurfaceRef _surf; BOOL _vramOn, _surfSynced, _clientWritten, _clientAsked; _Atomic(void *) _surfMonitor; void *_hostPages;
     uint32_t _surfSeed, _surfGen; NSUInteger _plane; Image _i; void *_q;
     IOSurfaceRef _y422Surf;   // NULL: not a 4:2:2 texture
 }
@@ -150,7 +150,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     // waited for the lock could land after a newer CPU write), until one takes; a page-off that slipped in between the
     // commit's marks must not leave its copy current
     tryAnswer=1;
-    assert([w nvmtlSurfaceOutDirtied:YES] && tries==3);
+    assert([w nvmtlSurfaceOutDirtied:YES] && tries>=3);   // the first retry may already have run
     for (int i=0; i<200 && tries<6; i++) [NSThread sleepForTimeInterval:0.002];
     assert(tries>=6 && !blockingDirties);
     tryAnswer=0; const unsigned settledTries=tries;

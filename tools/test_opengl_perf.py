@@ -172,15 +172,22 @@ int main(void) { @autoreleasepool {
     // member, and an equal-but-distinct object is a second member (it never stands in for the first)
     a->key=alias->key=1; [set addObject:a]; [set addObject:a];
     assert(set.count==1 && refs==1);
-    for(unsigned i=0;i<8;i++) assert(!set->_mru[i] || set->_mru[i]==(__bridge const void *)a);
+    for(unsigned i=0;i<64;i++) assert(!set->_mru[i] || set->_mru[i]==(__bridge const void *)a);
     [set removeObject:alias]; assert(set.count==1 && refs==1);
     [set removeObject:a]; assert(!set.count && !refs && lastReleased==a);
-    for(unsigned i=0;i<8;i++) assert(!set->_mru[i]);
+    for(unsigned i=0;i<64;i++) assert(!set->_mru[i]);
     lastReleased=nil;
+    // two objects with the same place: the later one takes it, both stay members once, and removing one keeps the other
+    { NSMutableArray *many=[NSMutableArray array]; id p=nil,q=nil;
+      for(unsigned i=0;i<200 && !q;i++) { NSObject *o=[NSObject new]; for(id e in many) if(nvmtl_mru_at((__bridge const void *)e)==nvmtl_mru_at((__bridge const void *)o)) { p=e; q=o; break; } [many addObject:o]; }
+      assert(p && q);
+      [set addObject:p]; [set addObject:q]; [set addObject:p]; [set addObject:q]; assert(set.count==2 && refs==2);
+      [set removeObject:p]; assert(set.count==1 && refs==1 && set->_mru[nvmtl_mru_at((__bridge const void *)q)]==(__bridge const void *)q);
+      [set removeObject:q]; assert(!set.count && !refs && !set->_mru[nvmtl_mru_at((__bridge const void *)q)]); lastReleased=nil; }
     for(unsigned i=0;i<32;i++) [set addObject:[NSObject new]];
     assert(set.count==32 && refs==32);
     NVMTLResSet *taken=[set nvmtlTakeAll]; assert(!set.count && taken.count==32 && refs==32);
-    for(unsigned i=0;i<8;i++) assert(!set->_mru[i]);
+    for(unsigned i=0;i<64;i++) assert(!set->_mru[i]);
     [set addObject:a]; assert(set.count==1 && refs==33);
     [set removeAllObjects]; assert(!set.count && refs==32);
     [taken removeAllObjects]; assert(!refs);

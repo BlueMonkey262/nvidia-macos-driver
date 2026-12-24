@@ -3219,7 +3219,14 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint64_t hzdirty[2][(NVMTL_NBIND + 63) / 64];
                  uint64_t hzbound[2][(NVMTL_NBIND + 63) / 64];   /* slots holding a tracked resource */
                  uint32_t hzseen[2][NVMTL_NBIND];   /* region<<1|write the slot was last collected in */
-                 uint32_t hzany; } nvmtl_bindtable;   /* some dirty bit is set */
+                 uint32_t hzany;   /* some dirty bit is set */
+                 /* the address table as nvmtl_address_snapshot last computed it, and the slots changed since (one bit each) */
+                 uint64_t tab[2][NVMTL_NBUF + NVMTL_NTEX], tabold[2][(NVMTL_NBUF + NVMTL_NTEX + 63) / 64], tabnone[2]; } nvmtl_bindtable;
+// Every write to a buffer or texture slot says so here, or the next draw's address table keeps the slot's old value.
+static inline void nvmtl_tab_changed(nvmtl_bindtable *t, uint32_t set, uint32_t binding)
+{
+    if (binding < NVMTL_NBUF + NVMTL_NTEX) t->tabold[set][binding >> 6] |= 1ull << (binding & 63);
+}
 // The model asks for the reads a barrier's destination must cover and for an image's access layout; this layer keeps
 // the whole read mask and the optimized layouts.
 static inline VkAccessFlags nvmtl_dst_reads(void) { return VK_ACCESS_MEMORY_READ_BIT; }
@@ -3954,6 +3961,7 @@ static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_
         t->dirty[set] = 1;
         t->chg[set][binding >> 6] |= 1ull << (binding & 63);
         if (kind != NVMTL_SLOT_BUF || sl->kind != NVMTL_SLOT_BUF) t->texgen[set]++;
+        nvmtl_tab_changed(t, set, binding);
     }
     if (sl->kind != kind || sl->h != h) nvmtl_hz_slot_bound(c, t, set, binding, kind, h);   // hazard keys change only with the handle
     sl->kind = kind; sl->h = h; sl->off = off;
@@ -3979,7 +3987,7 @@ int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, siz
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
     if (t->s[set][index].kind != NVMTL_SLOT_BUF) return -1;
     if (offset >= t->s[set][index].size) { nvlog("buffer offset %zu exceeds buffer length %zu", offset, t->s[set][index].size); return -1; }
-    if (t->s[set][index].off != offset) { t->dirty[set] = 1; t->chg[set][index >> 6] |= 1ull << (index & 63); }
+    if (t->s[set][index].off != offset) { t->dirty[set] = 1; t->chg[set][index >> 6] |= 1ull << (index & 63); nvmtl_tab_changed(t, set, index); }
     t->s[set][index].off = offset;
     return 0;
 }
@@ -4300,6 +4308,23 @@ static void nvmtl_perf_submit(unsigned sets, const uint64_t *pt)
             (unsigned long long)g_wit_ok, (unsigned long long)g_wit_waited, (unsigned long long)g_wit_leak,
             (unsigned long long)g_wit_blind, (unsigned long long)g_wit_ctl_fired, (unsigned long long)g_wit_ctl_run, s);
 }
+// Brings t->tab up to date: only slots changed since the last time are computed. A game binds two or three buffers for each
+// draw; going through all 160 slots every time was the plugin's largest single cost on its render thread (Minecraft, OpenGL).
+static void nvmtl_table_update(nvmtl_bindtable *t, uint32_t which, uint64_t none) {
+    if (t->tabnone[which] != none || !none) {      // the first time, and if the stand-in for empty buffer slots moved
+        t->tabnone[which] = none; memset(t->tabold[which], 0xff, sizeof t->tabold[which]);
+    }
+    for (unsigned k = 0; k < (NVMTL_NBUF + NVMTL_NTEX + 63) / 64; ++k) {
+        uint64_t left = t->tabold[which][k]; t->tabold[which][k] = 0;
+        while (left) {
+            const unsigned i = k * 64 + (unsigned)__builtin_ctzll(left); left &= left - 1;
+            if (i >= NVMTL_NBUF + NVMTL_NTEX) break;
+            const nvmtl_slot *s = &t->s[which][i];
+            t->tab[which][i] = i < NVMTL_NBUF ? (s->kind == NVMTL_SLOT_BUF ? s->address + s->off : none)
+                                              : (s->kind == NVMTL_SLOT_TEX && s->h ? (uint64_t)s->size : 0);
+        }
+    }
+}
 static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBufferInfo *out) {
     if (c->icb_slot && c->icb_slot <= c->icb_ntabs && which < 2 && c->icb_tabs[which]) {   // GPU-encoded ICB replay: this slot's prepared table
         const uint64_t *e = c->icb_tabs[which] + 2u * (c->icb_slot - 1u);
@@ -4322,18 +4347,15 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
     uint64_t *addresses = (uint64_t *)((uint8_t *)page->buffer.map + slot * NVMTL_TABLE_BYTES);
     nvmtl_bindtable *t = c->table;
     const uint64_t none = nvmtl_vk_buffer_address(&g_dummyBuf);
-    for (unsigned i = 0; i < NVMTL_NBUF; ++i) {
-        nvmtl_slot *s = t ? &t->s[which][i] : NULL;
-        addresses[i] = s && s->kind == NVMTL_SLOT_BUF ? s->address + s->off : none;
-    }
+    if (t) nvmtl_table_update(t, which, none);
+    if (t) memcpy(addresses, t->tab[which], NVMTL_NBUF * sizeof(uint64_t));
+    else for (unsigned i = 0; i < NVMTL_NBUF; ++i) addresses[i] = none;
     uint64_t self = nvmtl_vk_buffer_address(&page->buffer);
     if (!self) nvlog("address table: page has no device address - array_ref<void> arguments will read 0");
     else self += slot * NVMTL_TABLE_BYTES;
     for (unsigned i = 0; i < NVMTL_NBUF; ++i) addresses[NVMTL_NBUF + i] = self ? self + i * sizeof(uint64_t) : 0;
-    for (unsigned i = 0; i < NVMTL_NTEX; ++i) {
-        const nvmtl_slot *s = t ? &t->s[which][NVMTL_NBUF + i] : NULL;
-        addresses[2 * NVMTL_NBUF + i] = (s && s->kind == NVMTL_SLOT_TEX && s->h) ? (uint64_t)s->size : 0;
-    }
+    if (t) memcpy(&addresses[2 * NVMTL_NBUF], &t->tab[which][NVMTL_NBUF], NVMTL_NTEX * sizeof(uint64_t));
+    else memset(&addresses[2 * NVMTL_NBUF], 0, NVMTL_NTEX * sizeof(uint64_t));
     *out = (VkDescriptorBufferInfo){ page->buffer.buf, slot * NVMTL_TABLE_BYTES, NVMTL_TABLE_BYTES };
     c->address_count++;
     return 0;
@@ -4672,7 +4694,7 @@ int nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer
     int r = nvmtl_bind_slot(c, set, index, NVMTL_SLOT_BUF, b->buf, offset);
     nvmtl_hz_pend_clear(c);
     if (!r) { nvmtl_bindtable *t = (nvmtl_bindtable *)c->table; nvmtl_slot *sl = &t->s[set][index]; uint64_t a = nvmtl_vk_buffer_address(b);
-              if (sl->size != b->size || sl->address != a) t->dirty[set] = 1;
+              if (sl->size != b->size || sl->address != a) { t->dirty[set] = 1; nvmtl_tab_changed(t, set, index); }
               sl->size = b->size; sl->address = a; }
     return r;
 }
@@ -8233,7 +8255,7 @@ void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {
     p = nvmtl_uniform_cbuf_pick(c, p);
     if (p->pipe && c->graphics_pipeline == p->pipe) return;
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p->pipe);
-    c->graphics_pipeline = p->pipe;
+    c->graphics_pipeline = p->pipe; c->draw_topo = 0;
     if (p->db_dyn) {
         pvkCmdSetDepthBoundsTestEnable(c->cb, c->db_on ? VK_TRUE : VK_FALSE);
         pvkCmdSetDepthBounds(c->cb, c->db_on ? c->db_lo : 0.0f, c->db_on ? c->db_hi : 1.0f);
@@ -8247,8 +8269,12 @@ int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
     if (mtlType < 3 && !g_topo_any) { static int said2; if (said2++ < 4) nvlog("G14 draw: point/line primitives need "
         "dynamicPrimitiveTopologyUnrestricted, which this device does not report — NOT drawn (was: rasterised as triangles)"); return -1; }
     c->topo = mtlType;
+    const int restart = (mtlType == 2 || mtlType == 4) && !c->restart_off;
+    const uint8_t want = (uint8_t)(1 + mtlType + (restart ? 8 : 0));
+    if (c->draw_topo == want) return 0;
+    c->draw_topo = want;
     pvkCmdSetPrimitiveTopology(c->cb, map[mtlType]);
-    pvkCmdSetPrimitiveRestartEnable(c->cb, (mtlType == 2 || mtlType == 4) && !c->restart_off ? VK_TRUE : VK_FALSE);
+    pvkCmdSetPrimitiveRestartEnable(c->cb, restart ? VK_TRUE : VK_FALSE);
     if (mtlType != 3) { static int told[5]; if (!told[mtlType]++) nvlog("G14 first draw of MTLPrimitiveType %u in this process", mtlType); }
     return 0;
 }
@@ -8261,7 +8287,11 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
         if (!sl || sl->kind != NVMTL_SLOT_BUF || !sl->h) { static int said; if (said++ < 8) nvlog("G16 draw: the pipeline fetches vertex "
             "attributes from buffer index %u and nothing is bound there — NOT drawn", i); return -1; }
         VkBuffer b = (VkBuffer)sl->h; VkDeviceSize off = sl->off;
-        if (!p->vin_dyn) { pvkCmdBindVertexBuffers(c->cb, i, 1, &b, &off); continue; }
+        if (!p->vin_dyn) {   /* the stride is the pipeline's */
+            if (c->draw_vb[i] == (void *)b && c->draw_vboff[i] == off) continue;
+            c->draw_vb[i] = (void *)b; c->draw_vboff[i] = off;
+            pvkCmdBindVertexBuffers(c->cb, i, 1, &b, &off); continue; }
+        c->draw_vb[i] = NULL;
         VkDeviceSize st = p->vin_stride[i];
         if (p->vin_dyn & (1u << i)) {
             if (!vstride || !(vset & (1u << i))) { static int said; if (said++ < 8) nvlog("apps-dyn draw: buffer index %u has a dynamic stride "
@@ -8290,11 +8320,17 @@ static int nvmtl_index_range_ok(const nvk_buffer *idx, size_t offset)
                                         (unsigned long long)(idx ? idx->size : 0));
     return 0;
 }
+static void nvmtl_bind_index(nvk_cmdbuf *c, const nvk_buffer *idx, size_t off, int is32)
+{
+    if (c->draw_ib == (void *)idx->buf && c->draw_iboff == off && c->draw_ib32 == !!is32) return;
+    c->draw_ib = (void *)idx->buf; c->draw_iboff = off; c->draw_ib32 = !!is32;
+    pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, off, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+}
 void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, uint32_t count, int is32,
                                uint32_t instances, int32_t baseVertex, uint32_t baseInstance)
 {
     if (!nvmtl_index_range_ok(idx, offset)) return;
-    pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, offset, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    nvmtl_bind_index(c, idx, offset, is32);
     if (c->nobind) return;
     const uint32_t n = instances ? instances : 1;
     if (nvmtl_fetch_split(c, count, n)) {
@@ -9939,6 +9975,7 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
             "4-byte aligned — NOT drawn (the TESC loads whole words)", i); return -1; }
     }
     pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, sizeof pc, &pc);
+    c->draw_topo = 0;
     pvkCmdSetPrimitiveTopology(c->cb, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
     pvkCmdSetPrimitiveRestartEnable(c->cb, VK_FALSE);
     if (ind) pvkCmdDrawIndirect(c->cb, (VkBuffer)ind->buf, indoff, 1, 0);
@@ -9949,7 +9986,7 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
 void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t idxOff, int is32, nvk_buffer *b, size_t off)
 {
     if (!nvmtl_index_range_ok(idx, idxOff)) return;
-    pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, idxOff, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    nvmtl_bind_index(c, idx, idxOff, is32);
     if (c->nobind) return;
     NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexedIndirect(c->cb, (VkBuffer)b->buf, off, 1, 0));
 }
@@ -10466,7 +10503,10 @@ int nvmtl_vk_bind_texture_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void
     const nvmtl_slot *was = (c->table && set < 2) ? &((nvmtl_bindtable *)c->table)->s[set][NVMTL_NBUF + index] : NULL;
     const int same = was && was->kind == NVMTL_SLOT_TEX && was->h == view;
     int r = nvmtl_bind_slot(c, set, NVMTL_NBUF + index, NVMTL_SLOT_TEX, view, 0);
-    if (!r && !same && c->table && set < 2) { extern uint32_t nvmtl_bl_slot(void *); ((nvmtl_bindtable *)c->table)->s[set][NVMTL_NBUF + index].size = view ? nvmtl_bl_slot(view) : 0; }
+    if (!r && !same && c->table && set < 2) {
+        extern uint32_t nvmtl_bl_slot(void *); nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
+        t->s[set][NVMTL_NBUF + index].size = view ? nvmtl_bl_slot(view) : 0; nvmtl_tab_changed(t, set, NVMTL_NBUF + index);
+    }
     return r;
 }
 int nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view)

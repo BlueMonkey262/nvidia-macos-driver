@@ -283,52 +283,68 @@ static void nvmtl_clear_embedded_slot(NVMTLCommandBuffer *cb, uint32_t set, uint
         nvmtl_vk_bind_storage_view(&cb->_c, set, slot, NULL);
     }
 }
-void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
+// What a draw needs of a function's embedded arguments, as plain memory: built once, owned by the function. Walking the two
+// arrays instead cost every draw a dozen messages and as many retains.
+typedef struct { uint32_t slot, owner; NSUInteger field; } nvmtl_emb_field;
+typedef struct { uint32_t keep, ns, n; const uint32_t *sslot; void *const *ssamp; const nvmtl_emb_field *f; } nvmtl_emb_flat;
+static char nvmtl_emb_flat_key;
+static const nvmtl_emb_flat *nvmtl_emb_flat_make(NVMTLFunction *fn)
+{
+    NSArray<NSArray *> *statics = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
+    NSArray<NVMTLEmbeddedPlan *> *plans = nvmtl_embedded_plan(fn);
+    @synchronized (fn) {
+        const nvmtl_emb_flat *old = atomic_load_explicit(&fn->_flatAt, memory_order_acquire);
+        if (old) return old;
+        const size_t ns = statics.count, n = plans.count;
+        NSMutableData *d = [NSMutableData dataWithLength:sizeof(nvmtl_emb_flat) + ns * sizeof(void *) + n * sizeof(nvmtl_emb_field) + ns * sizeof(uint32_t)];
+        nvmtl_emb_flat *o = d.mutableBytes; void **ss = (void **)(o + 1); nvmtl_emb_field *f = (nvmtl_emb_field *)(ss + ns); uint32_t *sl = (uint32_t *)(f + n);
+        o->ns = (uint32_t)ns; o->n = (uint32_t)n; o->sslot = sl; o->ssamp = ss; o->f = f;
+        for (size_t i = 0; i < ns; i++) { sl[i] = [statics[i][0] unsignedIntValue]; ss[i] = (__bridge void *)statics[i][1]; if (sl[i] < 32) o->keep |= 1u << sl[i]; }
+        for (size_t i = 0; i < n; i++) { NVMTLEmbeddedPlan *p = plans[i];
+            f[i] = (nvmtl_emb_field){ p->slot, (uint32_t)MIN(p->ownerIndex, (NSUInteger)UINT32_MAX), p->fieldOffset };
+            if (p->wantSampler && p->slot < 32) o->keep |= 1u << p->slot; }
+        objc_setAssociatedObject(fn, &nvmtl_emb_flat_key, d, OBJC_ASSOCIATION_RETAIN);
+        atomic_store_explicit(&fn->_flatAt, o, memory_order_release);
+        return o;
+    }
+}
+void nvmtl_bind_embedded(__unsafe_unretained NVMTLCommandBuffer *cb, uint32_t set, __unsafe_unretained NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
 {
     if (!cb || !fn) return;
-    // Two per draw: the published addresses first, the locked lookup only until they are there. fn owns both arrays.
-    __unsafe_unretained NSArray<NSArray *> *statics = nil;
-    if (nvmtl_static_samplers_on()) {
-        statics = (__bridge __unsafe_unretained NSArray *)atomic_load_explicit(&fn->_staticsAt, memory_order_acquire);
-        if (!statics) { (void)nvmtl_static_samplers(fn);
-            statics = (__bridge __unsafe_unretained NSArray *)atomic_load_explicit(&fn->_staticsAt, memory_order_acquire); }
-    }
-    __unsafe_unretained NSArray<NVMTLEmbeddedPlan *> *embedded = (__bridge __unsafe_unretained NSArray *)atomic_load_explicit(&fn->_planAt, memory_order_acquire);
-    if (!embedded) { (void)nvmtl_embedded_plan(fn);
-        embedded = (__bridge __unsafe_unretained NSArray *)atomic_load_explicit(&fn->_planAt, memory_order_acquire); }
-    if (!statics.count && !embedded.count) { nvmtl_vk_parked_samplers_keep(&cb->_c, set, 0); return; }
+    const nvmtl_emb_flat *flat = atomic_load_explicit(&fn->_flatAt, memory_order_acquire);
+    if (!flat) flat = nvmtl_emb_flat_make(fn);
     // give the app back any sampler slot an earlier shader parked its own sampler in and this one leaves alone
-    uint32_t keep = 0;
-    // the loops borrow: fn owns both arrays and what is in them, and retaining each entry for each draw was a tenth of a draw
-    for (__unsafe_unretained NSArray *pair in statics) { uint32_t i = [pair[0] unsignedIntValue]; if (i < 32) keep |= 1u << i; }
-    for (__unsafe_unretained NVMTLEmbeddedPlan *plan in embedded) if (plan->wantSampler && plan->slot < 32) keep |= 1u << plan->slot;
-    nvmtl_vk_parked_samplers_keep(&cb->_c, set, keep);
-    for (__unsafe_unretained NSArray *pair in statics) {
-        __unsafe_unretained NVMTLSamplerState *s = pair[1];
-        nvmtl_retain_resource(cb, s);
-        if (nvmtl_vk_bind_parked_sampler(&cb->_c, set, [pair[0] unsignedIntValue], &s->_s))
-            nvlog("static sampler slot %@: bind FAILED", pair[0]);
+    nvmtl_vk_parked_samplers_keep(&cb->_c, set, flat->keep);
+    for (uint32_t i = 0; i < flat->ns; i++) {
+        __unsafe_unretained NVMTLSamplerState *s = (__bridge __unsafe_unretained NVMTLSamplerState *)flat->ssamp[i];
+        nvmtl_hold(cb, s);
+        if (nvmtl_vk_bind_parked_sampler(&cb->_c, set, flat->sslot[i], &s->_s))
+            nvlog("static sampler slot %u: bind FAILED", flat->sslot[i]);
     }
-    if (!embedded.count) return;
+    if (!flat->n) return;
     extern int nvmtl_vk_emb_same(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);
     extern void nvmtl_vk_emb_note(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);
-    uint64_t embKey[480]; uint32_t embN = 0; BOOL embKeyed = embedded.count * 3 <= 480, embSurf = NO;
+    // The key is what the fields hold, not where they are: MoltenVK gives every draw its own place in the argument buffer,
+    // with the same sampler in it. What a noted handle named is held by the command buffer, so no other resource can take it.
+    uint64_t embKey[480]; uint32_t embN = 0; BOOL embKeyed = flat->n <= 480, embSurf = NO;
     if (embKeyed) {
-        for (__unsafe_unretained NVMTLEmbeddedPlan *plan in embedded) {
-            __unsafe_unretained NVMTLBuffer *owner = plan->ownerIndex < NVMTL_NBUFAT ? bufAt[plan->ownerIndex] : nil;
+        for (uint32_t i = 0; i < flat->n; i++) {
+            const nvmtl_emb_field *plan = &flat->f[i];
+            __unsafe_unretained NVMTLBuffer *owner = plan->owner < NVMTL_NBUFAT ? bufAt[plan->owner] : nil;
             if (!owner) { embKeyed = NO; break; }
-            NSUInteger base = offAt[plan->ownerIndex]; size_t msize = owner->_b.size;
+            NSUInteger base = offAt[plan->owner]; size_t msize = owner->_b.size;
             // nvmtl_buf_cpu, not _b.map: a Managed buffer keeps its CPU copy in _shadow and _b.map is
             // null there, so reading the raw map refused every slot such a buffer owns. It also
             // settles the buffer first. NVMTL_EMBEDDED_MANAGED=0 restores the old refusal (a split switch).
             const uint8_t *ocpu = (const uint8_t *)(nvmtl_embedded_managed_on() ? nvmtl_buf_cpu(owner) : owner->_b.map);
-            if (!ocpu || base > msize || plan->fieldOffset > msize - base || sizeof(uint64_t) > msize - base - plan->fieldOffset) { embKeyed = NO; break; }
-            uint64_t h = 0; memcpy(&h, ocpu + base + plan->fieldOffset, sizeof h);
-            embKey[embN++] = (uint64_t)(uintptr_t)(__bridge void *)owner; embKey[embN++] = base; embKey[embN++] = h;
+            if (!ocpu || base > msize || plan->field > msize - base || sizeof(uint64_t) > msize - base - plan->field) { embKeyed = NO; break; }
+            uint64_t h = 0; memcpy(&h, ocpu + base + plan->field, sizeof h);
+            embKey[embN++] = h;
         }
         if (embKeyed && nvmtl_vk_emb_same(&cb->_c, set, (__bridge void *)fn, embKey, embN)) return;
     }
 
+    __unsafe_unretained NSArray<NVMTLEmbeddedPlan *> *embedded = (__bridge __unsafe_unretained NSArray *)atomic_load_explicit(&fn->_planAt, memory_order_acquire);
     for (__unsafe_unretained NVMTLEmbeddedPlan *plan in embedded) {
         BOOL wantSampler = plan->wantSampler;
         const char *what = wantSampler ? "sampler" : "texture";
@@ -336,7 +352,7 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
         NSUInteger ownerIndex = plan->ownerIndex;
         NSUInteger fieldOffset = plan->fieldOffset;
 
-        NVMTLBuffer *owner = ownerIndex < NVMTL_NBUFAT ? bufAt[ownerIndex] : nil;
+        __unsafe_unretained NVMTLBuffer *owner = ownerIndex < NVMTL_NBUFAT ? bufAt[ownerIndex] : nil;   // the encoder holds it
         if (!owner) {
             nvlog("embedded %s slot %u: buffer(%lu) is not bound on this encoder — NOT BOUND",
                   what, slot, (unsigned long)ownerIndex);
@@ -366,11 +382,13 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
         if (!resource) {
             nvlog("embedded %s slot %u: handle 0x%llx resolves to nothing — released, or never ours; REFUSED",
                   what, slot, (unsigned long long)handle);
+            embKeyed = NO;   // the handle can name something by the next draw
             nvmtl_clear_embedded_slot(cb, set, slot, wantSampler); continue;
         }
         if (wantSampler != ((handle & NVMTL_RESID_SAMPLER) != 0)) {
             nvlog("embedded slot %u: the field wants a %s but handle 0x%llx is the other kind — REFUSED",
                   slot, what, (unsigned long long)handle);
+            embKeyed = NO;
             nvmtl_clear_embedded_slot(cb, set, slot, wantSampler); continue;
         }
         if (nvmtl_embedded_info_due(&nvmtl_embedded_bound_count)) {

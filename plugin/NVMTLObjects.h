@@ -34,7 +34,7 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     void *_swc;   /* nvmtl_swc*: this Shared buffer has a VRAM working copy (_b) and its system-memory side in _shadow */
     NSUInteger _dirtyLo, _dirtyHi; } @end
 #include <sched.h>
-static inline void nvmtl_buf_settle(NVMTLBuffer *b) {
+static inline void nvmtl_buf_settle(__unsafe_unretained NVMTLBuffer *b) {
     if (!__atomic_load_n(&b->_zshadow, __ATOMIC_ACQUIRE)) return;
     int owed = 1;
     if (__atomic_compare_exchange_n(&b->_zshadow, &owed, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -43,7 +43,7 @@ static inline void nvmtl_buf_settle(NVMTLBuffer *b) {
     while (__atomic_load_n(&b->_zshadow, __ATOMIC_ACQUIRE) == 2) usleep(20);
 }
 /* a buffer with a working copy and a caller pointer (_swc and _hostPtr): the caller's pages are what the CPU sees and _shadow is only the staging for the transfers */
-static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->_swc && b->_hostPtr) return b->_hostPtr; return b->_shadow.map ? b->_shadow.map : b->_b.map; }
+static inline void *nvmtl_buf_cpu(__unsafe_unretained NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->_swc && b->_hostPtr) return b->_hostPtr; return b->_shadow.map ? b->_shadow.map : b->_b.map; }
 @interface NVMTLTexture : NSObject <MTLTexture> {
   @public nvk_image _i; nvk_queue *_q; IOSurfaceRef _surf; MTLPixelFormat _fmt; NSUInteger _plane;
   NVMTLHeap *_heap; NSUInteger _heapOffset;
@@ -259,7 +259,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 @end
 
 NSArray<NSDictionary *> *nvmtl_embedded_bindings(NVMTLFunction *function);
-void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt);
+void nvmtl_bind_embedded(__unsafe_unretained NVMTLCommandBuffer *cb, uint32_t set, __unsafe_unretained NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt);
 void nvmtl_bind_embedded_enc(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLComputeCommandEncoder *e);
 // the NSArray form of one binding ({buffer, offset} or {buffer, offset, length, base}), for the few readers that want it
 static inline NSArray *nvmtl_bufat(NVMTLComputeCommandEncoder *e, NSUInteger i) {
@@ -295,7 +295,7 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
 } @end
 void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 #include <os/lock.h>
-@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[8]; unsigned _mruNext; }
+@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[64]; }
 - (NVMTLResSet *)nvmtlTakeAll;
 @end
 @interface NVMTLFunction () { @public NSString *_label; } @end
@@ -303,7 +303,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLFunction () { @public id _sassKernel; } @end
 // this function's built-in samplers and argument-buffer plan (NVMTLEmbedded.m), read by every draw. The objects are
 // associated with the function, which owns them until it goes; these are their addresses, published once they are.
-@interface NVMTLFunction () { @public _Atomic(void *) _staticsAt, _planAt; } @end
+@interface NVMTLFunction () { @public _Atomic(void *) _staticsAt, _planAt, _flatAt; } @end
 @interface NVMTLLibrary () { @public NSString *_label; } @end
 @interface NVMTLCommandQueue () { @public NSString *_label; } @end
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
@@ -364,6 +364,8 @@ typedef struct { nvk_image img; uint32_t key[12]; NSUInteger off, len; } nvmtl_p
 @interface NVMTLTexture () { @public BOOL _subPlaced, _parkable; uint32_t _pkey[12]; NSUInteger _pkLen; } @end
 // _clientAsked: whether another process draws this surface is asked at the first use, not already when the texture is made
 @interface NVMTLTexture () { @public BOOL _clientWritten, _clientAsked; } @end
+// the lock object nvmtl_surface_sync found for this texture; the texture holds it (associated object) until it is freed
+@interface NVMTLTexture () { @public _Atomic(void *) _surfMonitor; } @end
 // _descriptor's own functions. Each draw needs both, and the descriptor's getters retain and release them every time.
 @interface NVMTLRenderPipelineState () { @public NVMTLFunction *_vertFn, *_fragFn; } @end
 @interface NVMTLCommandBuffer () { @public NSDictionary *_busyMarks; } @end
