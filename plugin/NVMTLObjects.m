@@ -1203,6 +1203,13 @@ static void nvmtl_surf_dirty(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
 // storage twin of the same VkFormat in optimal tiling, filled from the texture when this encoder first binds it and
 // copied back after every dispatch (nvmtl_storage_twins_out), the IOSurface marked dirty as for a direct write.
 static void nvmtl_retain_resource(NVMTLCommandBuffer *cb, id resource);
+// nvmtl_retain_resource for the calls made at every draw: the command buffer and its set are already held by the encoder,
+// so neither is retained and released again around the call.
+static inline void nvmtl_hold(__unsafe_unretained NVMTLCommandBuffer *cb, __unsafe_unretained id resource) {
+    __unsafe_unretained NSMutableSet *set = cb->_resources;
+    if (!set) { cb->_resources = [NVMTLResSet new]; set = cb->_resources; }
+    [set addObject:resource];
+}
 // The FNV-1a of a function's SPIR-V: what a per-kernel profile row, the pipeline key line and a fault-context dispatch
 // record all carry, so one hash joins the three. Computed once per function.
 uint32_t nvmtl_function_spv_fnv(id f)
@@ -4224,7 +4231,7 @@ static NSData *nvmtl_pixel_sampler_key(NSDictionary *vertex, NSDictionary *fragm
         selected=variant=[self nvmtlSamplerPipeline];
         if (!selected) return NO;
     }
-    if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:selected];
+    nvmtl_hold(_cb, selected);
     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
     nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _ps->_vertFn, _vbufAt, _vbufOff);
@@ -4553,11 +4560,10 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     }
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
-    NVMTLBuffer *nb = (NVMTLBuffer *)b;
+    __unsafe_unretained NVMTLBuffer *nb = (NVMTLBuffer *)b;    // the caller holds it for this call, then the resource set does
     if (!nb) { nvlog("setVertexBuffer: nil at index %lu", (unsigned long)i); return; }
-    if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
-    [_cb->_resources addObject:nb];
-    if (i < NVMTL_NBUFAT) { _vbufAt[i] = nb; _vbufOff[i] = off; }
+    nvmtl_hold(_cb, nb);
+    if (i < NVMTL_NBUFAT) { if (_vbufAt[i] != nb) _vbufAt[i] = nb; _vbufOff[i] = off; }
     nvtrace_floats("VB", (unsigned long)i, (unsigned long)off, nb->_b.map, 24);
     if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("setVertexBuffer: bind FAILED");
 }
@@ -4568,11 +4574,10 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     NVMTLAccelerationStructure *a = (NVMTLAccelerationStructure *)as;
     if (a && [(id)a isKindOfClass:[NVMTLAccelerationStructure class]] && a->_uid.buf && _cb) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, 31, &a->_uid, 0); }
 - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
-    NVMTLBuffer *nb = (NVMTLBuffer *)b;
+    __unsafe_unretained NVMTLBuffer *nb = (NVMTLBuffer *)b;    // the caller holds it for this call, then the resource set does
     if (!nb) { nvlog("setFragmentBuffer: nil at index %lu", (unsigned long)i); return; }
-    if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
-    [_cb->_resources addObject:nb];
-    if (i < NVMTL_NBUFAT) { _fbufAt[i] = nb; _fbufOff[i] = off; }
+    nvmtl_hold(_cb, nb);
+    if (i < NVMTL_NBUFAT) { if (_fbufAt[i] != nb) _fbufAt[i] = nb; _fbufOff[i] = off; }
     nvtrace_floats("FB", (unsigned long)i, (unsigned long)off, nb->_b.map, 16);
     if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off)) nvlog("setFragmentBuffer: bind FAILED");
 }
