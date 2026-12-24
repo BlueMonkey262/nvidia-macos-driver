@@ -1236,7 +1236,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
     const bool encoders = gpu == GPU_ADA || gpu == GPU_TU117 || (engines & PASCAL_ENC) || gpu == GPU_VOLTA || (gpu == GPU_AMPERE && getenv("NVENCVT_AMPERE_ENC"));
     if (gpu == GPU_AMPERE && !encoders) LOG("GA10x (RTX 30): the decoders only (NVENCVT_AMPERE_ENC=1 registers the encoders too)");
     if (gpu == GPU_BLACKWELL || gpu == GPU_TURING) LOG("%s: the decoders only (no encoder setup for this NVENC class)", gpu == GPU_BLACKWELL ? "Blackwell" : "Turing");
-    OSStatus st = encoders ? register_one(kCMVideoCodecType_H264, CFSTR(ENCODER_ID), na, rating) : kVTCouldNotFindVideoEncoderErr;
+    OSStatus st = encoders && !getenv("NVENCVT_NO_H264") ? register_one(kCMVideoCodecType_H264, CFSTR(ENCODER_ID), na, rating) : kVTCouldNotFindVideoEncoderErr;
     OSStatus sh = !NV_HEVC_HDR || !encoders || getenv("NVENCVT_NO_HEVC") ? kVTCouldNotFindVideoEncoderErr
                 : register_one(kCMVideoCodecType_HEVC, CFSTR(ENCODER_ID_HEVC), nh, rating);
     CFStringRef n1 = CFStringCreateWithCString(NULL, nameAv1, kCFStringEncodingUTF8);
