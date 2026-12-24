@@ -124,6 +124,8 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  /* Vulkan graphics bindings persist until changed; compute has its own bind point. */
                  void *graphics_pipeline, *graphics_layout, *graphics_sets[3];
                  uint32_t graphics_set_count, graphics_offset_count, graphics_offsets[4], gl_uniform_dyn[2];
+                 /* what the last draw left bound: an app that draws the pieces of one mesh changes none of it in between */
+                 void *draw_vb[31], *draw_ib; uint64_t draw_vboff[31], draw_iboff; uint8_t draw_ib32, draw_topo; /* topo: 0 unknown */
                  uint32_t gl_uniform_result; /* optional diagnostics for the next recorded draw */
                  /* hazard model inputs (nvmtl_hazard.h): writable buffer slots and storage textures per stage, the
                     sampled textures each stage's SPIR-V names; hz_dyn = the open pass began with vkCmdBeginRendering */
