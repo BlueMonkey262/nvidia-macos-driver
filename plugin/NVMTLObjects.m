@@ -4108,6 +4108,23 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     if (state) states[index] = state; else [states removeObjectForKey:index];
     return YES;
 }
+// The key text of a set of sampler values. An encoder remembers its own, but WindowServer makes a new encoder for every pass
+// and draws with the same few sets in all of them, so the last 32 are kept for the process. The states and keys never change.
+static NSData *nvmtl_pixel_sampler_key(NSDictionary *vertex, NSDictionary *fragment) {
+    static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT; static NSArray *seen[32]; static unsigned next;
+    NSData *key = nil;
+    os_unfair_lock_lock(&lk);
+    for (unsigned k = 0; k < 32 && seen[k] && !key; k++)
+        if ([seen[k][0] isEqual:vertex] && [seen[k][1] isEqual:fragment]) key = seen[k][2];
+    os_unfair_lock_unlock(&lk);
+    if (key) return key;
+    key = [NSJSONSerialization dataWithJSONObject:@[nvmtl_pixel_sampler_norm(vertex), nvmtl_pixel_sampler_norm(fragment)] options:NSJSONWritingSortedKeys error:NULL];
+    if (!key) return nil;
+    NSArray *entry = @[[vertex copy], [fragment copy], key], *old;
+    os_unfair_lock_lock(&lk); old = seen[next & 31]; seen[next++ & 31] = entry; os_unfair_lock_unlock(&lk);
+    (void)old;   // released here, outside the lock
+    return key;
+}
 - (NVMTLRenderPipelineState *)nvmtlSamplerPipeline {
     NVMTLRenderPipelineState *selected=_ps;
     {
@@ -4118,8 +4135,7 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
                 if ([entry[0] isEqual:vertex] && [entry[1] isEqual:fragment]) { _pixelSamplerKey=entry[2]; break; }
             }
             if (!_pixelSamplerKey) {
-                vS=nvmtl_pixel_sampler_norm(vertex); fS=nvmtl_pixel_sampler_norm(fragment);
-                _pixelSamplerKey=[NSJSONSerialization dataWithJSONObject:@[vS,fS] options:NSJSONWritingSortedKeys error:NULL];
+                _pixelSamplerKey=nvmtl_pixel_sampler_key(vertex,fragment);
                 if (!_pixelSamplerKeys) _pixelSamplerKeys=[NSMutableArray new];
                 if (_pixelSamplerKeys.count == 8) [_pixelSamplerKeys removeObjectAtIndex:0];
                 [_pixelSamplerKeys addObject:@[[vertex copy],[fragment copy],_pixelSamplerKey]];
