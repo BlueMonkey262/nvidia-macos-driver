@@ -82,14 +82,26 @@ int main(void)
             && nmgop_vm_hz(0) == NMGOP_VM_HZ && nmgop_vm_hz(1000) == NMGOP_VM_HZ && nmgop_vm_hz(60) == 60 && nmgop_vm_hz(240) == 240); }
     {   /* display modes of a virtual machine's display */
         struct nmgop_mode m[NMGOP_MAX_MODES];
-        unsigned n = nmgop_vm_modes(1280, 800, 16u << 20, m), big = 0, twice = 0, odd = 0;
+        unsigned n = nmgop_vm_modes(1280, 800, 16u << 20, 120, m), big = 0, twice = 0, odd = 0;
         for (unsigned i = 0; i < n; i++) {
             big += (uint64_t)m[i].w * m[i].h * 4u > (16u << 20); odd += (m[i].w & 7) != 0;
-            for (unsigned k = 0; k < i; k++) twice += m[i].w == m[k].w && m[i].h == m[k].h;
+            for (unsigned k = 0; k < i; k++) twice += m[i].w == m[k].w && m[i].h == m[k].h && m[i].hz == m[k].hz;
         }
-        ARM("the firmware's mode comes first, eleven others fit in 16 MB", m[0].w == 1280 && m[0].h == 800 && n == 12);
+        ARM("the firmware's mode comes first, eleven others fit in 16 MB", m[0].w == 1280 && m[0].h == 800 && m[0].hz == 120 && n == 12 * 6);
+        unsigned first = 0, timed = 0; uint32_t t[13];
+        for (unsigned i = 0; i < n; i++) { first += i < 12 && m[i].hz == 120; timed += nmgop_vm_timing(m[i].w, m[i].h, m[i].hz, t) == 0; }
+        ARM("the sizes at the starting rate come first (the mode numbers of before), and every mode has a timing", first == 12 && timed == n);
+        int all = 1;    // whatever rate the machine starts with, a mode chosen at another one is still there
+        static const uint32_t start[] = { 60, 75, 120, 144, 165, 180, 240 };
+        for (unsigned s = 0; s < 7; s++) {
+            struct nmgop_mode q[NMGOP_MAX_MODES]; const unsigned c = nmgop_vm_modes(1280, 800, 16u << 20, start[s], q); unsigned found = 0;
+            for (unsigned i = 0; i < c; i++) found += q[i].w == 1920 && q[i].h == 1080 && (q[i].hz == 60 || q[i].hz == 120 || q[i].hz == 144 || q[i].hz == 165 || q[i].hz == 180 || q[i].hz == 240);
+            all &= found == 6 && q[0].hz == start[s];
+        }
+        ARM("1920x1080 has all six rates at every starting rate", all);
+        ARM("the list has room for every size at every rate", nmgop_vm_modes(1234, 700, 1u << 30, 75, m) == 14 * 7);
         ARM("every mode fits, none is listed twice, widths are multiples of 8", !big && !twice && !odd);
-        ARM("an unusual firmware mode is kept, 4 MB offers three others", nmgop_vm_modes(1234, 700, 4u << 20, m) == 4 && m[0].w == 1234);
+        ARM("an unusual firmware mode is kept, 4 MB offers three others", nmgop_vm_modes(1234, 700, 4u << 20, 120, m) == 4 * 6 && m[0].w == 1234);
     }
     printf("%d failed\n", fails);
     return fails ? 1 : 0;

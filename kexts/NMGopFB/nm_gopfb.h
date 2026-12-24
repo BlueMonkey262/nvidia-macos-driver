@@ -158,20 +158,26 @@ static inline int nmgop_vm_timing(uint32_t w, uint32_t h, uint32_t hz, uint32_t 
 /* ---------------------------------------------------------------------------------------------------------------------
  * display modes of a virtual machine's display (Bochs VBE registers, which QEMU gives both of these devices)
  */
-struct nmgop_mode { uint16_t w, h; };
-#define NMGOP_MAX_MODES 16
+struct nmgop_mode { uint16_t w, h, hz; };
+#define NMGOP_MAX_MODES 104
 
 /* Fills out[] with the firmware's mode first and then every common size whose 32-bit picture fits in vram bytes. Widths are
- * multiples of 8 (the registers drop the low bits). Returns the count, at least 1. */
-static inline unsigned nmgop_vm_modes(uint32_t bootW, uint32_t bootH, uint64_t vram, struct nmgop_mode out[NMGOP_MAX_MODES])
+ * multiples of 8 (the registers drop the low bits). After all sizes at the starting rate (hz) come the same sizes at the other
+ * rates: macOS remembers the chosen mode with its rate and falls back to the firmware's size when that rate is gone.
+ * Returns the count, at least 1. */
+static inline unsigned nmgop_vm_modes(uint32_t bootW, uint32_t bootH, uint64_t vram, uint32_t hz, struct nmgop_mode out[NMGOP_MAX_MODES])
 {
     static const struct nmgop_mode k[] = {
         { 1024, 768 }, { 1280, 720 }, { 1280, 800 }, { 1280, 1024 }, { 1440, 900 }, { 1600, 900 }, { 1600, 1200 }, { 1680, 1050 },
         { 1920, 1080 }, { 1920, 1200 }, { 2560, 1440 }, { 2560, 1600 }, { 3840, 2160 } };
+    static const uint16_t rates[] = { 60, 120, 144, 165, 180, 240 };
     unsigned n = 0;
-    out[n].w = (uint16_t)bootW; out[n++].h = (uint16_t)bootH;
+    out[n].w = (uint16_t)bootW; out[n].h = (uint16_t)bootH; out[n++].hz = (uint16_t)hz;
     for (unsigned i = 0; i < sizeof k / sizeof *k && n < NMGOP_MAX_MODES; i++)
-        if ((k[i].w != bootW || k[i].h != bootH) && (uint64_t)k[i].w * k[i].h * 4u <= vram) out[n++] = k[i];
+        if ((k[i].w != bootW || k[i].h != bootH) && (uint64_t)k[i].w * k[i].h * 4u <= vram) { out[n] = k[i]; out[n++].hz = (uint16_t)hz; }
+    const unsigned sizes = n;
+    for (unsigned r = 0; r < sizeof rates / sizeof *rates; r++)
+        for (unsigned i = 0; i < sizes && rates[r] != hz && n < NMGOP_MAX_MODES; i++) { out[n] = out[i]; out[n++].hz = rates[r]; }
     return n;
 }
 
