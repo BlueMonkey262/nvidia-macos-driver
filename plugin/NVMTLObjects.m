@@ -7926,6 +7926,9 @@ static void nvmtl_late_present(void) {
     nvmtl_res2_cb_done(self);
     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
     [self nvmtlReleaseCapacity];
+    // Only a buffer that still holds its place in the queue (enqueued, never committed) keeps others back. A finished one gave
+    // it up on the worker, which then looked at the rest itself: no lock to wait for and no thread to wake.
+    if (!_reservation) return;
     @synchronized ([NVMTLCommandBuffer class]) {
         [self nvmtlReleaseReservation];
         nvmtl_pump_buffers();

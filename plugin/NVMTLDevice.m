@@ -1549,7 +1549,14 @@ static uint32_t nvmtl_app_surf(IOSurfaceRef surf, uint32_t op, NSUInteger plane,
 typedef struct { uint32_t magic, seed, gen; } nvmtl_vram_tag;
 #define NVMTL_VRAM_MAGIC 0x564d5634u
 static unsigned long long g_surf_vram, g_surf_private, g_surfin_skip, g_surfin_copy;
-static CFStringRef nvmtl_vram_tag_key(NSUInteger plane) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLVramAt:p%lu"), (unsigned long)plane); }
+// The name of the value, the caller's to release. Every texture use reads it, so the first planes' names are made once.
+static CFStringRef nvmtl_vram_tag_key(NSUInteger plane)
+{
+    static CFStringRef made[4]; static dispatch_once_t once;
+    dispatch_once(&once, ^{ for (unsigned i = 0; i < 4; i++) made[i] = CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLVramAt:p%u"), i); });
+    if (plane < 4 && made[plane]) return (CFStringRef)CFRetain(made[plane]);
+    return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLVramAt:p%lu"), (unsigned long)plane);
+}
 static int nvmtl_vram_tag_value_current(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
 {
     CFStringRef k = nvmtl_vram_tag_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
