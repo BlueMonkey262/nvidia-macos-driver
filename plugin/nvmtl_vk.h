@@ -580,7 +580,7 @@ int nvmtl_vk_surface_share_on(void);
 int nvmtl_vk_surface_vram(uint32_t surfaceID, uint32_t plane, size_t need, nvk_buffer *out);
 int nvmtl_vk_surface_dirty(uint32_t surfaceID, uint32_t plane);
 int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane);
-uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending, uint32_t times);   // times: NVRM_SS_MARK_TIMES, 0 = not known
+uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int state, uint32_t word);   // 1 drawing number word begins, 2 word is the oldest still going on, 0 all ended (word: NVRM_SS_MARK_TIMES)
 /* nvrm_app_surf.h: a request about a surface a program draws; the answer, or an error that nvas_is_answer refuses */
 int nvmtl_vk_surface_changed(uint32_t surfaceID, uint32_t plane);   /* 0: only what the CPU changed went to the card, which is now up to date */
 uint32_t nvmtl_vk_app_surface(uint32_t surfaceID, uint32_t request);

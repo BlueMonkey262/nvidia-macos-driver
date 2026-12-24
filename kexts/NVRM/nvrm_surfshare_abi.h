@@ -12,6 +12,12 @@
 #define NVRM_SS_PLANE_GPU_MARK 0x80000000u
 /* A "ready" mark (bit 0 clear) may say where the time went, in ms, 511 = that or more: bits 1-9 the GPU ran, 10-18 from the
  * commit to the GPU's start, 19-27 from the GPU's end to this mark. All 0 = not said; a kernel that does not know them ignores them. */
+/* A "pending" mark (bit 0 set) carries the drawing's number in bits 1-27 (0 = not numbered). With NVRM_SS_MARK_OLDEST as well it
+ * announces nothing new: some drawings of the surface have ended, and the number is that of the oldest one still going on. A
+ * kernel that does not know it sees one more pending mark on a surface that is pending anyway. */
+#define NVRM_SS_MARK_OLDEST 0x10000000u
+#define NVRM_SS_MARK_NUMBER(plane) ((plane) >> 1 & 0x07ffffffu)
+#define NVRM_SS_MARK_AFTER(a, b) ((((a) - (b)) & 0x07ffffffu) - 1u < 0x03ffffffu)   /* number a is later than b; they wrap */
 #define NVRM_SS_MARK_TIMES(ran, queued, late) (((ran) & 511u) << 1 | ((queued) & 511u) << 10 | ((late) & 511u) << 19)
 /* NVRM_ESC_SURF_DIRTY with this plane bit gives up with NVRM_SS_BUSY instead of waiting for the accelerator lock
  * (accelerators that publish NVAccelSurfaceWait) */

@@ -100,7 +100,7 @@ static BOOL nvmtl_ws_kernel_waits(void) {
     return atomic_load(&nvmtl_ws_marks_on) == 1;
 }
 static const void *const nvmtl_ws_marks_key = &nvmtl_ws_marks_key;
-static void nvmtl_ws_mark(uint32_t sid, BOOL pending, uint32_t times) { (void)nvmtl_vk_surface_gpu_mark(sid, pending, times); }
+static void nvmtl_ws_mark(uint32_t sid, int state, uint32_t word) { (void)nvmtl_vk_surface_gpu_mark(sid, state, word); }
 // Marking WindowServer's surfaces newest in VRAM at commit is only safe when NVAccel's page-off waits for a pending
 // surface (NVAccelSurfaceWait). Without that wait a CPU lock or a copied present pages the surface off while the GPU
 // is still drawing it: blank window panes, a torn band, a Dock without its icons. Such an accelerator (a package that
@@ -117,7 +117,7 @@ static BOOL nvmtl_ws_surface_wait(void) {
 }
 // What one WindowServer command buffer holds: the surfaces it marked pending in the kernel, and the textures whose shared
 // VRAM its commit marked newest. early is fixed at commit (nvmtl_ws_surface_wait): the marks are released part by part.
-@interface NVMTLSurfaceHolds : NSObject { @public NSMutableSet *ids; NSSet *dirtied; BOOL early; double committed; uint32_t times; } @end   // times: where the last landed part's time went (NVRM_SS_MARK_TIMES)
+@interface NVMTLSurfaceHolds : NSObject { @public NSMutableSet *ids; NSSet *dirtied; BOOL early; double committed; uint32_t times; uint64_t number; } @end   // times: where the last landed part's time went (NVRM_SS_MARK_TIMES)
 @implementation NVMTLSurfaceHolds @end
 // A texture whose part has landed while its surface is still held, published by the holder that releases it last.
 // dirtied: the commit marked its VRAM newest, so publication is bookkeeping only (nvmtlSurfaceOutDirtied:).
@@ -133,6 +133,10 @@ static BOOL nvmtl_ws_surface_wait(void) {
 // The lock is its own, never the command-buffer class lock, and nothing that can wait for the accelerator runs under it:
 // a page-off waiting for a mark holds the accelerator lock, and the release it waits for must always get through.
 static NSCountedSet *nvmtl_ws_pending_holds;
+// The numbers of the command buffers that still hold each surface. When one lets go and another goes on, the kernel is told the
+// oldest number left: a swap waits for the drawings before it, not for the ones that began after it.
+static NSMutableDictionary<NSNumber *, NSMutableIndexSet *> *nvmtl_ws_numbers;
+static uint32_t nvmtl_ws_number(uint64_t n) { return (uint32_t)(n % 0x07ffffffu) + 1; }   // 27 bits, never 0
 static NSMutableDictionary<NSNumber *, NSMutableArray<NVMTLDeferredPublication *> *> *nvmtl_ws_deferred;
 static NSObject *nvmtl_ws_lock(void) {
     static NSObject *lock; static dispatch_once_t once;
@@ -159,8 +163,15 @@ static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableAr
         if (![holds->ids containsObject:n]) return;
         [holds->ids removeObject:n];
         [nvmtl_ws_pending_holds removeObject:n];
-        if ([nvmtl_ws_pending_holds countForObject:n]) return;
-        nvmtl_ws_mark(sid, NO, holds->times);
+        NSMutableIndexSet *numbers = nvmtl_ws_numbers[n];
+        const NSUInteger oldest = numbers.firstIndex;
+        [numbers removeIndex:holds->number];
+        if ([nvmtl_ws_pending_holds countForObject:n]) {
+            if (numbers.count && numbers.firstIndex != oldest) nvmtl_ws_mark(sid, 2, nvmtl_ws_number(numbers.firstIndex));
+            return;
+        }
+        [nvmtl_ws_numbers removeObjectForKey:n];
+        nvmtl_ws_mark(sid, 0, holds->times);
         NSArray *waiting = nvmtl_ws_deferred[n];
         if (waiting) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
     }
@@ -227,7 +238,15 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     }
     @synchronized (nvmtl_ws_lock()) {
         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
-        for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES, 0); }
+        if (!nvmtl_ws_numbers) nvmtl_ws_numbers = [NSMutableDictionary new];
+        static uint64_t last; holds->number = ++last;
+        for (NSNumber *n in ids) {
+            [nvmtl_ws_pending_holds addObject:n];
+            NSMutableIndexSet *numbers = nvmtl_ws_numbers[n];
+            if (!numbers) nvmtl_ws_numbers[n] = numbers = [NSMutableIndexSet new];
+            [numbers addIndex:holds->number];
+            nvmtl_ws_mark(n.unsignedIntValue, 1, nvmtl_ws_number(holds->number));
+        }
     }
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
