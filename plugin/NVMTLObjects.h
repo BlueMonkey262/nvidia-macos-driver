@@ -34,7 +34,7 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     void *_swc;   /* nvmtl_swc*: this Shared buffer has a VRAM working copy (_b) and its system-memory side in _shadow */
     NSUInteger _dirtyLo, _dirtyHi; } @end
 #include <sched.h>
-static inline void nvmtl_buf_settle(NVMTLBuffer *b) {
+static inline void nvmtl_buf_settle(__unsafe_unretained NVMTLBuffer *b) {
     if (!__atomic_load_n(&b->_zshadow, __ATOMIC_ACQUIRE)) return;
     int owed = 1;
     if (__atomic_compare_exchange_n(&b->_zshadow, &owed, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -43,7 +43,7 @@ static inline void nvmtl_buf_settle(NVMTLBuffer *b) {
     while (__atomic_load_n(&b->_zshadow, __ATOMIC_ACQUIRE) == 2) usleep(20);
 }
 /* a buffer with a working copy and a caller pointer (_swc and _hostPtr): the caller's pages are what the CPU sees and _shadow is only the staging for the transfers */
-static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->_swc && b->_hostPtr) return b->_hostPtr; return b->_shadow.map ? b->_shadow.map : b->_b.map; }
+static inline void *nvmtl_buf_cpu(__unsafe_unretained NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->_swc && b->_hostPtr) return b->_hostPtr; return b->_shadow.map ? b->_shadow.map : b->_b.map; }
 @interface NVMTLTexture : NSObject <MTLTexture> {
   @public nvk_image _i; nvk_queue *_q; IOSurfaceRef _surf; MTLPixelFormat _fmt; NSUInteger _plane;
   NVMTLHeap *_heap; NSUInteger _heapOffset;

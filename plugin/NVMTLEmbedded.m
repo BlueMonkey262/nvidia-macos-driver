@@ -312,7 +312,9 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
     if (!embedded.count) return;
     extern int nvmtl_vk_emb_same(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);
     extern void nvmtl_vk_emb_note(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);
-    uint64_t embKey[480]; uint32_t embN = 0; BOOL embKeyed = embedded.count * 3 <= 480, embSurf = NO;
+    // The key is what the fields hold, not where they are: MoltenVK gives every draw its own place in the argument buffer,
+    // with the same sampler in it. What a noted handle named is held by the command buffer, so no other resource can take it.
+    uint64_t embKey[480]; uint32_t embN = 0; BOOL embKeyed = embedded.count <= 480, embSurf = NO;
     if (embKeyed) {
         for (__unsafe_unretained NVMTLEmbeddedPlan *plan in embedded) {
             __unsafe_unretained NVMTLBuffer *owner = plan->ownerIndex < NVMTL_NBUFAT ? bufAt[plan->ownerIndex] : nil;
@@ -324,7 +326,7 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
             const uint8_t *ocpu = (const uint8_t *)(nvmtl_embedded_managed_on() ? nvmtl_buf_cpu(owner) : owner->_b.map);
             if (!ocpu || base > msize || plan->fieldOffset > msize - base || sizeof(uint64_t) > msize - base - plan->fieldOffset) { embKeyed = NO; break; }
             uint64_t h = 0; memcpy(&h, ocpu + base + plan->fieldOffset, sizeof h);
-            embKey[embN++] = (uint64_t)(uintptr_t)(__bridge void *)owner; embKey[embN++] = base; embKey[embN++] = h;
+            embKey[embN++] = h;
         }
         if (embKeyed && nvmtl_vk_emb_same(&cb->_c, set, (__bridge void *)fn, embKey, embN)) return;
     }
@@ -336,7 +338,7 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
         NSUInteger ownerIndex = plan->ownerIndex;
         NSUInteger fieldOffset = plan->fieldOffset;
 
-        NVMTLBuffer *owner = ownerIndex < NVMTL_NBUFAT ? bufAt[ownerIndex] : nil;
+        __unsafe_unretained NVMTLBuffer *owner = ownerIndex < NVMTL_NBUFAT ? bufAt[ownerIndex] : nil;   // the encoder holds it
         if (!owner) {
             nvlog("embedded %s slot %u: buffer(%lu) is not bound on this encoder — NOT BOUND",
                   what, slot, (unsigned long)ownerIndex);
@@ -366,11 +368,13 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
         if (!resource) {
             nvlog("embedded %s slot %u: handle 0x%llx resolves to nothing — released, or never ours; REFUSED",
                   what, slot, (unsigned long long)handle);
+            embKeyed = NO;   // the handle can name something by the next draw
             nvmtl_clear_embedded_slot(cb, set, slot, wantSampler); continue;
         }
         if (wantSampler != ((handle & NVMTL_RESID_SAMPLER) != 0)) {
             nvlog("embedded slot %u: the field wants a %s but handle 0x%llx is the other kind — REFUSED",
                   slot, what, (unsigned long long)handle);
+            embKeyed = NO;
             nvmtl_clear_embedded_slot(cb, set, slot, wantSampler); continue;
         }
         if (nvmtl_embedded_info_due(&nvmtl_embedded_bound_count)) {
