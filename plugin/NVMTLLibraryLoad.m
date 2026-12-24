@@ -582,6 +582,15 @@ static NSString *nvmtl_air_text_made(NSString *s) {
     if (s.length >= 4096) objc_setAssociatedObject(s, NVMTL_AIRTEXT_KEY, @YES, OBJC_ASSOCIATION_RETAIN);
     return s;
 }
+// Whether a module's text holds an ASCII needle. Asked for every new pipeline of modules of megabytes: -rangeOfString: took
+// 10 ms where a search of the bytes takes less than one. A string that does not show its bytes takes the slow way.
+static BOOL nvmtl_air_contains(NSString *ll, const char *needle)
+{
+    if (!ll.length) return NO;
+    const char *p = CFStringGetCStringPtr((__bridge CFStringRef)ll, kCFStringEncodingUTF8);
+    if (p) return memmem(p, strlen(p), needle, strlen(needle)) != NULL;
+    return [ll rangeOfString:@(needle) options:NSLiteralSearch].location != NSNotFound;
+}
 // newFunctionWithName scanned the whole module twice on every call for these two markers (megabytes of text, each
 // time a VideoToolbox transfer made its function). The answer is kept on the text once.
 static const void *NVMTL_AIRFLAGS_KEY = &NVMTL_AIRFLAGS_KEY;
@@ -591,8 +600,9 @@ uint32_t nvmtl_air_text_flags(NSString *ll) {
     NSNumber *have = keep ? objc_getAssociatedObject(ll, NVMTL_AIRFLAGS_KEY) : nil;
     if (have) return have.unsignedIntValue;
     uint32_t f = NVMTL_AIRF_KNOWN;
-    if ([ll rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound) f |= NVMTL_AIRF_DYLD_TABLE;
-    if ([ll rangeOfString:@"!\"air.intersection_function_table\""].location != NSNotFound) f |= NVMTL_AIRF_ISECT_TABLE;
+    if (nvmtl_air_contains(ll, "@air.dyld_lib_table")) f |= NVMTL_AIRF_DYLD_TABLE;
+    if (nvmtl_air_contains(ll, "!\"air.intersection_function_table\"")) f |= NVMTL_AIRF_ISECT_TABLE;
+    if (nvmtl_air_contains(ll, "s_uniform_buffer\"")) f |= NVMTL_AIRF_GL_UNIFORMS;
     if (keep) objc_setAssociatedObject(ll, NVMTL_AIRFLAGS_KEY, @(f), OBJC_ASSOCIATION_RETAIN);
     return f;
 }
@@ -2352,6 +2362,9 @@ static uint32_t nvmtl_gl_uniform_index(id function)
     NSString *expected = [fn->_stage isEqualToString:@"vertex"] ? @"vs_uniform_buffer"
         : [fn->_stage isEqualToString:@"fragment"] ? @"fs_uniform_buffer" : nil;
     if (!expected) return UINT32_MAX;
+    // Reading the names splits the whole module into lines. A module that never spells either name has no such argument: all
+    // of CoreAnimation's, for which this was a third of the time of a new pipeline (Apps opening for the first time).
+    if (!(nvmtl_air_text_flags(fn->_air) & NVMTL_AIRF_GL_UNIFORMS)) return UINT32_MAX;
     NSDictionary *names = nvmtl_air_names(fn);
     uint32_t found = UINT32_MAX;
     for (NSString *key in names[@"args"]) {
@@ -3129,7 +3142,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     id<MTLFunction> k = kIn;
     if (![(id)k isKindOfClass:[NVMTLFunction class]]) return k;
     NVMTLFunction *fn = (NVMTLFunction *)k;
-    if (fn->_air.length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound)) {
+    if (fn->_air.length && (dylibs.count || (nvmtl_air_text_flags(fn->_air) & NVMTL_AIRF_DYLD_TABLE))) {
         NSError *de = nil; NVMTLFunction *df = nvmtl_link_dylibs(fn, dylibs, &de);
         if (!df) { if (err) *err = de; return nil; }
         fn = df;
