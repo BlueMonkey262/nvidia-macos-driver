@@ -1921,12 +1921,14 @@ NVACCEL_CNT(nvaccel_pageoff_unlocked_copies, gCntPoCopied, "page-offs copied wit
 // picture travel back to the card. The page-off keeps its copy of a large surface; what differs from it afterwards is all
 // that has to go. 0 = never kept, the plugin uploads as before.
 static int gChgOn = 0;
-static SInt64 gCntChgOk, gCntChgBytes, gCntChgWhole, gCntChgUsec;
+static SInt64 gCntChgOk, gCntChgBytes, gCntChgWhole, gCntChgUsec, gCntChgMapUs, gCntChgCmpUs;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_changed_only, CTLFLAG_RW | CTLFLAG_LOCKED, &gChgOn, 0, "1 = only what the CPU changed in a surface goes back to the card");
 NVACCEL_CNT(nvaccel_changed_pictures, gCntChgOk, "surfaces brought up to date from their changed pages");
 NVACCEL_CNT(nvaccel_changed_bytes,    gCntChgBytes, "bytes sent for them");
 NVACCEL_CNT(nvaccel_changed_whole,    gCntChgWhole, "asked for, but the whole surface had to go");
 NVACCEL_CNT(nvaccel_changed_usec,     gCntChgUsec, "microseconds spent on the ones that worked");
+NVACCEL_CNT(nvaccel_changed_map_usec, gCntChgMapUs, "of them: waiting for the kept copy and mapping the surface");
+NVACCEL_CNT(nvaccel_changed_cmp_usec, gCntChgCmpUs, "of them: comparing (the rest is the copy to the card)");
 NVACCEL_CNT(nvaccel_pageoff_copied_again,    gCntPoCopyAgain, "of these, repeated under the lock because the picture changed meanwhile");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_pageoff_unlocked_wait, CTLFLAG_RW | CTLFLAG_LOCKED, &gPoUnlocked, 0, "1 = a page-off waits for the GPU without the accelerator lock");
 NVACCEL_CNT(nvaccel_pageoff_unlocked_waits,   gCntPoUnlocked, "page-offs that waited for the GPU without the accelerator lock");
@@ -1997,6 +1999,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_changed_only); sysctl_register_oid(&sysctl__debug_nvaccel_changed_pictures); sysctl_register_oid(&sysctl__debug_nvaccel_changed_bytes);
+    sysctl_register_oid(&sysctl__debug_nvaccel_changed_map_usec); sysctl_register_oid(&sysctl__debug_nvaccel_changed_cmp_usec);
     sysctl_register_oid(&sysctl__debug_nvaccel_changed_whole); sysctl_register_oid(&sysctl__debug_nvaccel_changed_usec);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_copy); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_copies); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_copied_again);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_locked_not_owner); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait_max_us);
@@ -2403,6 +2406,9 @@ static IOBufferMemoryDescriptor *nvSVStage(unsigned long long len, IOBufferMemor
 // The kept copy (under the stage lock): what surface sid's video memory and pages both held after its last page-off.
 static IOBufferMemoryDescriptor *gKeptBuf;
 static struct { unsigned sid, gen; unsigned long long cookie, len; bool ok; } gKept;
+// A capture uses the same few surfaces for every picture, so the last one's mapping stays (it holds the descriptor, whose
+// address can therefore not come back as another surface's). Under the stage lock.
+static IOMemoryMap *gKeptMap; static IOMemoryDescriptor *gKeptMapMd;
 static const unsigned long long kKeptMin = 4ull << 20, kKeptMax = 40ull << 20;   // 1080p to 4K, four bytes a pixel
 // The accelerator lock is held on entry and on return, not while the pictures are compared. The caller has the surface locked
 // for reading and uploads the whole of it on any answer but 0; what was kept is then of no use and is dropped here.
@@ -2428,10 +2434,18 @@ static unsigned nvAccelSurfChanged(NVAccel *a, struct NVRMRmHandles *h, void *su
     bool ok = false;
     IOLockLock(lk);
     if (gKept.ok && gKept.sid == sid && gKept.gen == gen && gKept.cookie == cookie && gKept.len == len && gKeptBuf) {
-        IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
-        if (map) {
+        if (gKeptMapMd != md) {
+            if (gKeptMap) gKeptMap->release();
+            gKeptMap = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
+            gKeptMapMd = gKeptMap ? md : nullptr;
+        }
+        IOMemoryMap *const map = gKeptMap;
+        if (map && map->getLength() >= len) {
+            const uint64_t t1 = mach_absolute_time();
             struct nvsd_run run[NVSD_RUNS];
             const int n = nvsd_take((uint8_t *)gKeptBuf->getBytesNoCopy(), (const uint8_t *)map->getVirtualAddress(), (uint32_t)len, run);
+            uint64_t m = 0, c = 0; absolutetime_to_nanoseconds(t1 - t0, &m); absolutetime_to_nanoseconds(mach_absolute_time() - t1, &c);
+            if (n >= 0) { OSAddAtomic64((SInt64)(m / 1000), &gCntChgMapUs); OSAddAtomic64((SInt64)(c / 1000), &gCntChgCmpUs); }
             ok = n == 0;
             if (n > 0) {
                 struct NVRMSurfPageon q; nvSVZero(&q, sizeof q);
@@ -2443,7 +2457,6 @@ static unsigned nvAccelSurfChanged(NVAccel *a, struct NVRMRmHandles *h, void *su
                 if (sym) sym->release();
                 for (int i = 0; i < n; i++) bytes += run[i].len;
             }
-            map->release();
         }
     }
     IOLockUnlock(lk);
