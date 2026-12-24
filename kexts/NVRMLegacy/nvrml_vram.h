@@ -37,9 +37,10 @@ static inline uint64_t nvrml_page_run(const unsigned long long *pages, uint64_t 
 }
 
 // Blocks kept ready, so that WindowServer does not wait while a new surface's memory is made and cleared. The sizes are
-// the ones asked for lately; of each as many are kept as were asked for in one burst, at most NVRML_STOCK_EACH.
+// the ones asked for lately; of each as many are kept as were asked for in one burst, at most NVRML_STOCK_EACH and at
+// most a quarter of the whole stock. A size asked for now takes the place of one that was not asked for as recently.
 #define NVRML_STOCK_SIZES 16
-#define NVRML_STOCK_EACH 8u
+#define NVRML_STOCK_EACH 32u
 struct nvrml_stock_size { uint64_t len, used; uint32_t burst, keep, have; };      // used: when last asked for, in ms
 struct nvrml_stock { struct nvrml_stock_size s[NVRML_STOCK_SIZES]; uint64_t bytes, most; };
 
@@ -67,7 +68,8 @@ static inline int nvrml_stock_take(struct nvrml_stock *k, uint64_t len, uint64_t
         at = old; at->len = len; at->burst = at->keep = 0;
     }
     at->used = now;
-    if (at->burst < NVRML_STOCK_EACH) at->burst++;
+    const uint64_t fit = k->most / 4 / len, each = fit > NVRML_STOCK_EACH ? NVRML_STOCK_EACH : fit ? fit : 1;
+    if (at->burst < each) at->burst++;
     if (at->keep < at->burst) at->keep = at->burst;
     if (!at->have) return 0;
     at->have--; k->bytes -= len;
@@ -92,7 +94,8 @@ static inline int nvrml_stock_made(struct nvrml_stock *k, uint64_t len)
     return 0;
 }
 
-// A size to give one block back of, because nobody has asked for it in `idle` ms; 0 when there is none.
+// A size to give one block back of, because nobody has asked for it in `idle` ms or because it was asked for longer ago
+// than one that is short and does not fit; 0 when there is none.
 static inline uint64_t nvrml_stock_drop(struct nvrml_stock *k, uint64_t now, uint64_t idle)
 {
     for (unsigned i = 0; i < NVRML_STOCK_SIZES; i++) {
@@ -101,7 +104,16 @@ static inline uint64_t nvrml_stock_drop(struct nvrml_stock *k, uint64_t now, uin
         e->keep = 0;
         if (e->have) { e->have--; k->bytes -= e->len; return e->len; }
     }
-    return 0;
+    struct nvrml_stock_size *old = 0, *want = 0;
+    for (unsigned i = 0; i < NVRML_STOCK_SIZES; i++) {
+        struct nvrml_stock_size *e = &k->s[i];
+        if (e->have && (!old || e->used < old->used)) old = e;
+        if (e->len && e->len <= k->most && e->have < e->keep && (!want || e->used > want->used)) want = e;
+    }
+    if (!want || !old || old->used >= want->used || k->bytes + want->len <= k->most) return 0;
+    old->keep = --old->have;                              // so it is not made again until somebody asks
+    k->bytes -= old->len;
+    return old->len;
 }
 
 static inline void nvrml_stock_quiet(struct nvrml_stock *k) { for (unsigned i = 0; i < NVRML_STOCK_SIZES; i++) k->s[i].burst = 0; }
