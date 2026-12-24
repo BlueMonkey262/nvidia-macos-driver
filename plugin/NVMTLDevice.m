@@ -1541,15 +1541,32 @@ typedef struct { uint32_t magic, seed, gen; } nvmtl_vram_tag;
 #define NVMTL_VRAM_MAGIC 0x564d5634u
 static unsigned long long g_surf_vram, g_surf_private, g_surfin_skip, g_surfin_copy;
 static CFStringRef nvmtl_vram_tag_key(NSUInteger plane) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLVramAt:p%lu"), (unsigned long)plane); }
-static int nvmtl_vram_tag_current(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
+static int nvmtl_vram_tag_value_current(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
 {
-    if (nvmtl_app_surf_on() && nvas_newest_at(nvmtl_app_surf(surf, NVAS_QUERY, plane, 0), seed)) return 1;
     CFStringRef k = nvmtl_vram_tag_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
     nvmtl_vram_tag t = { 0, 0, 0 };
     int ok = v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof t;
     if (ok) memcpy(&t, CFDataGetBytePtr((CFDataRef)v), sizeof t);
     if (v) CFRelease(v);
     return ok && t.magic == NVMTL_VRAM_MAGIC && t.seed == seed;
+}
+static int nvmtl_vram_tag_current(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
+{
+    if (nvmtl_app_surf_on() && nvas_newest_at(nvmtl_app_surf(surf, NVAS_QUERY, plane, 0), seed)) return 1;
+    return nvmtl_vram_tag_value_current(surf, plane, seed);
+}
+// The same for a texture that is being made. The system gives a freed surface's number to a new surface, and the driver's table goes
+// by that number: it called the new one's VRAM newest at a seed of the old one, and what the CPU had drawn never reached the card (tiles of
+// the wallpaper were missing). The surface's own value goes away with the surface, so here it alone counts, and a seed the
+// table has from before is replaced by one that this surface is past. While the texture exists, the number stays the surface's.
+static int nvmtl_vram_tag_current_first(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
+{
+    if (nvmtl_vram_tag_value_current(surf, plane, seed)) return 1;
+    if (nvmtl_app_surf_on()) {
+        const uint32_t a = nvmtl_app_surf(surf, NVAS_QUERY, plane, 0);
+        if (nvas_is_answer(a) && (a & NVAS_HAS_SEED)) (void)nvmtl_app_surf(surf, NVAS_NEWEST, plane, seed - 1);
+    }
+    return 0;
 }
 static uint32_t nvmtl_vram_gen(IOSurfaceRef surf, NSUInteger plane)
 {
@@ -1779,7 +1796,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
                     t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
                     uint32_t seed = IOSurfaceGetSeed(surf);
-                    int current = nvmtl_vram_tag_current(surf, 0, seed);
+                    int current = nvmtl_vram_tag_current_first(surf, 0, seed);
                     if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
                     static unsigned n; if (n++ < 8 || n % 2000 == 0)
                         nvlog("item 7: surface %u %ux%u pitch %zu -> the family's VRAM%s (vram %llu, private %llu)", (unsigned)IOSurfaceGetID(surf),
@@ -1798,7 +1815,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, off, row, &t->_i)) {
                 t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
                 const uint32_t seed = IOSurfaceGetSeed(surf);
-                if (nvmtl_vram_tag_current(surf, 0, seed)) { t->_surfSeed = seed; t->_surfSynced = YES; }
+                if (nvmtl_vram_tag_current_first(surf, 0, seed)) { t->_surfSeed = seed; t->_surfSynced = YES; }
                 static unsigned n; if (n++ < 8 || n % 2000 == 0)
                     nvlog("two-plane surface %u: plane %lu %ux%u at %zu, pitch %zu -> the family's VRAM (%zu B)", (unsigned)IOSurfaceGetID(surf), (unsigned long)plane, w, h, off, row, all);
                 return 0;
