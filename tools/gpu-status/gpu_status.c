@@ -145,7 +145,9 @@ static int report(void)
     }
     if (field(line, "mwmax") >= 0) {
         key("limits"); first = true; putchar('{'); number("power_min_w", field(line, "mwmin") / 1000); number("power_default_w", field(line, "mwdef") / 1000);
-        number("power_max_w", field(line, "mwmax") / 1000); putchar('}'); first = false;
+        number("power_max_w", field(line, "mwmax") / 1000);
+        if (field(line, "mwlim") >= 0) number("power_limit_w", field(line, "mwlim") / 1000);
+        putchar('}'); first = false;
     }
     if (field(line, "gen") >= 0) {
         key("link"); first = true; putchar('{'); number("generation", field(line, "gen")); number("lanes", field(line, "lanes"));
