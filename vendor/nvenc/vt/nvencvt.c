@@ -20,6 +20,8 @@
 #include <CoreVideo/CoreVideo.h>
 #include <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <execinfo.h>
 #include <objc/runtime.h>
 #include <malloc/malloc.h>
@@ -636,6 +638,8 @@ static void emit(State *s, VTEncoderFrameRef frame, CMTime pts, CMTime dur, CMTi
 static void *completion(void *arg)
 {
     State *s = arg;
+    // It sleeps until a picture is ready and then hands it out: a stream must not wait behind a starting app's threads for that.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     pthread_mutex_lock(&s->lock);
     for (;;) {
         while (s->qh == s->qt && !s->stop) pthread_cond_wait(&s->cv, &s->lock);
@@ -737,6 +741,15 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
 {
     State *s = state(e);
     double tEntry = now_ms();
+    // A live stream is handed in by a thread of the default priority (Sunshine), which waits several times for each picture and
+    // each time stands behind every thread of a starting app: with a full processor 22 to 44 pictures a second instead of 60.
+    // So that thread gets the priority of a user interface. A thread that chose its own scheduling refuses, and keeps it.
+    // NVENCVT_CALLER_QOS=0 leaves it alone.
+    static _Thread_local bool raised;
+    if (s->realTime && !raised) {
+        raised = true; const char *k = getenv("NVENCVT_CALLER_QOS"); const qos_class_t q = qos_class_self();
+        if (!(k && k[0] == '0') && q < QOS_CLASS_USER_INTERACTIVE) { const int r = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); LOG("live stream: calling thread's priority 0x%x -> user interface (%s)", (unsigned)q, r ? "refused" : "ok"); }
+    }
     pthread_mutex_lock(&s->lock);
     OSStatus st = noErr;
     // the stream's range follows the first frame: full-range YCbCr (420f, xf20) is encoded as it is and signalled in the
