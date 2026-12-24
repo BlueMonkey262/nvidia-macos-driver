@@ -77,7 +77,8 @@ class NMGopFB : public IOFramebuffer {
     uint32_t fTiming[13] = {};   // nmgop_vm_timing, a virtual machine's display only; [0] is 0 when there is none
     // The firmware does not tell the panel's refresh rate and this driver does not read the display engine, so the
     // pacing timer runs at 60 Hz, as NVRMFB's fallback does. A virtual machine's display has the rate of its made-up timing.
-    uint32_t fHz = NMGOP_VM_HZ;  // boot-arg nmgophz
+    uint32_t fHz = NMGOP_VM_HZ;  // of the mode in use; the first one has the boot-arg nmgophz
+    static uint32_t startHz() { uint32_t asked = 0; PE_parse_boot_argn("nmgophz", &asked, sizeof asked); return nmgop_vm_hz(asked); }
     uint32_t refreshHz() const { return fTiming[0] ? fHz : 60u; }
     uint64_t frameNs() const { return (1000000000ull + refreshHz() / 2) / refreshHz(); }
 
@@ -146,7 +147,7 @@ public:
         if (mode < 1 || (unsigned)mode > fModeCount || !info) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
         uint32_t t[13] = {};
-        if (fTiming[0] && nmgop_vm_timing(fModes[mode - 1].w, fModes[mode - 1].h, fHz, t)) t[0] = 0;
+        if (fTiming[0] && nmgop_vm_timing(fModes[mode - 1].w, fModes[mode - 1].h, fModes[mode - 1].hz, t)) t[0] = 0;
         info->appleTimingID = kIOTimingIDInvalid;      // no timing is known: the firmware's, which this driver never reads
         if (t[0]) {   // a virtual machine's display: without a timing macOS treats the screen as one of 0 Hz
             info->flags = kIODetailedTimingValid;
@@ -271,7 +272,7 @@ bool NMGopFB::adoptFirmwareFramebuffer(IOPCIDevice *pci)
     // is private to XNU (28).
     const IOOptionBits kCacheShift = 28;
     fPhys = g.phys; fWidth = g.width; fHeight = g.height; fRowBytes = g.pitch;
-    fModes[0].w = (uint16_t)g.width; fModes[0].h = (uint16_t)g.height;
+    fModes[0].w = (uint16_t)g.width; fModes[0].h = (uint16_t)g.height; fModes[0].hz = (uint16_t)startHz();
     if (nmgop_is_vm_display(pci->configRead16(kIOPCIConfigVendorID), pci->configRead16(kIOPCIConfigDeviceID)) && !g.bar_offset) {
         fVram = bars[g.bar].len; findModes(pci);
     }
@@ -295,7 +296,7 @@ void NMGopFB::findModes(IOPCIDevice *pci)
         GFBLOG("the mode registers do not describe this screen (id %x %ux%u bpp %u enable %x line %u) - one mode only", id, w, h, bpp, en, virt);
         fVram = 0; return;
     }
-    fModeCount = nmgop_vm_modes(fWidth, fHeight, fVram, fModes);
+    fModeCount = nmgop_vm_modes(fWidth, fHeight, fVram, startHz(), fModes);
     GFBLOG("%u display modes in %llu MB", fModeCount, (unsigned long long)(fVram >> 20));
 }
 
@@ -311,18 +312,18 @@ bool NMGopFB::setMode(unsigned mode)
         return vbeRead(1) == x.w && vbeRead(2) == x.h && vbeRead(6) == x.w && (vbeRead(4) & 1);
     };
     struct Hold { IOLock *l; explicit Hold(IOLock *x) : l(x) { if (l) IOLockLock(l); } ~Hold() { if (l) IOLockUnlock(l); } } hold(fCurLock);
-    if (fCur) fCur->dw = fCur->dh = 0;     // the mode change clears the screen, the pointer with it
-    if (!program(m)) { const bool back = program(old); GFBLOG("%ux%u was refused, %ux%u %s", m.w, m.h, old.w, old.h, back ? "is back" : "did NOT come back"); return false; }
+    const bool resized = m.w != old.w || m.h != old.h;      // another rate alone changes only the timer
+    if (fCur && resized) fCur->dw = fCur->dh = 0;     // the mode change clears the screen, the pointer with it
+    if (resized && !program(m)) { const bool back = program(old); GFBLOG("%ux%u was refused, %ux%u %s", m.w, m.h, old.w, old.h, back ? "is back" : "did NOT come back"); return false; }
     fMode = mode; fWidth = m.w; fHeight = m.h; fRowBytes = m.w * 4u;
     publishTiming();
-    GFBLOG("mode %u: %ux%u", mode, fWidth, fHeight);
+    GFBLOG("mode %u: %ux%u at %u Hz", mode, fWidth, fHeight, fHz);
     return true;
 }
 
 void NMGopFB::publishTiming()
 {
-    uint32_t asked = 0;
-    PE_parse_boot_argn("nmgophz", &asked, sizeof asked); fHz = nmgop_vm_hz(asked);
+    fHz = fModes[fMode - 1].hz;
     OSData *d = nmgop_vm_timing(fWidth, fHeight, fHz, fTiming) == 0 ? OSData::withBytes(fTiming, sizeof fTiming) : nullptr;
     if (d) { setProperty("NVRMTiming", d); d->release(); }
     else GFBLOG("no timing published for %ux%u: macOS will find no display pipe", fWidth, fHeight);
@@ -448,7 +449,7 @@ IOReturn NMGopFB::getInformationForDisplayMode(IODisplayModeID mode, IODisplayMo
     if (mode < 1 || (unsigned)mode > fModeCount || !info) return kIOReturnBadArgument;
     bzero(info, sizeof(*info));
     info->maxDepthIndex = 0; info->nominalWidth = fModes[mode - 1].w; info->nominalHeight = fModes[mode - 1].h;
-    info->refreshRate = refreshHz() << 16; info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
+    info->refreshRate = (fTiming[0] ? fModes[mode - 1].hz : 60u) << 16; info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
     return kIOReturnSuccess;
 }
 
