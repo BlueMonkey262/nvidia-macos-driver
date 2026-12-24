@@ -80,7 +80,7 @@ static void nvmtl_frame_dump(const char *tag, void *base, size_t row, unsigned w
 #define nvlog(...) ((void)0)
 // helpers the capture path calls (NVMTLEventSync.m); WindowServer kernel marks are off here
 static BOOL nvmtl_ws_kernel_waits(void){return NO;}
-static void nvmtl_ws_mark(uint32_t sid,BOOL pending){(void)sid;(void)pending;}
+static void nvmtl_ws_mark(uint32_t sid,BOOL pending,uint32_t times){(void)sid;(void)pending;(void)times;}
 static void nvtrace(const char *f,...){(void)f;}
 static void nvmtl_vk_surface_upload_kind(int kind) {}
 static uint64_t nvmtl_vk_surface_upload_token(void) { return 0; }

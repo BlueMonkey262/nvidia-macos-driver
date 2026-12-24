@@ -1850,7 +1850,7 @@ static int gSurfGpuOn = 1;
 static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts, gCntSurfAgain, gCntSurfLate, gCntSurfLong;
 static int gSurfWaitMaxUs;
 static const unsigned kSurfGpuWaitMs = 100;   // a GPU that has not finished a composite in 100 ms is hung; flip anyway
-struct NVSurfPending { unsigned int id; unsigned int seq; };
+struct NVSurfPending { unsigned int id; unsigned int seq; unsigned int doneId; unsigned int times; };   // doneId, times: the last mark this slot let go
 static NVSurfPending gSurfPend[32];
 static unsigned int gSurfPendSeq;
 static IOLock *gSurfPendLock;
@@ -1859,7 +1859,7 @@ static IOLock *nvSurfLock()
     if (!gSurfPendLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSurfPendLock)) IOLockFree(l); }
     return gSurfPendLock;
 }
-static void nvSurfMark(unsigned int id, bool pending)
+static void nvSurfMark(unsigned int id, bool pending, unsigned int times)
 {
     IOLock *l = nvSurfLock();
     if (!l || !id) return;
@@ -1874,7 +1874,7 @@ static void nvSurfMark(unsigned int id, bool pending)
         if (slot == 32) slot = oldest;   // 32 surfaces in flight at once is not a compositor; the oldest mark goes
         gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq;
     } else if (slot < 32 && gSurfPend[slot].id == id) {
-        gSurfPend[slot].id = 0;
+        gSurfPend[slot].id = 0; gSurfPend[slot].doneId = id; gSurfPend[slot].times = times;
         IOLockWakeup(l, gSurfPend, false);
     }
     IOLockUnlock(l);
@@ -1887,7 +1887,7 @@ static bool nvSurfWaitReady(unsigned int id)
     uint64_t start = mach_absolute_time(), deadline = 0;
     clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
     bool waited = false, ready = true, again = false;
-    unsigned int first = 0;
+    unsigned int first = 0, times = 0;
     IOLockLock(l);
     for (;;) {
         unsigned i = 0;
@@ -1898,6 +1898,7 @@ static bool nvSurfWaitReady(unsigned int id)
         waited = true;
         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
     }
+    for (unsigned i = 0; waited && ready && i < 32; i++) if (gSurfPend[i].doneId == id) times = gSurfPend[i].times;
     IOLockUnlock(l);
     if (waited) {
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
@@ -1908,7 +1909,8 @@ static bool nvSurfWaitReady(unsigned int id)
             if (again) OSAddAtomic64(1, &gCntSurfAgain);
             if (ns > (kSurfGpuWaitMs + 20ull) * 1000 * 1000) OSAddAtomic64(1, &gCntSurfLate);
             char nm[32] = { 0 }; proc_selfname(nm, sizeof nm);
-            ALOG("surface %u: waited %u ms for its drawing (%s, drawn again meanwhile: %s) in %s", id, (unsigned)(ns / 1000000), ready ? "finished" : "gave up", again ? "yes" : "no", nm);
+            ALOG("surface %u: waited %u ms for its drawing (%s, drawn again meanwhile: %s; %u ms until the card began, %u ms drawing, noticed %u ms late) in %s", id, (unsigned)(ns / 1000000),
+                 ready ? "finished" : "gave up", again ? "yes" : "no", times >> 10 & 511u, times >> 1 & 511u, times >> 19 & 511u, nm);
         }
     }
     return ready;
@@ -2286,7 +2288,7 @@ static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
     char nm[32] = { 0 };
     proc_selfname(nm, sizeof nm);
     if (strcmp(nm, "WindowServer") || !nvrm_uid_privileged((uint32_t)kauth_getuid())) return NVRM_SS_OFF;
-    if (p->surfaceID) nvSurfMark(p->surfaceID, (p->plane & 1u) != 0);
+    if (p->surfaceID) nvSurfMark(p->surfaceID, (p->plane & 1u) != 0, p->plane);
     return 0;
 }
 // nvrm_app_surf.h. A program changes the entry of a surface only when it holds that surface.

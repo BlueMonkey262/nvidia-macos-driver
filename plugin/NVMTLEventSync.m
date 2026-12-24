@@ -92,7 +92,7 @@ static BOOL nvmtl_ws_kernel_waits(void) {
     if (!ws) return NO;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (atomic_load(&nvmtl_ws_marks_on) < 0 || now - atomic_load(&nvmtl_ws_marks_checked) > 1000000000ull) {
-        const int on = nvmtl_vk_surface_gpu_mark(0, 0) == 0;   // surface 0: a probe the kernel answers and ignores
+        const int on = nvmtl_vk_surface_gpu_mark(0, 0, 0) == 0;   // surface 0: a probe the kernel answers and ignores
         if (on != atomic_exchange(&nvmtl_ws_marks_on, on))
             nvlog("WindowServer frame completion: %s", on ? "the swap waits in NVAccel (no composite wait here)" : "waiting for each composite here");
         atomic_store(&nvmtl_ws_marks_checked, now);
@@ -100,7 +100,7 @@ static BOOL nvmtl_ws_kernel_waits(void) {
     return atomic_load(&nvmtl_ws_marks_on) == 1;
 }
 static const void *const nvmtl_ws_marks_key = &nvmtl_ws_marks_key;
-static void nvmtl_ws_mark(uint32_t sid, BOOL pending) { (void)nvmtl_vk_surface_gpu_mark(sid, pending); }
+static void nvmtl_ws_mark(uint32_t sid, BOOL pending, uint32_t times) { (void)nvmtl_vk_surface_gpu_mark(sid, pending, times); }
 // Marking WindowServer's surfaces newest in VRAM at commit is only safe when NVAccel's page-off waits for a pending
 // surface (NVAccelSurfaceWait). Without that wait a CPU lock or a copied present pages the surface off while the GPU
 // is still drawing it: blank window panes, a torn band, a Dock without its icons. Such an accelerator (a package that
@@ -117,7 +117,7 @@ static BOOL nvmtl_ws_surface_wait(void) {
 }
 // What one WindowServer command buffer holds: the surfaces it marked pending in the kernel, and the textures whose shared
 // VRAM its commit marked newest. early is fixed at commit (nvmtl_ws_surface_wait): the marks are released part by part.
-@interface NVMTLSurfaceHolds : NSObject { @public NSMutableSet *ids; NSSet *dirtied; BOOL early; } @end
+@interface NVMTLSurfaceHolds : NSObject { @public NSMutableSet *ids; NSSet *dirtied; BOOL early; double committed; uint32_t times; } @end   // times: where the last landed part's time went (NVRM_SS_MARK_TIMES)
 @implementation NVMTLSurfaceHolds @end
 // A texture whose part has landed while its surface is still held, published by the holder that releases it last.
 // dirtied: the commit marked its VRAM newest, so publication is bookkeeping only (nvmtlSurfaceOutDirtied:).
@@ -160,7 +160,7 @@ static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableAr
         [holds->ids removeObject:n];
         [nvmtl_ws_pending_holds removeObject:n];
         if ([nvmtl_ws_pending_holds countForObject:n]) return;
-        nvmtl_ws_mark(sid, NO);
+        nvmtl_ws_mark(sid, NO, holds->times);
         NSArray *waiting = nvmtl_ws_deferred[n];
         if (waiting) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
     }
@@ -205,7 +205,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     }
     if (!ids) return;
     NVMTLSurfaceHolds *holds = [NVMTLSurfaceHolds new];
-    holds->ids = ids; holds->early = nvmtl_ws_surface_wait();
+    holds->ids = ids; holds->early = nvmtl_ws_surface_wait(); holds->committed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
     if (holds->early) {
         // One kernel mark per surface plane per commit. A surface that several parts of this command buffer write, or
         // that several textures (views, planes' wrappers) share, was marked once for each of them, back to back with no
@@ -227,7 +227,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     }
     @synchronized (nvmtl_ws_lock()) {
         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
-        for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
+        for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES, 0); }
     }
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
@@ -338,6 +338,17 @@ static void nvmtl_busy_mark_done(NVMTLCommandBuffer *cb) {
     if (commands.cb) nvmtl_vk_cmd_abandon(&commands);
 }
 @end
+static uint32_t nvmtl_ws_ms(double seconds) { return seconds <= 0 ? 0 : seconds >= 0.511 ? 511 : (uint32_t)(seconds * 1000 + 0.5); }
+// What the kernel says about a long wait: whether the GPU began late, drew long, or was done and this thread noticed late.
+static void nvmtl_ws_time_part(NVMTLCommandBuffer *cb, NVMTLSubmissionPart *part) {
+    NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
+    double start = 0, end = 0;
+    if (!holds || !part->surfaces.count) return;
+    holds->times = 0;
+    if (!part->commands.timing.valid || nvmtl_vk_interval_seconds(&part->commands.timing, &start, &end)) return;
+    const double now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+    holds->times = nvmtl_ws_ms(end - start) << 1 | nvmtl_ws_ms(start - holds->committed) << 10 | nvmtl_ws_ms(now - end) << 19;
+}
 
 static NSMutableArray<NVMTLCommandBuffer *> *nvmtl_pending_buffers;
 static BOOL nvmtl_pumping;
@@ -795,6 +806,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
+            nvmtl_ws_time_part(self, part);
             for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);

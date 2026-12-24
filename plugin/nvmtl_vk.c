@@ -2973,10 +2973,10 @@ int nvmtl_vk_surface_dirty(uint32_t surfaceID, uint32_t plane) { return nvmtl_vk
    that publishes NVAccelSurfaceWait is asked): 0 marked, 1 the lock was taken, -1 refused */
 int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane) { return nvmtl_vk_surface_mark_newest(surfaceID, plane, 0x40000000u); }
 // WindowServer completion mark (NVAccel nvSurfGpuEscape), on NVK's surface escape: 0 = the kernel took it
-uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
+uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending, uint32_t times)
 {
     if (!pnvk_surface_dirty || !g_dev) return 0x80000002u;
-    return pnvk_surface_dirty(g_dev, surfaceID, 0x80000000u | (pending ? 1u : 0u));
+    return pnvk_surface_dirty(g_dev, surfaceID, 0x80000000u | (pending ? 1u : times & 0x0ffffffeu));
 }
 // The CPU wrote this surface after its video memory was copied out, and the caller has it locked for reading: 0 = the kernel sent
 // what had changed and the video memory is as new as the pages. Else (also from kernels that do not know it): upload it all.

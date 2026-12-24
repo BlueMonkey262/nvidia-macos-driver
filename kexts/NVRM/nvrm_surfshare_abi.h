@@ -10,6 +10,9 @@
 #define NVRM_SURFSHARE_VERSION 2u
 /* NVRM_ESC_SURF_DIRTY with this plane bit is a WindowServer completion mark (bit 0: 1 pending, 0 ready), not a dirty plane */
 #define NVRM_SS_PLANE_GPU_MARK 0x80000000u
+/* A "ready" mark (bit 0 clear) may say where the time went, in ms, 511 = that or more: bits 1-9 the GPU ran, 10-18 from the
+ * commit to the GPU's start, 19-27 from the GPU's end to this mark. All 0 = not said; a kernel that does not know them ignores them. */
+#define NVRM_SS_MARK_TIMES(ran, queued, late) (((ran) & 511u) << 1 | ((queued) & 511u) << 10 | ((late) & 511u) << 19)
 /* NVRM_ESC_SURF_DIRTY with this plane bit gives up with NVRM_SS_BUSY instead of waiting for the accelerator lock
  * (accelerators that publish NVAccelSurfaceWait) */
 #define NVRM_SS_PLANE_TRYLOCK  0x40000000u
