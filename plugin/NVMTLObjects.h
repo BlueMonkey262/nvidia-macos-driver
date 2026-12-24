@@ -295,7 +295,7 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
 } @end
 void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 #include <os/lock.h>
-@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[8]; unsigned _mruNext; }
+@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[64]; }
 - (NVMTLResSet *)nvmtlTakeAll;
 @end
 @interface NVMTLFunction () { @public NSString *_label; } @end
@@ -364,6 +364,8 @@ typedef struct { nvk_image img; uint32_t key[12]; NSUInteger off, len; } nvmtl_p
 @interface NVMTLTexture () { @public BOOL _subPlaced, _parkable; uint32_t _pkey[12]; NSUInteger _pkLen; } @end
 // _clientAsked: whether another process draws this surface is asked at the first use, not already when the texture is made
 @interface NVMTLTexture () { @public BOOL _clientWritten, _clientAsked; } @end
+// the lock object nvmtl_surface_sync found for this texture; the texture holds it (associated object) until it is freed
+@interface NVMTLTexture () { @public _Atomic(void *) _surfMonitor; } @end
 // _descriptor's own functions. Each draw needs both, and the descriptor's getters retain and release them every time.
 @interface NVMTLRenderPipelineState () { @public NVMTLFunction *_vertFn, *_fragFn; } @end
 @interface NVMTLCommandBuffer () { @public NSDictionary *_busyMarks; } @end

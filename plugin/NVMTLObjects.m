@@ -389,9 +389,11 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
     return [_s countByEnumeratingWithState:st objects:b count:n]; }
 // _mru: objects added lately, each in the set until it is removed (the set retains it, so its address cannot be reused
 // while it is listed). Encoders add the same few buffers, pipelines and samplers draw after draw (Apple's GL rebinds its
-// vertex, index and uniform buffers for every draw), and a hit skips the set's hash lookup.
+// vertex, index and uniform buffers for every draw), and a hit skips the argument check and the set's hash lookup.
+// Each object has one place, given by its address: WindowServer goes round more objects than a short list of the latest holds.
+static inline unsigned nvmtl_mru_at(const void *p) { const uintptr_t a = (uintptr_t)p; return (unsigned)((a >> 4 ^ a >> 10) & 63); }
 - (void)addObject:(__unsafe_unretained id)o { if (!o) return; const void *p = (__bridge const void *)o; os_unfair_lock_lock(&_lk);
-    for (unsigned k = 0; k < 8; k++) if (_mru[k] == p) { os_unfair_lock_unlock(&_lk); return; }
+    if (_mru[nvmtl_mru_at(p)] == p) { os_unfair_lock_unlock(&_lk); return; }
     // Not one of the recent members: check the argument before it is hashed, outside the lock (see the guard above).
     os_unfair_lock_unlock(&_lk);
     if (!nvmtl_resset_arg_ok(p, __builtin_return_address(0))) return;
@@ -405,11 +407,11 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
     id member = [_s member:o]; BOOL had = member != nil;
     if (!had) { [_s addObject:o]; member = o; }
     // An equal object need not be the object retained by NSMutableSet. Cache only the retained member's address.
-    _mru[_mruNext++ & 7] = (__bridge const void *)member;
+    _mru[nvmtl_mru_at((__bridge const void *)member)] = (__bridge const void *)member;
     os_unfair_lock_unlock(&_lk); if (!had) nvmtl_resref(o, 1); }
 - (void)removeObject:(id)o { if (!o) return; os_unfair_lock_lock(&_lk); id member = [_s member:o];
     if (member) [_s removeObject:member];
-    for (unsigned k = 0; k < 8; k++) if (_mru[k] == (__bridge const void *)member) _mru[k] = NULL;
+    const void *mp = (__bridge const void *)member; if (mp && _mru[nvmtl_mru_at(mp)] == mp) _mru[nvmtl_mru_at(mp)] = NULL;
     os_unfair_lock_unlock(&_lk); if (member) nvmtl_resref(member, -1); }
 // Clearing, copying and sealing never go through -allObjects. That array is autoreleased into the CALLER's pool, and
 // these run on the app's own commit thread: Geekbench 7 never drains that pool, so every resource a command buffer had
@@ -1620,6 +1622,8 @@ static int nvmtl_surface_planes_in(NVMTLTexture *r) {
 static id nvmtl_surface_sync(NVMTLTexture *t) {
     static char key;
     static NSMapTable *monitors;
+    void *known = atomic_load_explicit(&t->_surfMonitor, memory_order_acquire);     // asked at every bind of a surface
+    if (known) return (__bridge id)known;
     @synchronized ([NVMTLTexture class]) {
         id monitor = objc_getAssociatedObject(t, &key);
         if (!monitor) {
@@ -1629,6 +1633,7 @@ static id nvmtl_surface_sync(NVMTLTexture *t) {
             if (!monitor) { monitor = [NSObject new]; [monitors setObject:monitor forKey:surface]; }
             objc_setAssociatedObject(t, &key, monitor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        atomic_store_explicit(&t->_surfMonitor, (__bridge void *)monitor, memory_order_release);
         return monitor;
     }
 }
