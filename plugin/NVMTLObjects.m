@@ -1168,7 +1168,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
                     [h nvmtlReleaseSubAllocation:c]; }
-    nvmtl_host_alias_drop(&_hostKeep);
+    nvmtl_host_alias_drop(&_hostKeep); nvmtl_host_diff_drop(&_hostDiff);
     if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
                         d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
 - (MTLStorageMode)storageMode { return _storage; }
@@ -9067,7 +9067,7 @@ static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
     if (b && b->_swc && b->_shadow.map) { nvmtl_swc_sync_in(b); return; }
     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
     const uint64_t t0 = nvmtl_perf_now();
-    memcpy(b->_b.map, nvmtl_host_alias_src(&b->_hostKeep, b->_hostPtr), b->_hostLen);
+    nvmtl_host_diff_in(&b->_hostDiff, b->_b.map, nvmtl_host_alias_src(&b->_hostKeep, b->_hostPtr), b->_hostLen);
     nvmtl_perf_note(NVP_SYNCIN, t0, b->_hostLen);
 }
 
@@ -9083,6 +9083,6 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     uint8_t *back = nvmtl_host_alias_dst(&b->_hostKeep, b->_hostPtr);
     if (!back) return;
     const uint64_t t0 = nvmtl_perf_now();
-    memcpy(back, b->_b.map, b->_hostLen);
+    nvmtl_host_diff_out(&b->_hostDiff, b->_b.map, back, b->_hostLen);
     nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
 }

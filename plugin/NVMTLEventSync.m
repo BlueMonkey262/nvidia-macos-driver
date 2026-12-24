@@ -718,7 +718,11 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         {
             static int hold = -1;
             if (hold < 0) { const char *e = getenv("NVMTL_GSUB_HOSTPTR_LIFT"); hold = (e && *e && *e != '0') ? 0 : 1; }
-            if (hold && part->hasHostCopies) return NO;
+            // Submissions may overlap over a copied buffer only while its copies move nothing but changed bytes.
+            BOOL apart = hold;
+            if (!hold && part->hasHostCopies) for (NVMTLBuffer *b in part->copyInputs)
+                if (b->_hostPtr && (b->_swc || !nvmtl_host_diff_ready(&b->_hostDiff, b->_hostLen))) { apart = YES; break; }
+            if (apart && part->hasHostCopies) return NO;
         }
         nvmtl_inflight *f = nvmtl_vk_inflight_new();
         if (!f) return NO;

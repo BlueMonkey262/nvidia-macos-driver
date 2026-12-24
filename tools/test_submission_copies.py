@@ -19,6 +19,7 @@ start = objects.index('static os_unfair_lock gSwcLock = OS_UNFAIR_LOCK_INIT;')  
 sync = objects[start:]
 fixture = r'''
 #include "nvmtl_host_alias.h"
+#include "nvmtl_host_diff.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <assert.h>
@@ -28,7 +29,7 @@ fixture = r'''
 #include "nvmtl_shared_wc.h"
 typedef struct { void *map; size_t size; } Buffer;
 @interface NVMTLBuffer : NSObject { @public
-    void *_hostPtr; nvmtl_host_alias _hostKeep; size_t _hostLen; Buffer _b, _shadow; unsigned _syncOut, _zshadow; void *_swc;
+    void *_hostPtr; nvmtl_host_alias _hostKeep; nvmtl_host_diff _hostDiff; size_t _hostLen; Buffer _b, _shadow; unsigned _syncOut, _zshadow; void *_swc;
 } @end
 @implementation NVMTLBuffer @end
 @interface NVMTLTexture : NSObject { @public
