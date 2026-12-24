@@ -246,7 +246,7 @@ NV_STATUS rm_mem_surface(Rm *rm, RmMem *m, NvU32 surfaceID, NvU64 size, NvU64 ha
 {
     // kexts/NVRM/nvrm_surfshare_abi.h: NVRM_ESC_SURF_VRAM, struct NVRMSurfShareEsc
     struct { NvU32 version, surfaceID, plane, hClient, hSrcClient, hSrcMemory, status, pad; NvU64 size; } q =
-        { .version = 2, .surfaceID = surfaceID, .plane = 0, .hClient = rm->client, .size = size };
+        { .version = 2, .surfaceID = surfaceID, .plane = 0, .hClient = rm->client, .pad = 1, .size = size };   // pad 1: read by an encoder (NVRM_SS_PAD_ENCODER)
     if (rm_esc(rm, rm->ctl, 0xE2, &q, sizeof q)) return NV_ERR_GENERIC;
     if (q.status || !q.hSrcClient || !q.hSrcMemory || q.size < size || (q.size & 0xfff)) return q.status ? q.status : NV_ERR_GENERIC;
     *src = (NvU64)q.hSrcClient << 32 | q.hSrcMemory;
