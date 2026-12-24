@@ -1576,7 +1576,10 @@ static int gIopCopyHz = 0;              // most frames a second copied to a virt
 // The same while a program captures the desktop, as a stream does: nobody needs the machine's own screen at full rate then,
 // and its copies (the whole picture over the bus and read by the CPU, under WindowServer's lock) took half of the stream's
 // pictures. A 1080p stream of a moving window on a P100 with 4 lanes: 37-47 new pictures a second, 63-82 with 20 copies.
-static int gIopCopyHzCapture = 10;
+// One a second, not ten: while a console window is open, the host encodes every copy on the virtual machine's own processors.
+// With a moving 1080p picture those then waited 2.0-2.2 s in 20 for a core at ten copies and 0.6-1.0 s at one, and the whole
+// machine stood still for over 30 ms 22-23 times against 5-10.
+static int gIopCopyHzCapture = 1;
 static uint64_t gCaptureAt[8]; static SInt32 gCaptureN;   // when a capture last had a large surface brought up to date
 static void nvCaptureSeen(void) { gCaptureAt[(unsigned)OSIncrementAtomic(&gCaptureN) & 7u] = mach_absolute_time(); }
 static bool nvCaptureRunning(void)                        // eight of them in the last second
