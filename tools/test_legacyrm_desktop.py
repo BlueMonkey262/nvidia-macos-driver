@@ -18,7 +18,7 @@ case $1 in
 esac'''
 
 
-def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', blank='1', cmd='run', logout=False, term=False, crash_loop=False, late=0, kept=None, more=()):
+def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', blank='1', cmd='run', logout=False, term=False, crash_loop=False, late=0, kept=None, more=(), video=None):
     with tempfile.TemporaryDirectory() as d:
         t = pathlib.Path(d); (t / 'bin').mkdir(); (t / 'sys').mkdir()
         keep = t / 'root/Library/NullMoth/legacyrm'; keep.mkdir(parents=True); (t / 'root/Library/LaunchDaemons').mkdir()
@@ -33,6 +33,8 @@ def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, cras
         if crash_loop: (t / 'crash').touch()
         if late: (t / 'late').write_text(str(late))
         if kept is not None: (keep / 'power-limit').write_text(kept + '\n')
+        conf = t / 'root/usr/local/etc/nvencvt.conf'
+        if video is not None: conf.parent.mkdir(parents=True); conf.write_text(video)
         if tries is not None: (keep / 'desktop-tries').write_text(tries + '\n')
         (t / 'user').write_text(user + '\n'); (t / 'ws').write_text('100\n')
         kill = 'echo killed >> "$T/kills"; echo 200 > "$T/ws"' + ('; touch "$T/crash"' if crash else '') + ('; touch "$T/dock"' if login_at_kill else '')
@@ -46,7 +48,7 @@ def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, cras
         r = subprocess.run((['timeout', '2'] if stays else []) + ['bash', str(s), cmd, *more], capture_output=True, text=True, timeout=90,
                            env={**os.environ, 'T': str(t), 'NULLMOTH_DESKTOP_ROOT': str(t / 'root'), 'NULLMOTH_DESKTOP_WAIT': '3'})
         rd = lambda p: p.read_text() if p.exists() else ''
-        return dict(power=rd(t / 'sys/debug.nvrml_power_limit').strip(), kept=rd(keep / 'power-limit').strip(), err=r.stderr, rc='waiting' if r.returncode == 124 else r.returncode, out=r.stdout, kills=rd(t / 'kills').count('killed'), tries=rd(keep / 'desktop-tries').strip(), writes=rd(t / 'writes').split(),
+        return dict(video=rd(conf).splitlines(), power=rd(t / 'sys/debug.nvrml_power_limit').strip(), kept=rd(keep / 'power-limit').strip(), err=r.stderr, rc='waiting' if r.returncode == 124 else r.returncode, out=r.stdout, kills=rd(t / 'kills').count('killed'), tries=rd(keep / 'desktop-tries').strip(), writes=rd(t / 'writes').split(),
                     plist=(t / 'root/Library/LaunchDaemons/com.nullmoth.legacyrm-desktop.plist').exists())
 
 
@@ -98,4 +100,13 @@ r = power('180', sysctls={}); arm('a card without a limit says so', r['rc'] == 1
 r = run(sysctls={**card, **held}, kept='180'); arm('the kept limit is set at the start, and the desktop starts as always', r['power'] == '180000' and r['tries'] == '0' and r['writes'][1:] == want + ['debug.nvrml_hold=0'], r)
 for w in ('x', '', '300'):
     r = run(sysctls={**card, **held}, kept=w); arm(f'a kept limit "{w}" that is no good does not hold up the start', r['power'] == '250000' and r['tries'] == '0', r)
+def switch(*more, **how): return run(cmd='set', more=more, **how)
+r = switch('hevc_encoder', 'off'); arm('an encoder is turned off, also without a settings file', r['rc'] == 0 and r['video'] == ['NVENCVT_NO_HEVC=1'], r)
+mine = '# mine\nNVENCVT_NO_HEVC=1\nNVDEC_SYNC=1\n'
+r = switch('h264_encoder', 'off', video=mine); arm('other lines of the settings file stay', r['video'] == mine.splitlines() + ['NVENCVT_NO_H264=1'], r)
+r = switch('hevc_encoder', 'off', video=mine); arm('turned off twice is one line', r['video'] == ['# mine', 'NVDEC_SYNC=1', 'NVENCVT_NO_HEVC=1'], r)
+r = switch('hevc_encoder', 'on', video=mine); arm('and on again', r['rc'] == 0 and r['video'] == ['# mine', 'NVDEC_SYNC=1'], r)
+r = switch('video_decoder', 'on', video='NVENCVT_NO_DEC=1\n'); arm('the last line can go', r['rc'] == 0 and r['video'] == [], r)
+for bad in (('x', 'on'), ('hevc_encoder', 'maybe'), ('hevc_encoder',), ()):
+    r = switch(*bad, video=mine); arm(f'{bad} is refused and changes nothing', r['rc'] == 1 and r['video'] == mine.splitlines(), r)
 print(f'{fails} failed'); sys.exit(1 if fails else 0)

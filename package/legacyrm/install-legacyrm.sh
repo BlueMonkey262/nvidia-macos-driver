@@ -107,6 +107,7 @@ if [ "$UNINSTALL" = 1 ]; then
       case $f in "$LE"/*/*|"$GB"/*/*|*..*) ;; "$LE"/?*|"$GB"/?*) echo "$f";; esac
     done | awk '!seen[$0]++'
   }
+  [ ! -f "$KEEPBASE/vulkan-for-apps.sh" ] || bash "$KEEPBASE/vulkan-for-apps.sh" --remove
   unplace $(manifest_paths)
   rm -f "$MANIFEST" "$OLDMANIFEST"
   kmutil install --update-all >/dev/null 2>&1 || echo "   NOTE: run 'sudo kmutil install --update-all' and restart"
@@ -244,6 +245,12 @@ if [ -n "$DRV" ]; then
   codesign -s - -f "$GB/nvmtl/libvulkan_nouveau.dylib" >/dev/null 2>&1 || undo_place "sign the legacy NVK"
   chown -R root:wheel "$LE/NVAccel.kext" "$GB/NVMTLDriver.bundle" "$GB/nvmtl"
   chmod -R go-w "$LE/NVAccel.kext" "$GB/nvmtl"
+  # apps look for Vulkan drivers in /usr/local; a loader that is already there (Homebrew, LunarG) stays
+  VKA=$DRV/Library/NullMoth/vulkan; VKS=$KEEPBASE/vulkan-for-apps.sh
+  if [ -f "$VKA/vulkan-for-apps.sh" ] && cp "$VKA/vulkan-for-apps.sh" "$VKS"; then
+    if [ -f "$VKA/libvulkan.1.dylib" ] && [ ! -e /usr/local/lib/libvulkan.1.dylib ]; then bash "$VKS" --install --with-loader "$VKA/libvulkan.1.dylib"
+    else bash "$VKS" --install; fi || echo "   NOTE: apps cannot find Vulkan by themselves; everything else is installed"
+  fi
   ACCEL="-p $LE/NVAccel.kext"
   nvram boot-args 2>/dev/null | grep -q "nvaccel=1" || echo "   NOTE: add nvaccel=1 to boot-args in the OpenCore config, or NVAccel stays off"
 fi

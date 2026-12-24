@@ -1,5 +1,5 @@
 #!/bin/bash
-# legacyrm_desktop.sh install|remove|status|retry|run|power-limit WATTS|power-limit default
+# legacyrm_desktop.sh install|remove|status|retry|run|power-limit WATTS|power-limit default|set SETTING on|off
 # Draws the macOS desktop on a Maxwell / Pascal card that has no screen of its own (a Tesla in a virtual machine whose
 # display NMGopFB drives: boot-args nvaccel=1 nmhybrid=1). NVRMLegacy starts NVIDIA's old resource manager and holds the
 # window server back (debug.nvrml_hold=1) while "run" (a LaunchDaemon, at every start) switches NVAccel's display path on,
@@ -45,6 +45,18 @@ set_power() {
   if [ $((w * 1000)) = "$def" ]; then rm -f "$POWER"
   else echo "$w" > "$POWER.new" && chmod 644 "$POWER.new" && mv -f "$POWER.new" "$POWER" || { echo "The power limit is set, but could not be kept for the next start." >&2; return 1; }; fi
   echo "$w W"
+}
+
+# the switches of the control app. The video codecs read VIDEO in every program that starts; a line there leaves one out
+VIDEO=$R/usr/local/etc/nvencvt.conf
+set_switch() {
+  local name on=$2
+  case $1 in h264_encoder) name=NVENCVT_NO_H264;; hevc_encoder) name=NVENCVT_NO_HEVC;; video_decoder) name=NVENCVT_NO_DEC;; *) echo "There is no setting called $1." >&2; return 1;; esac
+  case $on in on|off) ;; *) echo "A setting is either on or off." >&2; return 1;; esac
+  mkdir -p "$(dirname "$VIDEO")" && { [ ! -e "$VIDEO" ] || grep -v "^$name=" "$VIDEO"; [ "$on" = on ] || echo "$name=1"; } > "$VIDEO.new" && chmod 644 "$VIDEO.new" && mv -f "$VIDEO.new" "$VIDEO" ||
+    { echo "The setting could not be saved in $VIDEO." >&2; return 1; }
+  [ -n "$R" ] || chown root:wheel "$VIDEO"
+  echo "$1 $on"
 }
 
 # a sleep that a signal ends at once
@@ -122,6 +134,7 @@ case ${1:-} in
   run) run;;
   retry) echo 0 > "$TRIES" && say "will try again at the next start";;
   power-limit) set_power "${2:-}";;
+  set) set_switch "${2:-}" "${3:-}";;
   status) [ -e "$PLIST" ] && echo "installed" || echo "not installed"
     echo "screen $(rd nvaccelfb) control $(rd nvrmfb_agdc) path $(rd nvaccel_iop) frames $(rd nvaccel_iop_ok) blank $(rd nvaccel_iop_blank)";;
   install)
@@ -141,5 +154,5 @@ P
     echo "installed; it runs at the next start";;
   remove) launchctl bootout "system/$LABEL" 2>/dev/null
     rm -f "$PLIST" "$TRIES" "$POWER" "$DIR/legacyrm_desktop.sh"; echo "removed";;
-  *) echo "usage: legacyrm_desktop.sh install|remove|status|retry|run|power-limit WATTS" >&2; exit 2;;
+  *) echo "usage: legacyrm_desktop.sh install|remove|status|retry|run|power-limit WATTS|set SETTING on|off" >&2; exit 2;;
 esac
