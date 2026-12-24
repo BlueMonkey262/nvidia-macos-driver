@@ -1581,12 +1581,6 @@ static int nvmtl_vk_initialize(void)
             !pvkGetAccelerationStructureDeviceAddressKHR) { nvlog("vk: ray tracing entry points missing — ray tracing OFF"); g_rt = 0; }
     }
     nvlog("vk: ray tracing %s", g_rt ? "AVAILABLE (acceleration structures + ray queries on NVK's software BVH)" : "ABSENT on this NVK");
-    if (g_host_import && image_pool_legacy_rm()) {
-        // NVRMLegacy: with every process importing pages, decoded video came out wrong and a channel teardown hung the
-        // desktop (Tesla P100). Off until the cause is known; NVK_HOST_IMPORT=1 in the environment is for finding it.
-        const char *e = getenv("NVK_HOST_IMPORT");
-        if (!(e && e[0] == '1')) g_host_import = 0;
-    }
     if (g_host_import) {
         pvkGetMemoryHostPointerPropertiesEXT = (PFN_vkGetMemoryHostPointerPropertiesEXT)
             pvkGetDeviceProcAddr(g_dev, "vkGetMemoryHostPointerPropertiesEXT");
@@ -9673,10 +9667,11 @@ static void nvmtl_asyncup_finish(uint64_t token)
     if (au->pages) nvmtl_host_pages_release(&au->stage, au->leased); else nvmtl_vk_buffer_destroy(&au->stage);
     free(au);
 }
-// Only an image no other process reads (kind 1): shared video memory is marked current by a ring slot's token.
-static int nvmtl_host_upload_async(void) { return g_up_ws == 1 && nvmtl_async_surface_upload(); }
+static int nvmtl_host_upload_async(void) { return g_up_ws && nvmtl_async_surface_upload(); }
+static int nvmtl_pagering_send(nvk_image *img, nvk_cmdbuf *c, nvk_buffer *hb, int leased);
 static int nvmtl_host_upload_send(nvk_image *img, nvk_cmdbuf *c, nvk_buffer *hb, int leased)
 {
+    if (g_up_ws == 2) return nvmtl_pagering_send(img, c, hb, leased);   // others read this image: they need to know when it is done
     nvmtl_asyncup *au = calloc(1, sizeof *au);
     if (!au) { const int rc = nvmtl_vk_submit_wait_at(c, "surface upload (imported pages)"); nvmtl_host_pages_release(hb, leased); return rc; }
     au->cb = *c; au->stage = *hb; au->pages = 1; au->leased = leased;
@@ -9690,20 +9685,28 @@ static int nvmtl_host_upload_send(nvk_image *img, nvk_cmdbuf *c, nvk_buffer *hb,
    An image's token names the slot and its use (odd, so never a pointer); one that is no longer current is a finished copy. */
 #define NVMTL_UPRING_N 8
 #define NVMTL_UPRING_BYTES (64u << 20)
+#define NVMTL_PAGERING_N 64   // slots after those, for copies out of a surface's own pages: no staging buffer, only the token
+#define NVMTL_UPSLOTS (NVMTL_UPRING_N + NVMTL_PAGERING_N)
 typedef struct { nvmtl_asyncup up; uint64_t use; int busy; } nvmtl_upslot;
-static nvmtl_upslot g_upring[NVMTL_UPRING_N]; static pthread_mutex_t g_upring_lock = PTHREAD_MUTEX_INITIALIZER;
+static nvmtl_upslot g_upring[NVMTL_UPSLOTS]; static pthread_mutex_t g_upring_lock = PTHREAD_MUTEX_INITIALIZER;
+// Lock held, the copy of this slot may still run. Pages go back here: the slot has no use for them.
+static void nvmtl_upslot_done(nvmtl_upslot *s)
+{
+    nvmtl_vk_submit_finish(&s->up.infl); s->busy = 0;
+    if (s->up.pages) { nvmtl_host_pages_release(&s->up.stage, s->up.leased); memset(&s->up, 0, sizeof s->up); }
+}
 static void nvmtl_upring_finish(uint64_t token)
 {
-    nvmtl_upslot *s = &g_upring[(token >> 1) % NVMTL_UPRING_N];
+    nvmtl_upslot *s = &g_upring[(token >> 1) % NVMTL_UPSLOTS];
     pthread_mutex_lock(&g_upring_lock);
-    if (s->busy == 2 && s->use == token) { nvmtl_vk_submit_finish(&s->up.infl); s->busy = 0; }
+    if (s->busy == 2 && s->use == token) nvmtl_upslot_done(s);
     pthread_mutex_unlock(&g_upring_lock);
 }
 // 1 while that upload has not reached the image yet.
 int nvmtl_vk_surface_upload_pending(uint64_t token)
 {
     if (!(token & 1)) return 0;
-    nvmtl_upslot *s = &g_upring[(token >> 1) % NVMTL_UPRING_N];
+    nvmtl_upslot *s = &g_upring[(token >> 1) % NVMTL_UPSLOTS];
     pthread_mutex_lock(&g_upring_lock);
     const int yes = s->busy == 2 && s->use == token && pvkWaitForFences(g_dev, 1, &s->up.infl.fence, VK_TRUE, 0) == VK_TIMEOUT;
     pthread_mutex_unlock(&g_upring_lock);
@@ -9738,10 +9741,31 @@ static uint64_t nvmtl_upring_sent(nvmtl_upslot *s, int ok)
 {
     static uint64_t uses;
     pthread_mutex_lock(&g_upring_lock);
-    s->use = (++uses * NVMTL_UPRING_N + (uint64_t)(s - g_upring)) << 1 | 1; s->busy = ok ? 2 : 0;
+    s->use = (++uses * NVMTL_UPSLOTS + (uint64_t)(s - g_upring)) << 1 | 1; s->busy = ok ? 2 : 0;
     const uint64_t token = s->use;
     pthread_mutex_unlock(&g_upring_lock);
     return ok ? token : 0;
+}
+// Sends a copy out of a surface's own pages without waiting; the slot keeps the pages until it has landed.
+static int nvmtl_pagering_send(nvk_image *img, nvk_cmdbuf *c, nvk_buffer *hb, int leased)
+{
+    nvmtl_upslot *s = NULL;
+    pthread_mutex_lock(&g_upring_lock);
+    for (int i = NVMTL_UPRING_N; i < NVMTL_UPSLOTS; i++) {
+        nvmtl_upslot *o = &g_upring[i];
+        if (o->busy == 2 && pvkWaitForFences(g_dev, 1, &o->up.infl.fence, VK_TRUE, 0) == VK_SUCCESS) nvmtl_upslot_done(o);
+        if (!o->busy && !s) s = o;
+    }
+    if (s) s->busy = 1;
+    pthread_mutex_unlock(&g_upring_lock);
+    if (!s) { const int rc = nvmtl_vk_submit_wait_at(c, "surface upload (imported pages)"); nvmtl_host_pages_release(hb, leased); return rc; }
+    memset(&s->up, 0, sizeof s->up);
+    s->up.cb = *c; s->up.stage = *hb; s->up.pages = 1; s->up.leased = leased;
+    if (nvmtl_vk_submit_begin_at(&s->up.cb, &s->up.infl, "surface upload (imported pages)")) {
+        nvmtl_host_pages_release(&s->up.stage, leased); memset(&s->up, 0, sizeof s->up); nvmtl_upring_sent(s, 0); return -1; }
+    const uint64_t token = nvmtl_upring_sent(s, 1);
+    nvmtl_asyncup_store(img, token); g_up_token = token;
+    return 0;
 }
 // Public guard for the consumers (readback, surface-out, migration, destroy): finish a pending upload first.
 void nvmtl_vk_image_upload_barrier(nvk_image *img) { nvmtl_asyncup_finish(nvmtl_asyncup_take(img)); }
