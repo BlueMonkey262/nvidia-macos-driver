@@ -22,6 +22,7 @@ assert '_vertexSamplers[key]=state' not in source
 fixture = r'''
 #import <Foundation/Foundation.h>
 #include <assert.h>
+#include <os/lock.h>
 ''' + helpers + r'''
 @interface Cache : NSObject {
 @public NSMutableDictionary *_vertexSamplers, *_fragmentSamplers;
@@ -68,8 +69,20 @@ int main(void) { @autoreleasepool {
         [cache put:state vertex:NO]; assert(cache.key && cache->_pixelSamplerKeys.count<=8);
     }
     [cache put:nearest vertex:NO]; assert([cache.key isEqual:a] && cache->_pixelSamplerKeys.count==8);
-    Cache *other=[Cache new]; [other put:linear vertex:NO]; assert([other.key isEqual:b] && cache.key!=other.key);
-    puts("PASS: unchanged/equal rebinds, alternate states, vertex/fragment separation, LOD clamps, unbind, bounded eviction, encoder isolation");
+    Cache *other=[Cache new]; [other put:linear vertex:NO]; assert([other.key isEqual:b] && ![cache.key isEqual:other.key]);
+    // The next encoder gets the same key object without building it, also after more sets than the process remembers.
+    Cache *third=[Cache new]; [third put:linear vertex:NO]; assert(third.key==other.key);
+    for (unsigned i=0;i<100;i++) { Cache *e=[Cache new];
+        NSDictionary *state=@{@"min_filter":@"Linear",@"lod_min_clamp":@(100+i),@"lod_max_clamp":@100};
+        [e put:state vertex:YES]; NSData *k=e.key; assert(k);
+        assert(([k isEqual:[NSJSONSerialization dataWithJSONObject:@[nvmtl_pixel_sampler_norm(@{@"0":state}),@{}] options:NSJSONWritingSortedKeys error:NULL]])); }
+    Cache *last=[Cache new]; [last put:linear vertex:NO]; assert([last.key isEqual:b]);
+    dispatch_apply(20000, dispatch_get_global_queue(0,0), ^(size_t i) { @autoreleasepool {
+        Cache *e=[Cache new]; const int n=(int)(i%50);
+        NSDictionary *state=@{@"min_filter":@"Nearest",@"lod_min_clamp":@(n),@"lod_max_clamp":@100};
+        [e put:state vertex:NO];
+        assert(([e.key isEqual:[NSJSONSerialization dataWithJSONObject:@[@{},nvmtl_pixel_sampler_norm(@{@"0":state})] options:NSJSONWritingSortedKeys error:NULL]])); } });
+    puts("PASS: unchanged/equal rebinds, alternate states, vertex/fragment separation, LOD clamps, unbind, bounded eviction, encoder isolation, reuse by later encoders and threads");
 } }
 '''
 

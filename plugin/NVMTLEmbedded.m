@@ -188,6 +188,7 @@ static NSArray<NSArray *> *nvmtl_static_samplers(NVMTLFunction *fn)
         }
         if (out.count) nvlog("static sampler: %s binds %lu constexpr sampler(s) with their own state", fn->_fname.UTF8String, (unsigned long)out.count);
         objc_setAssociatedObject(fn, NVMTL_SSAMP_KEY, out, OBJC_ASSOCIATION_RETAIN);
+        atomic_store_explicit(&fn->_staticsAt, (__bridge void *)out, memory_order_release);
     }
     return out;
 }
@@ -265,6 +266,7 @@ static NSArray<NVMTLEmbeddedPlan *> *nvmtl_embedded_plan(NVMTLFunction *fn) {
                   fn->_fname.UTF8String, heapRouted, (unsigned long)plans.count); }
         cached = [plans copy];
         objc_setAssociatedObject(fn, &nvmtl_embedded_plan_key, cached, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        atomic_store_explicit(&fn->_planAt, (__bridge void *)cached, memory_order_release);
         return cached;
     }
 }
@@ -284,8 +286,17 @@ static void nvmtl_clear_embedded_slot(NVMTLCommandBuffer *cb, uint32_t set, uint
 void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
 {
     if (!cb || !fn) return;
-    NSArray<NSArray *> *statics = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
-    NSArray<NVMTLEmbeddedPlan *> *embedded = nvmtl_embedded_plan(fn);
+    // Two per draw: the published addresses first, the locked lookup only until they are there. fn owns both arrays.
+    __unsafe_unretained NSArray<NSArray *> *statics = nil;
+    if (nvmtl_static_samplers_on()) {
+        statics = (__bridge __unsafe_unretained NSArray *)atomic_load_explicit(&fn->_staticsAt, memory_order_acquire);
+        if (!statics) { (void)nvmtl_static_samplers(fn);
+            statics = (__bridge __unsafe_unretained NSArray *)atomic_load_explicit(&fn->_staticsAt, memory_order_acquire); }
+    }
+    __unsafe_unretained NSArray<NVMTLEmbeddedPlan *> *embedded = (__bridge __unsafe_unretained NSArray *)atomic_load_explicit(&fn->_planAt, memory_order_acquire);
+    if (!embedded) { (void)nvmtl_embedded_plan(fn);
+        embedded = (__bridge __unsafe_unretained NSArray *)atomic_load_explicit(&fn->_planAt, memory_order_acquire); }
+    if (!statics.count && !embedded.count) { nvmtl_vk_parked_samplers_keep(&cb->_c, set, 0); return; }
     // give the app back any sampler slot an earlier shader parked its own sampler in and this one leaves alone
     uint32_t keep = 0;
     for (NSArray *pair in statics) { uint32_t i = [pair[0] unsignedIntValue]; if (i < 32) keep |= 1u << i; }

@@ -301,6 +301,9 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLFunction () { @public NSString *_label; } @end
 // machine code compiled ahead of time for this function (NVMTLSass.m), nil otherwise
 @interface NVMTLFunction () { @public id _sassKernel; } @end
+// this function's built-in samplers and argument-buffer plan (NVMTLEmbedded.m), read by every draw. The objects are
+// associated with the function, which owns them until it goes; these are their addresses, published once they are.
+@interface NVMTLFunction () { @public _Atomic(void *) _staticsAt, _planAt; } @end
 @interface NVMTLLibrary () { @public NSString *_label; } @end
 @interface NVMTLCommandQueue () { @public NSString *_label; } @end
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
