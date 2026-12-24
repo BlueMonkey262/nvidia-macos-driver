@@ -139,7 +139,8 @@ static int report(void)
         number("temperature_c", hot); if (mw >= 0) { key("power_w"); printf("%.1f", mw / 1000.0); }
         number("core_mhz", field(line, "gfx")); number("memory_mhz", field(line, "mem")); if (total >= 0 && left >= 0) number("memory_used_mb", total - left);
         number("performance_level", field(line, "pstate"));
-        if (sysctlbyname("debug.nvaccel_iop_ok", &shown, &n, NULL, 0) == 0) number("frames", shown);
+        // every picture that the desktop finished; iop_ok has only those that were also copied to the screen of the VM
+        if (sysctlbyname("debug.nvaccel_iop_frames", &shown, &n, NULL, 0) == 0) number("frames", shown);
         putchar('}'); first = false;
     }
     if (field(line, "mwmax") >= 0) {
