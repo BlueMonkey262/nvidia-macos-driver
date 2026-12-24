@@ -561,7 +561,7 @@ static OSStatus open_encoder(State *s)
     if (s->bf != s->enc.cfg.bframes) { LOG("B pictures %d -> %d (this NVENC)", s->bf, s->enc.cfg.bframes); s->bf = s->enc.cfg.bframes; }
     uint8_t hdr[256]; size_t n = s->av1 ? 0 : enc_headers(&s->enc, hdr);
     if (s->av1) {   // av1C (AV1 Codec ISO Media File Format Binding 2.3): 4 bytes, then the sequence header OBU
-        uint8_t cfg[64] = { 0x81, (uint8_t)av1_level_for(s->width, s->height), (uint8_t)((s->ten ? 0x40 : 0) | 0x0c), 0 };
+        uint8_t cfg[64] = { 0x81, (uint8_t)av1_level_for(s->width, s->height, s->enc.level_fps), (uint8_t)((s->ten ? 0x40 : 0) | 0x0c), 0 };
         const size_t cn = 4 + enc_av1_config(&s->enc, cfg + 4);
         CFDataRef d = CFDataCreate(NULL, cfg, (CFIndex)cn);
         const void *ak[] = { CFSTR("av1C") }, *av[] = { d };

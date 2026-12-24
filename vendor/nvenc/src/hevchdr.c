@@ -21,15 +21,17 @@ static size_t emit(const Bw *b, unsigned nal_type, uint8_t *out)
     return n;
 }
 
-int hevc_level_for(int width, int height)
+int hevc_level_for(int width, int height, int fps)
 {
-    long ps = (long)width * height, sr = ps * 60;               // A.4.1: MaxLumaPs, MaxLumaSr (Main tier)
+    const int64_t ps = (int64_t)width * height, sr = ps * (fps > 60 ? fps : 60);   // A.4.1: MaxLumaPs, MaxLumaSr
     if (ps <= 552960 && sr <= 33177600) return 93;              // 3.1
     if (ps <= 2228224 && sr <= 133693440) return 123;           // 4.1
+    if (fps > 60 && ps <= 8912896 && sr <= 267386880) return 150;   // 5
     if (ps <= 8912896 && sr <= 534773760) return 153;           // 5.1
-    return 183;                                                 // 6.1
+    if (fps > 60 && ps <= 8912896 && sr <= 1069547520) return 156;  // 5.2
+    return fps > 60 && sr > 2139095040 ? 186 : 183;             // 6.2, 6.1
 }
-static int level(const HevcParams *p) { return p->level_idc ? p->level_idc : hevc_level_for(p->width, p->height); }
+static int level(const HevcParams *p) { return p->level_idc ? p->level_idc : hevc_level_for(p->width, p->height, p->fps); }
 // whole 32x32 CTBs: NVENC encodes a partial last CTB row/column as if it were whole (a 720-line picture coded as 720 lines
 // decoded wrong), so the picture is coded CTB-aligned and the conformance window crops it, as nullmoth's does (T6.06)
 size_t hevc_coded_width(const HevcParams *p) { return ((size_t)p->width + 31) & ~(size_t)31; }

@@ -167,6 +167,7 @@ int enc_open(Enc *e, const EncConfig *cfg)
     }
     ((volatile NvU32 *)e->sem.cpu)[0] = 0;
     if (!e->cfg.fps) e->cfg.fps = 60;
+    e->level_fps = e->cfg.fps;
     if (!e->cfg.vbv_bits) e->cfg.vbv_bits = e->cfg.bitrate;
     if (!e->cfg.max_bitrate) e->cfg.max_bitrate = e->cfg.bitrate;
     if (!av1 && e->cfg.rc_mode) {
@@ -215,9 +216,16 @@ void enc_close(Enc *e)
     rm_close(&e->rm);
 }
 
+int h264_level_for(int mbs, int fps)   // Table A-1: MaxFS, MaxMBPS; 5.1 and 6 up to 60 fps
+{
+    const int64_t rate = (int64_t)mbs * fps;
+    if (mbs > 36864) return fps <= 60 || rate <= 4177920 ? 60 : rate <= 8355840 ? 61 : 62;
+    return fps <= 60 || rate <= 983040 ? 51 : rate <= 2073600 ? 52 : rate <= 4177920 ? 60 : rate <= 8355840 ? 61 : 62;
+}
+
 static H264Params hdr_params(const Enc *e)
 {
-    return (H264Params){ .width = e->cfg.width, .height = e->cfg.height, .colour = { e->cfg.colour[0], e->cfg.colour[1], e->cfg.colour[2] }, .profile_idc = e->cfg.chroma444 || e->cfg.lossless ? 244 : e->cfg.h264_profile == 100 ? 100 : 77, .level_idc = e->wmb * e->hmb > 36864 ? 60 : 51, .chroma444 = e->cfg.chroma444, .lossless = e->cfg.lossless,
+    return (H264Params){ .width = e->cfg.width, .height = e->cfg.height, .colour = { e->cfg.colour[0], e->cfg.colour[1], e->cfg.colour[2] }, .profile_idc = e->cfg.chroma444 || e->cfg.lossless ? 244 : e->cfg.h264_profile == 100 ? 100 : 77, .level_idc = h264_level_for(e->wmb * e->hmb, e->level_fps), .chroma444 = e->cfg.chroma444, .lossless = e->cfg.lossless,
         .log2_max_frame_num_minus4 = LOG2_MAX_FRAME_NUM - 4, .poc_type = e->cfg.bframes > 0 ? 0 : 2, .log2_max_poc_lsb_minus4 = 4,
         .num_reorder = e->cfg.bframes > 0 ? 1 : 0, .num_ref_frames = e->cfg.num_refs,
         .num_ref_idx_l0_minus1 = e->cfg.num_refs - 1, .entropy_cabac = e->cfg.cabac, .transform_8x8 = e->cfg.h264_profile == 100 || e->cfg.chroma444, .pic_init_qp = 26, .vui = 1, .full_range = e->cfg.full_range };
@@ -228,7 +236,7 @@ static int hevc_off(const char *k) { const char *v = getenv("ENC_HEVC_OFF"); ret
 
 static HevcParams hevc_params(const Enc *e)
 {
-    return (HevcParams){ .width = e->cfg.width, .height = e->cfg.height, .log2_max_poc_lsb_minus4 = 4,
+    return (HevcParams){ .width = e->cfg.width, .height = e->cfg.height, .fps = e->level_fps, .log2_max_poc_lsb_minus4 = 4,
         .max_dec_pic_buffering = e->cfg.num_refs + 1 + e->cfg.dpb_extra, .sps_rps_negative = e->cfg.num_refs, .num_reorder = e->cfg.bframes > 0 ? 1 : 0,
         .num_ref_idx_l0_default = e->cfg.num_refs, .pic_init_qp = 26, .vui = 1, .full_range = e->cfg.full_range,
         .colour = { e->cfg.colour[0], e->cfg.colour[1], e->cfg.colour[2] }, .min_cb8 = e->cfg.quality && !e->cfg.no_cu8 && !hevc_off("cu8"), .bit_depth = e->cfg.bit_depth, .chroma444 = e->cfg.chroma444, .lossless = e->cfg.lossless,
@@ -1050,7 +1058,7 @@ execute:
 // the references newest first (EncConfig.num_refs, up to 4), the other reference types repeat the oldest.
 static Av1SeqParams av1_seq(const Enc *e)
 {
-    return (Av1SeqParams){ .width = e->cfg.width, .height = e->cfg.height, .bit_depth = e->cfg.bit_depth, .full_range = e->cfg.full_range,
+    return (Av1SeqParams){ .width = e->cfg.width, .height = e->cfg.height, .fps = e->level_fps, .bit_depth = e->cfg.bit_depth, .full_range = e->cfg.full_range,
                            .colour = { e->cfg.colour[0], e->cfg.colour[1], e->cfg.colour[2] },
                            .enable_cdef = true, .enable_restoration = true };
 }

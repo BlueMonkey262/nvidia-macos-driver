@@ -14,7 +14,8 @@ typedef struct {
     int bit_depth;                  // 8 or 10 (profile 0, 4:2:0)
     bool full_range;                // color_range
     int colour[3];                  // color_primaries, transfer_characteristics, matrix_coefficients (H.273); 0 = BT.709 (1)
-    int seq_level_idx;              // 0 = from the size at 60 fps
+    int seq_level_idx;              // 0 = from the size and fps
+    int fps;                        // for the level; up to 60 counts as 60
     bool enable_cdef, enable_restoration;
     int order_hint_bits;            // 1..8 (0 = 7)
 } Av1SeqParams;
@@ -42,7 +43,7 @@ typedef struct {
     int tile_cols_log2, tile_rows_log2, context_update_tile_id, tile_size_bytes;   // uniform spacing
 } Av1FrameParams;
 
-int    av1_level_for(int width, int height);   // seq_level_idx for this size at 60 fps
+int    av1_level_for(int width, int height, int fps);   // seq_level_idx for this size and rate
 size_t av1_write_temporal_delimiter(uint8_t *out);                        // 2 bytes
 size_t av1_write_sequence_header(const Av1SeqParams *s, uint8_t *out);    // < 32 bytes
 // A frame OBU: the frame header, then a tile group with ntiles tiles (raster order); returns the bytes written
