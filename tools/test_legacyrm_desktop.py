@@ -13,11 +13,12 @@ f="$T/sys/${2%%=*}"
 case $1 in
   -n) cat "$f" 2>/dev/null || exit 1;;
   -w) echo "$2" >> "$T/writes"; [ -e "$f" ] || exit 1
-      case ${2%%=*} in debug.nvaccelfb) [ -e "$T/no_screen" ] || echo 1 > "$f";; *) echo "${2#*=}" > "$f";; esac;;
+      case ${2%%=*} in debug.nvaccelfb) [ -e "$T/no_screen" ] || echo 1 > "$f";;
+        debug.nvrml_power_limit) [ "${2#*=}" -ge 125000 ] && [ "${2#*=}" -le 250000 ] && echo "${2#*=}" > "$f";; *) echo "${2#*=}" > "$f";; esac;;
 esac'''
 
 
-def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', blank='1', cmd='run', logout=False, term=False, crash_loop=False, late=0):
+def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', blank='1', cmd='run', logout=False, term=False, crash_loop=False, late=0, kept=None, more=()):
     with tempfile.TemporaryDirectory() as d:
         t = pathlib.Path(d); (t / 'bin').mkdir(); (t / 'sys').mkdir()
         keep = t / 'root/Library/NullMoth/legacyrm'; keep.mkdir(parents=True); (t / 'root/Library/LaunchDaemons').mkdir()
@@ -31,6 +32,7 @@ def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, cras
         if term: (t / 'term').touch()
         if crash_loop: (t / 'crash').touch()
         if late: (t / 'late').write_text(str(late))
+        if kept is not None: (keep / 'power-limit').write_text(kept + '\n')
         if tries is not None: (keep / 'desktop-tries').write_text(tries + '\n')
         (t / 'user').write_text(user + '\n'); (t / 'ws').write_text('100\n')
         kill = 'echo killed >> "$T/kills"; echo 200 > "$T/ws"' + ('; touch "$T/crash"' if crash else '') + ('; touch "$T/dock"' if login_at_kill else '')
@@ -41,10 +43,10 @@ def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, cras
             p = t / 'bin' / n; p.write_text('#!/bin/bash\n' + b + '\n'); p.chmod(0o755)
         s = t / 's.sh'; s.write_text(SCRIPT.read_text().replace('PATH=/usr/bin:/bin:/usr/sbin:/sbin;', f'PATH={t}/bin:/usr/bin:/bin;', 1))
         stays = (dock or user != 'root') and not logout
-        r = subprocess.run((['timeout', '2'] if stays else []) + ['bash', str(s), cmd], capture_output=True, text=True, timeout=90,
+        r = subprocess.run((['timeout', '2'] if stays else []) + ['bash', str(s), cmd, *more], capture_output=True, text=True, timeout=90,
                            env={**os.environ, 'T': str(t), 'NULLMOTH_DESKTOP_ROOT': str(t / 'root'), 'NULLMOTH_DESKTOP_WAIT': '3'})
         rd = lambda p: p.read_text() if p.exists() else ''
-        return dict(rc='waiting' if r.returncode == 124 else r.returncode, out=r.stdout, kills=rd(t / 'kills').count('killed'), tries=rd(keep / 'desktop-tries').strip(), writes=rd(t / 'writes').split(),
+        return dict(power=rd(t / 'sys/debug.nvrml_power_limit').strip(), kept=rd(keep / 'power-limit').strip(), err=r.stderr, rc='waiting' if r.returncode == 124 else r.returncode, out=r.stdout, kills=rd(t / 'kills').count('killed'), tries=rd(keep / 'desktop-tries').strip(), writes=rd(t / 'writes').split(),
                     plist=(t / 'root/Library/LaunchDaemons/com.nullmoth.legacyrm-desktop.plist').exists())
 
 
@@ -84,4 +86,16 @@ r = run(sysctls=held, tries='1', term=True, frames='1'); arm('shut down during t
 r = run(tries='junk'); arm('an unreadable count is taken as none', r['kills'] == 1, r)
 r = run(tries='2', cmd='retry'); arm('retry clears the count', r['tries'] == '0' and r['kills'] == 0, r)
 r = run(tries='2', cmd='install'); arm('install clears the count, writes the plist and restarts nothing', r['plist'] and r['tries'] == '0' and r['kills'] == 0, r)
+card = {'nvrml_power_limit': '250000', 'nvrml_status': 'v=1 load=0 mwmin=125000 mwdef=250000 mwmax=250000'}
+def power(*more, **how): return run(cmd='power-limit', more=more, **{'sysctls': card, **how})
+r = power('180'); arm('a power limit is set and kept', r['rc'] == 0 and r['power'] == '180000' and r['kept'] == '180', r)
+for w in ('250', 'default'):
+    r = power(w, kept='180', sysctls={**card, 'nvrml_power_limit': '180000'}); arm(f'{w}: the default is set and nothing is kept', r['rc'] == 0 and r['power'] == '250000' and r['kept'] == '', r)
+r = power('300', kept='180'); arm('a limit that the card refuses is an error and changes nothing', r['rc'] == 1 and r['power'] == '250000' and r['kept'] == '180' and '300 W' in r['err'], r)
+for w in ('', '-5', '1x', '9999999', '$(id)'):
+    r = power(w); arm(f'"{w}" is no power limit', r['rc'] == 1 and r['power'] == '250000' and r['kept'] == '' and not r['writes'], r)
+r = power('180', sysctls={}); arm('a card without a limit says so', r['rc'] == 1 and 'cannot be changed' in r['err'] and r['kept'] == '', r)
+r = run(sysctls={**card, **held}, kept='180'); arm('the kept limit is set at the start, and the desktop starts as always', r['power'] == '180000' and r['tries'] == '0' and r['writes'][1:] == want + ['debug.nvrml_hold=0'], r)
+for w in ('x', '', '300'):
+    r = run(sysctls={**card, **held}, kept=w); arm(f'a kept limit "{w}" that is no good does not hold up the start', r['power'] == '250000' and r['tries'] == '0', r)
 print(f'{fails} failed'); sys.exit(1 if fails else 0)

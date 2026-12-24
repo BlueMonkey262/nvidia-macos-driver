@@ -1,5 +1,5 @@
 #!/bin/bash
-# legacyrm_desktop.sh install|remove|status|retry|run
+# legacyrm_desktop.sh install|remove|status|retry|run|power-limit WATTS|power-limit default
 # Draws the macOS desktop on a Maxwell / Pascal card that has no screen of its own (a Tesla in a virtual machine whose
 # display NMGopFB drives: boot-args nvaccel=1 nmhybrid=1). NVRMLegacy starts NVIDIA's old resource manager and holds the
 # window server back (debug.nvrml_hold=1) while "run" (a LaunchDaemon, at every start) switches NVAccel's display path on,
@@ -13,6 +13,7 @@ R=${NULLMOTH_DESKTOP_ROOT:-}                  # a test points this at a scratch 
 DIR=$R/Library/NullMoth/legacyrm
 SELF=/Library/NullMoth/legacyrm/legacyrm_desktop.sh   # what the plist names, whatever $R is
 TRIES=$DIR/desktop-tries
+POWER=$DIR/power-limit                       # in W; the card itself forgets its limit at a restart
 LABEL=com.nullmoth.legacyrm-desktop
 PLIST=$R/Library/LaunchDaemons/$LABEL.plist
 WAIT=${NULLMOTH_DESKTOP_WAIT:-150}            # seconds to wait for the card
@@ -25,6 +26,26 @@ release() { [ "$(rd nvrml_hold)" = 1 ] && wr nvrml_hold=0; }
 
 # frames with a picture so far
 pictures() { local f b; f=$(rd nvaccel_iop_ok); b=$(rd nvaccel_iop_blank); echo $((${f:-0} - ${b:-0})); }
+
+# the kept power limit, if there is one. The bridge refuses what the card does not allow
+keep_power() {
+  local w; w=$(cat "$POWER" 2>/dev/null) || return 0
+  case $w in ''|*[!0-9]*|??????*) say "$POWER holds no number of watts; ignored"; return 0;; esac
+  wr nvrml_power_limit=$((10#$w * 1000)); [ "$(rd nvrml_power_limit)" = $((10#$w * 1000)) ] && say "power limit $w W" || say "the card did not take the power limit of $w W"
+}
+
+set_power() {
+  local w=$1 def
+  def=$(rd nvrml_status | tr ' ' '\n' | sed -n 's/^mwdef=//p')
+  [ -n "$def" ] && [ -n "$(rd nvrml_power_limit)" ] || { echo "The power limit of this card cannot be changed." >&2; return 1; }
+  [ "$w" = default ] && w=$((def / 1000))
+  case $w in ''|*[!0-9]*|??????*) echo "The power limit must be a number of watts." >&2; return 1;; esac
+  w=$((10#$w))
+  wr nvrml_power_limit=$((w * 1000)); [ "$(rd nvrml_power_limit)" = $((w * 1000)) ] || { echo "The card did not accept a power limit of $w W." >&2; return 1; }
+  if [ $((w * 1000)) = "$def" ]; then rm -f "$POWER"
+  else echo "$w" > "$POWER.new" && chmod 644 "$POWER.new" && mv -f "$POWER.new" "$POWER" || { echo "The power limit is set, but could not be kept for the next start." >&2; return 1; }; fi
+  echo "$w W"
+}
 
 # a sleep that a signal ends at once
 nap() { sleep "$1" & wait $!; }
@@ -74,6 +95,7 @@ run() {
     i=$((i + 1)); [ $i -le "$WAIT" ] || { say "NVAccel did not start with nmhybrid=1 within $WAIT s; nothing changed"; return 0; }
     sleep 1
   done
+  keep_power
   [ "$(rd nvrml_hold)" = 1 ] && held=1
   if [ $held = 0 ] && logged_in; then
     say "somebody logged in before the card was ready; the card takes over at the next logout"
@@ -99,6 +121,7 @@ run() {
 case ${1:-} in
   run) run;;
   retry) echo 0 > "$TRIES" && say "will try again at the next start";;
+  power-limit) set_power "${2:-}";;
   status) [ -e "$PLIST" ] && echo "installed" || echo "not installed"
     echo "screen $(rd nvaccelfb) control $(rd nvrmfb_agdc) path $(rd nvaccel_iop) frames $(rd nvaccel_iop_ok) blank $(rd nvaccel_iop_blank)";;
   install)
@@ -117,6 +140,6 @@ P
     chmod 644 "$PLIST"; [ -n "$R" ] || chown root:wheel "$PLIST"
     echo "installed; it runs at the next start";;
   remove) launchctl bootout "system/$LABEL" 2>/dev/null
-    rm -f "$PLIST" "$TRIES" "$DIR/legacyrm_desktop.sh"; echo "removed";;
-  *) echo "usage: legacyrm_desktop.sh install|remove|status|retry|run" >&2; exit 2;;
+    rm -f "$PLIST" "$TRIES" "$POWER" "$DIR/legacyrm_desktop.sh"; echo "removed";;
+  *) echo "usage: legacyrm_desktop.sh install|remove|status|retry|run|power-limit WATTS" >&2; exit 2;;
 esac
