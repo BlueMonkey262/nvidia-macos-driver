@@ -59,7 +59,41 @@
              self.push_op(OpIMad {
 --- a/src/nouveau/compiler/nak/from_nir.rs
 +++ b/src/nouveau/compiler/nak/from_nir.rs
-@@ -1566,7 +1566,19 @@
+@@ -796,19 +796,25 @@
+                         signed,
+                     });
+                 } else {
+-                    let range = b.alloc_ssa(RegFile::GPR);
+-                    b.push_op(OpPrmt {
+-                        dst: range.into(),
+-                        srcs: [srcs(1), srcs(2)],
+-                        sel: 0x0040.into(),
+-                        mode: PrmtMode::Index,
+-                    });
++                    let as_const = |i: u8| {
++                        let src = alu.get_src(i.into());
++                        src.src.comp_as_uint(src.swizzle[0])
++                    };
++                    let range: Src = match (as_const(1), as_const(2)) {
++                        (Some(pos), Some(bits)) => {
++                            let range = (pos & 0xff) | ((bits & 0xff) << 8);
++                            u32::try_from(range).unwrap().into()
++                        }
++                        _ => b
++                            .prmt(srcs(1), srcs(2), [0, 4, 0, 0])
++                            .into(),
++                    };
+ 
+                     b.push_op(OpBfe {
+                         dst: dst.into(),
+                         base: srcs(0),
+                         signed,
+-                        range: range.into(),
++                        range,
+                         reverse: false,
+                     });
+                 };
+@@ -1566,7 +1572,19 @@
              }
              nir_op_imul => {
                  assert!(alu.def.bit_size() == 32);
@@ -269,3 +303,138 @@
              Op::IMnMx($x) => $y,
              Op::ISetP($x) => $y,
              Op::Tex($x) => $y,
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -218,8 +218,104 @@
+    if (!enabled)
+       return false;
+    return nir_shader_instructions_pass(nir, nak_cg_u2f_magic_instr, nir_metadata_control_flow, NULL);
++}
++
++/* Maxwell and Pascal: the same trick for signed 8- and 16-bit values and for 32-bit values that are known to be below
++ * 2^23, such as a few bits taken out of a word. A signed value is moved up by half its range first, which one more
++ * exact subtraction, folded into the constant, takes back. */
++static bool
++nak_cg_i2f_magic_instr(nir_builder *b, nir_instr *instr, void *data)
++{
++   struct hash_table *range_ht = data;
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   if (alu->op != nir_op_u2f32 && alu->op != nir_op_i2f32)
++      return false;
++   const unsigned bs = nir_src_bit_size(alu->src[0].src);
++   b->cursor = nir_before_instr(instr);
++   nir_def *f;
++   if (bs == 32) {
++      for (unsigned i = 0; i < alu->def.num_components; i++) {
++         nir_scalar s = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[i]);
++         if (nir_scalar_is_const(s) || nir_unsigned_upper_bound(b->shader, range_ht, s) >= (1u << 23))
++            return false;
++      }
++      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
++      f = nir_fadd_imm(b, nir_ior_imm(b, x, 0x4B000000), -8388608.0);
++   } else if (alu->op == nir_op_i2f32 && (bs == 8 || bs == 16)) {
++      const uint32_t half = 1u << (bs - 1);
++      nir_instr *upi = nir_def_instr(alu->src[0].src.ssa);
++      nir_alu_instr *up = upi->type == nir_instr_type_alu ? nir_instr_as_alu(upi) : NULL;
++      if (bs == 8 && up && up->op == nir_op_unpack_32_4x8) {
++         nir_def *word = nir_ixor(b, nir_ssa_for_alu_src(b, up, 0), nir_imm_int(b, 0x80808080));
++         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++         for (unsigned i = 0; i < alu->def.num_components; i++) {
++            nir_def *bits = nir_prmt_nv(b, nir_imm_int(b, 0x7650 | alu->src[0].swizzle[i]), word,
++                                        nir_imm_int(b, 0x4B000000));
++            comps[i] = nir_fadd_imm(b, bits, -8388608.0 - half);
++         }
++         f = nir_vec(b, comps, alu->def.num_components);
++      } else {
++         nir_def *x = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 0));
++         f = nir_fadd_imm(b, nir_ixor(b, x, nir_imm_int(b, 0x4B000000 | half)), -8388608.0 - half);
++      }
++   } else {
++      return false;
++   }
++   nir_def_replace(&alu->def, f);
++   return true;
++}
++
++static bool
++nak_cg_i2f_magic(nir_shader *nir, const struct nak_compiler *nak)
++{
++   const char *e = getenv("NVMTL_NAK_NO_U2FMAGIC");
++   if (nak->sm < 50 || nak->sm >= 70 || (e != NULL && e[0] == '1'))
++      return false;
++   struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
++   bool progress = nir_shader_instructions_pass(nir, nak_cg_i2f_magic_instr, nir_metadata_control_flow, range_ht);
++   _mesa_hash_table_destroy(range_ht, NULL);
++   return progress;
+ }
+ 
++/* (bits - 2^23) + c -> bits + (c - 2^23) for a small whole c: every value in it is a whole number below 2^24, so both
++ * give the same result, and one addition is saved. */
++static bool
++nak_cg_magic_fold_instr(nir_builder *b, nir_instr *instr, UNUSED void *data)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   if (alu->op != nir_op_fadd || alu->def.bit_size != 32 || alu->def.num_components != 1)
++      return false;
++   for (unsigned i = 0; i < 2; i++) {
++      nir_scalar c = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), !i);
++      nir_scalar in = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), i);
++      if (!nir_scalar_is_const(c) || !nir_scalar_is_alu(in) || nir_scalar_alu_op(in) != nir_op_fadd)
++         continue;
++      const double add = nir_scalar_as_float(c);
++      if (!(add >= -1048576.0 && add <= 1048576.0) || add != (double)(int)add)
++         continue;
++      nir_scalar bits = nir_scalar_chase_alu_src(in, 0), k = nir_scalar_chase_alu_src(in, 1);
++      if (!nir_scalar_is_const(k) || !nir_scalar_is_alu(bits))
++         continue;
++      const double sub = nir_scalar_as_float(k);
++      if (!(sub <= -8388608.0 && sub >= -8388608.0 - 32768.0))
++         continue;
++      const nir_op op = nir_scalar_alu_op(bits);
++      if (op != nir_op_ior && op != nir_op_ixor && op != nir_op_prmt_nv)
++         continue;
++      nir_scalar magic = nir_scalar_chase_alu_src(bits, op == nir_op_prmt_nv ? 2 : 1);
++      if (!nir_scalar_is_const(magic) || (nir_scalar_as_uint(magic) & 0xffff0000) != 0x4B000000)
++         continue;
++      b->cursor = nir_before_instr(instr);
++      nir_def_replace(&alu->def, nir_fadd_imm(b, nir_mov_scalar(b, bits), add + sub));
++      return true;
++   }
++   return false;
++}
++
+ void
+ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
+ {
+@@ -3051,7 +3147,11 @@
+ 
+    OPT(nir, nir_opt_fp_math_ctrl);
+    OPT(nir, nak_cg_u2f_magic);
++   OPT(nir, nak_cg_i2f_magic, nak);
+    nak_optimize_nir(nir, nak);
++   if (nak->sm >= 50 && nak->sm < 70 &&
++       nir_shader_instructions_pass(nir, nak_cg_magic_fold_instr, nir_metadata_control_flow, NULL))
++      nak_optimize_nir(nir, nak);
+ 
+    /* NVMTL speed (patch_nak_licm.py): hoist loop invariants out of loops, as NVIDIA's compiler does (MPS
+     * ndArrayConvolution2D re-read its argument words every iteration). NAK_NO_LICM=1 = off. */
+--- a/src/nouveau/compiler/nak_nir_algebraic.py
++++ b/src/nouveau/compiler/nak_nir_algebraic.py
+@@ -57,6 +57,13 @@
+         ('lea_nv', a, b, s), 'nak->sm >= 70'),
+ ]
+ 
++# Maxwell and Pascal take a field out of a word with one instruction
++for bits in range(1, 25):
++    algebraic_lowering += [
++        (('iand', ('ushr(is_used_once)', 'a@32', '#b'), (1 << bits) - 1),
++            ('ubitfield_extract', a, ('iand', b, 31), bits), 'nak->sm >= 50 && nak->sm < 70'),
++    ]
++
+ for f2f16 in ['f2f16', 'f2f16_rtz', 'f2f16_rtne']:
+     algebraic_lowering += [
+         (('vec2', (f2f16 + '(is_used_once)', 'a@32'), (f2f16 + '(is_used_once)', 'b@32')), (f2f16, ('vec2', a, b)), 'nak->sm >= 86')
