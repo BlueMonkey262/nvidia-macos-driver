@@ -34,6 +34,8 @@ nap() { sleep "$1" & wait $!; }
 # picture the start keeps counting as failed.
 seen=0
 cut_short() {
+  # on a busy start one round of settle takes seconds, so the picture may have come after its last look
+  [ "${crashed:-0}" = 0 ] && [ "$(pictures)" -gt 0 ] && seen=1
   if [ "$seen" = 1 ]; then echo 0 > "$TRIES"; sync; say "shut down while checking, after a picture on the screen; counted as working"
   else say "shut down while checking, before a picture; counted as failed"; fi
   exit 0
