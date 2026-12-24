@@ -2167,8 +2167,6 @@ static IOReturn nvAccelGpuVaCall(NVAccel *owner, const char *fn, struct NVRMGpuV
     return r;
 }
 
-#define NVRM_SS_KERNEL_ABI 1
-#include "../nvrm_surfshare_abi.h"
 #include "../nvrm_surf_delta.h"
 #include "../nvrm_app_surf.h"
 extern "C" {

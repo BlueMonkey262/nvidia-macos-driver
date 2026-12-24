@@ -2985,11 +2985,6 @@ uint32_t nvmtl_vk_app_surface(uint32_t surfaceID, uint32_t request)
     if (!pnvk_surface_dirty || !g_dev) return 0x80000002u;
     return pnvk_surface_dirty(g_dev, surfaceID, request);
 }
-uint32_t nvmtl_vk_app_surface(uint32_t surfaceID, uint32_t request)
-{
-    if (!pnvk_surface_dirty || !g_dev) return 0x80000002u;
-    return pnvk_surface_dirty(g_dev, surfaceID, request);
-}
 /* 1 when NVAccel publishes NVAccelSurfaceWait: its page-off waits for a surface WindowServer's GPU is still writing */
 int nvmtl_vk_accel_surface_wait(void)
 {
