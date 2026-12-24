@@ -1680,6 +1680,7 @@ static int nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
 // NVMTL_SURF_IMPORT_CACHE_MAX_MB (default 64, 16 below 8 GB of VRAM) are imported per wrapper as without the cache.
 #include "nvmtl_import_cache.h"
 #include <os/lock.h>
+void nvmtl_vk_imports_destroy_later(unsigned char (*gone)[NVMTL_IC_PAYLOAD], int n);   // nvmtl_vk.c, with the other such cache
 _Static_assert(sizeof(nvk_buffer) <= NVMTL_IC_PAYLOAD, "an import cache slot must hold a whole nvk_buffer");
 static nvmtl_ic g_ic;
 static os_unfair_lock g_ic_lock = OS_UNFAIR_LOCK_INIT;
@@ -1731,7 +1732,7 @@ static void nvmtl_ic_expire_now(void)
         os_unfair_lock_lock(&g_ic_lock);
         n = nvmtl_ic_expire(&g_ic, now, nvmtl_ic_idle_ns(), 0, gone, 64);
         os_unfair_lock_unlock(&g_ic_lock);
-        nvmtl_ic_destroy_all(gone, n);
+        nvmtl_vk_imports_destroy_later(gone, n);
     } while (n == 64);
 }
 // The plane-0 family VRAM of `surf` as a buffer: the shared import when the cache is on and has one, else a new import.
@@ -1756,7 +1757,7 @@ static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
     os_unfair_lock_lock(&g_ic_lock);
     nvmtl_ic_insert(&g_ic, sid, need, cookie, (uintptr_t)out->buf, out, sizeof *out, evicted, &evicted_id);
     os_unfair_lock_unlock(&g_ic_lock);
-    if (evicted_id) nvmtl_ic_destroy_all(&evicted, 1);
+    if (evicted_id) nvmtl_vk_imports_destroy_later(&evicted, 1);
     return 0;
 }
 // A wrapper lets go of its buffer: 1 = the cache owns it now, 0 = it was never cached (destroy it).

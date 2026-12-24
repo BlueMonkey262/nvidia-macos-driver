@@ -9263,13 +9263,31 @@ int nvmtl_hp_share_on(void)
     if (on < 0) { const char *e = getenv("NVMTL_HOST_PAGES_SHARE"); on = e && *e ? e[0] == '1' : image_pool_legacy_rm(); nvlog("host pages: shared leases %s (NVMTL_HOST_PAGES_SHARE=%s)", on ? "on" : "off", e ?: "unset"); }
     return on;
 }
+// Dozens go at once some seconds after windows close, a few resource-manager calls each: not on the thread that is about to
+// draw, which in WindowServer is the main one. The short delay lets that thread finish what it is binding.
+void nvmtl_vk_imports_destroy_later(unsigned char (*gone)[NVMTL_IC_PAYLOAD], int n)
+{
+    if (n <= 0) return;
+    static dispatch_queue_t q; static dispatch_once_t o;
+    dispatch_once(&o, ^{ q = dispatch_queue_create("nvmtl.import-expiry", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
+    nvk_buffer *const own = malloc((size_t)n * sizeof *own);
+    for (int i = 0; i < n; i++) {
+        nvk_buffer b; memcpy(&b, gone[i], sizeof b);
+        if (own) own[i] = b; else nvmtl_vk_buffer_destroy(&b);
+    }
+    if (own) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), q, ^{ for (int i = 0; i < n; i++) nvmtl_vk_buffer_destroy(&own[i]); free(own); });
+}
 static void nvmtl_hp_expire(void)
 {
+    // looked through ten times a second, not for every picture
+    static _Atomic uint64_t next;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); uint64_t due = atomic_load(&next);
+    if (now < due || !atomic_compare_exchange_strong(&next, &due, now + 100000000ull)) return;
     unsigned char gone[NVMTL_IC_SLOTS][NVMTL_IC_PAYLOAD];
     pthread_mutex_lock(&g_hp_lock);
-    const int n = nvmtl_ic_expire(&g_hp_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), 2000000000ull, 0, gone, NVMTL_IC_SLOTS);
+    const int n = nvmtl_ic_expire(&g_hp_ic, now, 2000000000ull, 0, gone, NVMTL_IC_SLOTS);
     pthread_mutex_unlock(&g_hp_lock);
-    for (int i = 0; i < n; i++) { nvk_buffer b; memcpy(&b, gone[i], sizeof b); nvmtl_vk_buffer_destroy(&b); }
+    nvmtl_vk_imports_destroy_later(gone, n);
 }
 /* 1 and *tmp filled when a lease serves these pages; 0 when the caller imports them itself. */
 static int nvmtl_hp_lease(void *base, size_t bytes, nvk_buffer *tmp)
@@ -9291,7 +9309,7 @@ static int nvmtl_hp_lease(void *base, size_t bytes, nvk_buffer *tmp)
     pthread_mutex_lock(&g_hp_lock);
     const int kept = nvmtl_ic_insert(&g_hp_ic, t_hp_key.sid, bytes, t_hp_key.cookie, (uintptr_t)tmp->buf, tmp, sizeof *tmp, evicted, &evicted_id);
     pthread_mutex_unlock(&g_hp_lock);
-    if (evicted_id) { nvk_buffer b; memcpy(&b, evicted, sizeof b); nvmtl_vk_buffer_destroy(&b); }
+    if (evicted_id) nvmtl_vk_imports_destroy_later(&evicted, 1);
     if (kept) t_hp_leased = tmp->buf;
     return 1;
 }
