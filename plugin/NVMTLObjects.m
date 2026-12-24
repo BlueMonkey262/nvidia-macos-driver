@@ -1701,10 +1701,11 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return;
     @synchronized (nvmtl_surface_sync(r)) {
-    if (r->_clientWritten) nvmtl_busy_wait(r->_surf, r->_plane);
+    const BOOL asked = r->_clientWritten || !r->_clientAsked;   // the first use asks, and its answer stands for this call
+    if (asked) { if (nvmtl_busy_wait(r->_surf, r->_plane)) r->_clientWritten = YES; r->_clientAsked = YES; }
     const uint32_t vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, nvmtl_vram_plane(r));
     if (r->_surfSynced && IOSurfaceGetSeed(r->_surf) == r->_surfSeed && (r->_vramOn || vgen == r->_surfGen)) return;
-    if (!r->_clientWritten && nvmtl_busy_foreign(r->_surf, r->_plane)) { r->_clientWritten = YES; nvmtl_busy_wait(r->_surf, r->_plane); }
+    if (!asked && nvmtl_busy_wait(r->_surf, r->_plane)) r->_clientWritten = YES;
     if (r->_surfSynced && !r->_vramOn && vgen == r->_surfGen && nvmtl_plane_seed_on()) {
         // the seed moved, but only through our own surface-outs of other planes: this plane's image is still current
         const uint32_t now = IOSurfaceGetSeed(r->_surf);
@@ -4212,16 +4213,17 @@ static NSData *nvmtl_pixel_sampler_key(NSDictionary *vertex, NSDictionary *fragm
       const int hzr = nvmtl_hz_draw(&_cb->_c);   // 1: restart behind a barrier; 2: a restart storm, keep a render pass
       if (hzr == 1) [self nvmtlHzRestart:NO]; else if (hzr == 2) [self nvmtlHzRestart:YES];
       if (hzr && !_begun) return NO; }
-    NVMTLRenderPipelineState *selected=_ps;
+    __unsafe_unretained NVMTLRenderPipelineState *selected=_ps;   // the encoder holds _ps, variant holds the other one
+    __attribute__((objc_precise_lifetime)) NVMTLRenderPipelineState *variant=nil;
     if (_vertexSamplers.count || _fragmentSamplers.count) {
-        selected=[self nvmtlSamplerPipeline];
+        selected=variant=[self nvmtlSamplerPipeline];
         if (!selected) return NO;
     }
     if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:selected];
     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   (NVMTLFunction *)_ps->_descriptor.vertexFunction,   _vbufAt, _vbufOff);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, (NVMTLFunction *)_ps->_descriptor.fragmentFunction, _fbufAt, _fbufOff);
+    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _ps->_vertFn, _vbufAt, _vbufOff);
+    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _ps->_fragFn, _fbufAt, _fbufOff);
     nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
     return YES;
 }

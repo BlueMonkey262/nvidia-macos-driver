@@ -36,6 +36,7 @@ typedef struct { void *map; size_t size; } Buffer;
     IOSurfaceRef _surf; NSUInteger _plane; BOOL _vramOn; int _tag;
 } @end
 @implementation NVMTLTexture @end
+static NSUInteger nvmtl_vram_plane(const NVMTLTexture *r) { return r->_vramOn ? 0 : r->_plane; }
 // a used heap's pin (NVMTLObjects.m): its members with a host copy; none in these fixtures
 @interface NVMTLHeapPin : NSObject - (NSArray *)allCopyCandidates; @end
 @implementation NVMTLHeapPin - (NSArray *)allCopyCandidates { return @[]; } @end

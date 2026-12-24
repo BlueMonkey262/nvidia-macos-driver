@@ -1658,22 +1658,19 @@ static void nvmtl_busy_write(IOSurfaceRef surf, NSUInteger plane, uint64_t seq, 
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_busy_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
 }
-static int nvmtl_busy_foreign(IOSurfaceRef surf, NSUInteger plane)
+// Waits until the process that draws the surface has finished. Returns whether another process has drawn it at all.
+static int nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
 {
     nvmtl_busy_tag t;
-    return nvmtl_busy_read(surf, plane, &t) && t.pid != getpid();
-}
-static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
-{
-    nvmtl_busy_tag t;
-    if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return;
+    if (!nvmtl_busy_read(surf, plane, &t) || t.pid == getpid()) return 0;
+    if (t.done) return 1;
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    if (t.stamp_ns <= t0 && t0 - t.stamp_ns > NVMTL_BUSY_STALE_NS) return;
+    if (t.stamp_ns <= t0 && t0 - t.stamp_ns > NVMTL_BUSY_STALE_NS) return 1;
     for (;;) {
         usleep(NVMTL_BUSY_POLL_US);
-        if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return;
+        if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return 1;
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        if (now - t0 > NVMTL_BUSY_WAIT_NS || (t.stamp_ns <= now && now - t.stamp_ns > NVMTL_BUSY_STALE_NS)) return;
+        if (now - t0 > NVMTL_BUSY_WAIT_NS || (t.stamp_ns <= now && now - t.stamp_ns > NVMTL_BUSY_STALE_NS)) return 1;
     }
 }
 // Shared family-VRAM imports (nvmtl_import_cache.h). NVMTL_SURF_IMPORT_CACHE=1 or 0 decides; unset, it is on where NVRMLegacy
@@ -1911,7 +1908,7 @@ static char nvmtl_surface_cache_key;
     if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
-    t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_clientWritten = nvmtl_busy_foreign(surf, plane) != 0; }
+    t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; }
     t->_plane = plane;
     t->_fmt = d.pixelFormat;
     t->_stex = t->_i.storage == 1;
@@ -2494,6 +2491,7 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
             (unsigned long)ad.offset, (unsigned long)ld.stride, (unsigned long)ld.stepFunction, (unsigned long)ld.stepRate];
     }
     ps->_vdesc = vdesc; ps->_descriptor = [d copy];
+    ps->_vertFn = (NVMTLFunction *)ps->_descriptor.vertexFunction; ps->_fragFn = (NVMTLFunction *)ps->_descriptor.fragmentFunction;
     /* _descriptor keeps the caller's (unlinked) functions; a pixel-sampler variant re-translates from these, the
      * stages the pipeline was actually built from (RenderBox's custom_fn fragments only translate once linked). */
     ps->_linkedVert = vf; ps->_linkedFrag = noFrag ? nil : ff;

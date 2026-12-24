@@ -34,6 +34,7 @@ static int nvmtl_vk_surface_dirty(uint32_t sid, uint32_t plane) { calls++; retur
 @implementation Holds @end
 @interface CB : NSObject { @public NSMutableArray *_parts; } @end
 @implementation CB @end
+static NSUInteger nvmtl_vram_plane(const NVMTLTexture *r) { return r->_vramOn ? 0 : r->_plane; }   // the planes of a surface share one VRAM
 static void check(int ok, const char *name) { checks++; printf("%s %s\n", ok ? "ok  " : "FAIL", name); if (!ok) errors++; }
 static void run(CB *cb, Holds *holds) {
 ''' + loop + r'''
@@ -49,13 +50,13 @@ int main(void) { @autoreleasepool {
     [cb->_parts addObject:[NSNull null]];
     Holds *h = [Holds new]; h->early = YES;
     run(cb, h);
-    check(calls == 3, "4 parts x 4 VRAM textures over 3 surface planes: 3 kernel marks, not 16");
+    check(calls == 2, "4 parts x 4 VRAM textures over 2 surfaces: 2 kernel marks, not 16");
     check([h->dirtied containsObject:v0] && [h->dirtied containsObject:v0view] && [h->dirtied containsObject:v1] && [h->dirtied containsObject:d],
           "every texture of a marked plane is still recorded as dirtied (its completion re-mark is a try)");
     check(![h->dirtied containsObject:off], "a texture without shared VRAM is neither marked nor recorded");
     calls = 0; refuse_id = 7; h = [Holds new]; h->early = YES;
     run(cb, h);
-    check(calls == 3 && ![h->dirtied containsObject:v0] && ![h->dirtied containsObject:v0view] && ![h->dirtied containsObject:v1],
+    check(calls == 2 && ![h->dirtied containsObject:v0] && ![h->dirtied containsObject:v0view] && ![h->dirtied containsObject:v1],
           "a refused mark is asked once and its textures are not recorded as dirtied (they take the copy-out)");
     check([h->dirtied containsObject:d], "negative control: another surface in the same command buffer is still marked");
     calls = 0; refuse_id = 0;
@@ -64,7 +65,7 @@ int main(void) { @autoreleasepool {
     check(calls == 0, "without the early ordering nothing is marked at commit");
     Holds *a = [Holds new]; a->early = YES; Holds *b = [Holds new]; b->early = YES;
     run(two, a); run(two, b);
-    check(calls == 6, "negative control: a second command buffer marks again (the once is per commit, not forever)");
+    check(calls == 4, "negative control: a second command buffer marks again (the once is per commit, not forever)");
     printf("%s: %u checks, %u failures\n", errors ? "FAIL" : "PASS", checks, errors);
     return errors ? 1 : 0;
 } }

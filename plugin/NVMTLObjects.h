@@ -362,7 +362,10 @@ BOOL nvmtl_air_grid_only(NVMTLFunction *fn);
 @interface NVMTLBuffer () { @public BOOL _subPlaced; } @end
 typedef struct { nvk_image img; uint32_t key[12]; NSUInteger off, len; } nvmtl_park_t;
 @interface NVMTLTexture () { @public BOOL _subPlaced, _parkable; uint32_t _pkey[12]; NSUInteger _pkLen; } @end
-@interface NVMTLTexture () { @public BOOL _clientWritten; } @end
+// _clientAsked: whether another process draws this surface is asked at the first use, not already when the texture is made
+@interface NVMTLTexture () { @public BOOL _clientWritten, _clientAsked; } @end
+// _descriptor's own functions. Each draw needs both, and the descriptor's getters retain and release them every time.
+@interface NVMTLRenderPipelineState () { @public NVMTLFunction *_vertFn, *_fragFn; } @end
 @interface NVMTLCommandBuffer () { @public NSDictionary *_busyMarks; } @end
 @interface NVMTLHeap () { @public nvmtl_park_t *_pk; uint32_t _npk; } @end
 // Lazy backing: _lzc = slot size (0 = the heap owns one _hm of its full size). _lzo[slot] = 1 + index into _lzm/_lzb (0 = no

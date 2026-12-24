@@ -75,8 +75,7 @@ static int nvmtl_hp_share_on(void) { return 0; }
 static void nvmtl_vk_host_pages_key(uint32_t surface, uint64_t cookie) { (void)surface; (void)cookie; }
 // cross-process busy marks (PR #398): who wrote the surface last, and the waits for another process's write
 static int busyForeign=0, busyWaits=0;
-static int nvmtl_busy_foreign(IOSurfaceRef s, NSUInteger p) { (void)s; (void)p; return busyForeign; }
-static void nvmtl_busy_wait(IOSurfaceRef s, NSUInteger p) { (void)s; (void)p; busyWaits++; }
+static int nvmtl_busy_wait(IOSurfaceRef s, NSUInteger p) { (void)s; (void)p; busyWaits++; return busyForeign; }
 static void nvmtl_frame_dump(const char *tag, void *base, size_t row, unsigned w, unsigned h) {}
 #define nvlog(...) ((void)0)
 // helpers the capture path calls (NVMTLEventSync.m); WindowServer kernel marks are off here
@@ -95,7 +94,7 @@ static int nvmtl_vk_image_read(void *q, Image *i, void *base, size_t row) {
     memcpy(base,i->gpu,4); return 0;
 }
 @interface NVMTLTexture : NSObject {
-@public NVMTLTexture *_parent; IOSurfaceRef _surf; BOOL _vramOn, _surfSynced, _clientWritten; void *_hostPages;
+@public NVMTLTexture *_parent; IOSurfaceRef _surf; BOOL _vramOn, _surfSynced, _clientWritten, _clientAsked; void *_hostPages;
     uint32_t _surfSeed, _surfGen; NSUInteger _plane; Image _i; void *_q;
     IOSurfaceRef _y422Surf;   // NULL: not a 4:2:2 texture
 }
@@ -168,11 +167,16 @@ int main(int argc, char **argv) { @autoreleasepool {
     // remembers the surface as client-written so every later import waits too; its own writes never wait
     Surface cs={.seed=3}; NVMTLTexture *c=[NVMTLTexture new]; c->_surf=&cs; c->_i=(Image){.w=1,.h=1,.bpp=4};
     busyWaits=0; busyForeign=0; [c nvmtlSurfaceIn];
-    assert(busyWaits==0 && !c->_clientWritten);
+    assert(busyWaits==1 && !c->_clientWritten);             // the first use asks, once
+    [c nvmtlSurfaceIn]; assert(busyWaits==1);               // current and nobody else's: no question
     cs.seed++; busyForeign=1; [c nvmtlSurfaceIn];
-    assert(busyWaits==1 && c->_clientWritten);
+    assert(busyWaits==2 && c->_clientWritten);
     busyForeign=0; cs.seed++; [c nvmtlSurfaceIn];
-    assert(busyWaits==2);
+    assert(busyWaits==3 && c->_clientWritten);
+    // a texture made over VRAM that is already current never gets past the seed check: its first use still has to ask
+    NVMTLTexture *m=[NVMTLTexture new]; m->_surf=&cs; m->_i=(Image){.w=1,.h=1,.bpp=4}; m->_vramOn=YES; m->_surfSynced=YES; m->_surfSeed=cs.seed;
+    busyWaits=0; busyForeign=1; [m nvmtlSurfaceIn]; assert(busyWaits==1 && m->_clientWritten);
+    [m nvmtlSurfaceIn]; assert(busyWaits==2);               // and from then on each use waits for that process
     // only what changed goes to the card: asked for large surfaces with shared VRAM and nothing else; done means no upload and
     // a surface that is current until the next CPU write, refused means the whole upload
     assert(!changedAsked);
