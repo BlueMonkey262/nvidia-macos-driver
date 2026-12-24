@@ -45,7 +45,8 @@ static IOReturn IOSurfaceUnlock(IOSurfaceRef s, unsigned opts, uint32_t *seed) {
 static void *IOSurfaceGetBaseAddressOfPlane(IOSurfaceRef s, uint32_t p) { return s->cpu; }
 static size_t IOSurfaceGetBytesPerRowOfPlane(IOSurfaceRef s, uint32_t p) { return 4; }
 static void *IOSurfaceGetBaseAddress(IOSurfaceRef s) { return s->cpu; }
-static size_t IOSurfaceGetAllocSize(IOSurfaceRef s) { return sizeof s->cpu; }
+static size_t allocSize=4;
+static size_t IOSurfaceGetAllocSize(IOSurfaceRef s) { return allocSize; }
 // the imported-pages upload is unavailable here, so every upload takes the CPU copy this test checks
 // the host-page fast paths (#399) report "not available", so the copies below take the plain path this test checks
 static int nvmtl_vk_image_write_host(void *q, Image *img, void *base, size_t off, size_t row, size_t bytes, void *cache) { return -1; }
@@ -61,6 +62,9 @@ static unsigned nvmtl_vram_tag_bump(IOSurfaceRef s, NSUInteger p, unsigned seed)
 static int dirtyAnswer=1, tryAnswer=-1; static unsigned blockingDirties, tries;
 static int nvmtl_vk_surface_dirty(unsigned s, unsigned p) { blockingDirties++; return dirtyAnswer; }
 static int nvmtl_vk_surface_dirty_try(unsigned s, unsigned p) { tries++; return tryAnswer; }
+// the kernel's offer to send only what the CPU changed: 0 = done, -1 = refused, the whole surface is uploaded
+static int changedAnswer=-1; static unsigned changedAsked;
+static int nvmtl_vk_surface_changed(uint32_t s, uint32_t p) { changedAsked++; return changedAnswer; }
 static int nvmtl_noseed(void) { return 0; }
 // own-write tracking across planes (nvmtl_plane_seed.h) is off unless NVMTL_PLANE_SEED=1; its surface-property and page-key
 // calls are stubs here, so every arm below runs the default path
@@ -169,9 +173,19 @@ int main(int argc, char **argv) { @autoreleasepool {
     assert(busyWaits==1 && c->_clientWritten);
     busyForeign=0; cs.seed++; [c nvmtlSurfaceIn];
     assert(busyWaits==2);
+    // only what changed goes to the card: asked for large surfaces with shared VRAM and nothing else; done means no upload and
+    // a surface that is current until the next CPU write, refused means the whole upload
+    assert(!changedAsked);
+    Surface ls={.seed=5}; NVMTLTexture *l=[NVMTLTexture new]; l->_surf=&ls; l->_i=(Image){.w=1,.h=1,.bpp=4};
+    allocSize=8u<<20; gpu_seed=0; uploads=0; [l nvmtlSurfaceIn]; assert(uploads==1 && !changedAsked);
+    ls.seed++; l->_vramOn=YES; changedAnswer=0; [l nvmtlSurfaceIn];
+    assert(uploads==1 && changedAsked==1 && l->_surfSynced && l->_surfSeed==ls.seed && gpu_seed==ls.seed);
+    [l nvmtlSurfaceIn]; assert(uploads==1 && changedAsked==1);
+    ls.seed++; memset(ls.cpu,93,4); changedAnswer=-1; [l nvmtlSurfaceIn];
+    assert(uploads==2 && changedAsked==2 && !memcmp(l->_i.gpu,ls.cpu,4) && gpu_seed==ls.seed);
     puts("PASS: overlapping publication preserves GPU pixels; later CPU edits import; a publication after the commit's "
          "VRAM mark never waits for the accelerator lock and retries a busy re-mark off its thread; another process's "
-         "write is waited for before import");
+         "write is waited for before import; a large shared surface sends only its changes, or all of it when refused");
 } return 0; }
 '''
 with tempfile.TemporaryDirectory() as directory:
