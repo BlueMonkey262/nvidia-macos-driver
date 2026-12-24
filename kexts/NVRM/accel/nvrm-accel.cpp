@@ -1847,7 +1847,7 @@ static int    gIopAsync = 1;
  * 0 while this is on; the plugin keeps WindowServer's own wait when it answers anything else.
  */
 static int gSurfGpuOn = 1;
-static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
+static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts, gCntSurfAgain, gCntSurfLate, gCntSurfLong;
 static int gSurfWaitMaxUs;
 static const unsigned kSurfGpuWaitMs = 100;   // a GPU that has not finished a composite in 100 ms is hung; flip anyway
 struct NVSurfPending { unsigned int id; unsigned int seq; };
@@ -1886,12 +1886,14 @@ static bool nvSurfWaitReady(unsigned int id)
     if (!l || !id || !gSurfGpuOn) return true;   // switched off: marks left from before never hold a swap
     uint64_t start = mach_absolute_time(), deadline = 0;
     clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
-    bool waited = false, ready = true;
+    bool waited = false, ready = true, again = false;
+    unsigned int first = 0;
     IOLockLock(l);
     for (;;) {
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
         if (i == 32) break;
+        if (!waited) first = gSurfPend[i].seq; else if (gSurfPend[i].seq != first) again = true;   // drawn again since the wait began
         if (mach_absolute_time() >= deadline) { gSurfPend[i].id = 0; ready = false; break; }
         waited = true;
         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
@@ -1901,6 +1903,13 @@ static bool nvSurfWaitReady(unsigned int id)
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
         if ((int)(ns / 1000) > gSurfWaitMaxUs) gSurfWaitMaxUs = (int)(ns / 1000);
         OSAddAtomic64(1, ready ? &gCntSurfWaits : &gCntSurfTimeouts);
+        if (ns > 30ull * 1000 * 1000) {     // what kind of long wait it was: a new drawing kept it going, or this thread got no CPU after its time was up
+            OSAddAtomic64(1, &gCntSurfLong);
+            if (again) OSAddAtomic64(1, &gCntSurfAgain);
+            if (ns > (kSurfGpuWaitMs + 20ull) * 1000 * 1000) OSAddAtomic64(1, &gCntSurfLate);
+            char nm[32] = { 0 }; proc_selfname(nm, sizeof nm);
+            ALOG("surface %u: waited %u ms for its drawing (%s, drawn again meanwhile: %s) in %s", id, (unsigned)(ns / 1000000), ready ? "finished" : "gave up", again ? "yes" : "no", nm);
+        }
     }
     return ready;
 }
@@ -1951,6 +1960,9 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_on, CTLFLAG_RW | CTLFLAG_LOCKED
 NVACCEL_CNT(nvaccel_surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks from WindowServer");
 NVACCEL_CNT(nvaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited here for their composite to finish");
 NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
+NVACCEL_CNT(nvaccel_surface_gpu_long,       gCntSurfLong,     "waits of more than 30 ms");
+NVACCEL_CNT(nvaccel_surface_gpu_long_again, gCntSurfAgain,    "of these, the surface was drawn again while the wait lasted");
+NVACCEL_CNT(nvaccel_surface_gpu_long_late,  gCntSurfLate,     "of these, the waiting thread ran again more than 20 ms after its time was up");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfWaitMaxUs, 0, "longest swap wait for a composite, us");
 static SInt64 gCntIopAsync, gCntIopAsyncRefused, gCntIopAsyncDrop;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_prio, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyPrio, 0, "priority of that helper thread, relative to the kernel's own (81); an ordinary program's is -50");
@@ -2010,6 +2022,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu);    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_on);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_marks); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_long); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_long_again); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_long_late);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_changed_only); sysctl_register_oid(&sysctl__debug_nvaccel_changed_pictures); sysctl_register_oid(&sysctl__debug_nvaccel_changed_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_changed_map_usec); sysctl_register_oid(&sysctl__debug_nvaccel_changed_cmp_usec);
