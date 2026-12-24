@@ -3149,6 +3149,15 @@ IOReturn NVRMUserClient::sBindFd(OSObject *target, void *reference, IOExternalMe
     if (nv_xnu_chat()) kprintf("NVRM-xnu: client %d bound to pid %d fd %d\n", me->fFd, me->fPid, me->fBound);
     return kIOReturnSuccess;
 }
+static void nvSurfCall(struct NVRMSurfShareEsc *ss, uint32_t cmd)
+{
+    static IOService *accel;
+    if (!accel) { OSDictionary *m = IOService::serviceMatching("NVAccel");
+                  if (m) { accel = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); } }
+    if (!accel) return;
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVACCEL_SS_FN);
+    if (sym) { accel->callPlatformFunction(sym, false, ss, (void *)current_task(), (void *)(uintptr_t)cmd, NULL); sym->release(); }
+}
 IOReturn NVRMUserClient::sEsc(OSObject *target, void *reference, IOExternalMethodArguments *args)
 {
     NVRMUserClient *me = OSDynamicCast(NVRMUserClient, target);
@@ -3184,15 +3193,6 @@ IOReturn NVRMUserClient::sEsc(OSObject *target, void *reference, IOExternalMetho
     }
     kern_os_free(buf);
     return r;
-}
-static void nvSurfCall(struct NVRMSurfShareEsc *ss, uint32_t cmd)
-{
-    static IOService *accel;
-    if (!accel) { OSDictionary *m = IOService::serviceMatching("NVAccel");
-                  if (m) { accel = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); } }
-    if (!accel) return;
-    const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVACCEL_SS_FN);
-    if (sym) { accel->callPlatformFunction(sym, false, ss, (void *)current_task(), (void *)(uintptr_t)cmd, NULL); sym->release(); }
 }
 IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
 {

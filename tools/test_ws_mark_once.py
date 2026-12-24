@@ -38,7 +38,6 @@ static int nvmtl_vk_surface_dirty(uint32_t sid, uint32_t plane) { calls++; retur
 @implementation Holds @end
 @interface CB : NSObject { @public NSMutableArray *_parts; } @end
 @implementation CB @end
-static NSUInteger nvmtl_vram_plane(const NVMTLTexture *r) { return r->_vramOn ? 0 : r->_plane; }   // the planes of a surface share one VRAM
 static void check(int ok, const char *name) { checks++; printf("%s %s\n", ok ? "ok  " : "FAIL", name); if (!ok) errors++; }
 static void run(CB *cb, Holds *holds) {
 ''' + loop + r'''
