@@ -56,6 +56,7 @@ int main(void)
     for (int k = 0; k < 64; k++) nvmtl_ic_expire(c, 1ull << 40, 1, 0, list, 4);
     nvmtl_ic_insert(c, 1, 64, 1, 0x77, &extra, sizeof extra, ev, &evid);
     ARM("a slot that became free is used again before a new one", c->top == 256 && c->s[0].id == 0x77);
+    ARM("a surface with an entry is known, one that expired or never had one is not", nvmtl_ic_knows(c, 1) && !nvmtl_ic_knows(c, 2) && !nvmtl_ic_knows(c, 5000));
     free(c);
     return fails ? 1 : 0;
 }

@@ -38,6 +38,13 @@ static inline int nvmtl_ic_acquire(nvmtl_ic *c, uint32_t sid, size_t need, uint6
     }
     return 0;
 }
+/* Is there any entry for this surface id? If not, acquire would find nothing whatever the cookie, and the caller can leave
+   out reading it, which is a call into the kernel. */
+static inline int nvmtl_ic_knows(const nvmtl_ic *c, uint32_t sid)
+{
+    for (int i = 0; i < c->top; i++) if (c->s[i].id && c->s[i].sid == sid) return 1;
+    return 0;
+}
 /* Adds a fresh import with one wrapper holding it. A full table gives up the idle entry unused for longest, which is
    copied to `evicted` (its id is returned through *evicted_id, non-zero) for the caller to destroy outside its lock.
    Returns 1 when the import is cached; 0 when every slot is in use, and the caller owns the import as before. */

@@ -1742,7 +1742,10 @@ static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
     const uint32_t sid = IOSurfaceGetID(surf);
     if (!nvmtl_ic_on() || need > nvmtl_ic_max_bytes()) return nvmtl_vk_surface_vram(sid, 0, need, out);
     nvmtl_ic_expire_now();
-    const uint64_t have = nvmtl_ic_cookie_read(surf);
+    os_unfair_lock_lock(&g_ic_lock);
+    const int known = nvmtl_ic_knows(&g_ic, sid);
+    os_unfair_lock_unlock(&g_ic_lock);
+    const uint64_t have = known ? nvmtl_ic_cookie_read(surf) : 0;
     os_unfair_lock_lock(&g_ic_lock);
     const int hit = have && nvmtl_ic_acquire(&g_ic, sid, need, have, out, sizeof *out);
     os_unfair_lock_unlock(&g_ic_lock);
