@@ -1571,6 +1571,18 @@ static void nvAccelIopHome(IOService *fb, unsigned head);
 static int gIopCopyAsync = 1;
 static int gIopCopyPrio = -4;           // see nvAccelCopyRun
 static int gIopCopyHz = 0;              // most frames a second copied to a virtual machine's screen, 0 = all of them
+// The same while a program captures the desktop, as a stream does: nobody needs the machine's own screen at full rate then,
+// and its copies (the whole picture over the bus and read by the CPU, under WindowServer's lock) took half of the stream's
+// pictures. A 1080p stream of a moving window on a P100 with 4 lanes: 37-47 new pictures a second, 63-82 with 20 copies.
+static int gIopCopyHzCapture = 10;
+static uint64_t gCaptureAt[8]; static SInt32 gCaptureN;   // when a capture last had a large surface brought up to date
+static void nvCaptureSeen(void) { gCaptureAt[(unsigned)OSIncrementAtomic(&gCaptureN) & 7u] = mach_absolute_time(); }
+static bool nvCaptureRunning(void)                        // eight of them in the last second
+{
+    uint64_t oldest = ~0ull, span; for (unsigned i = 0; i < 8; i++) if (gCaptureAt[i] < oldest) oldest = gCaptureAt[i];
+    nanoseconds_to_absolutetime(1000000000ull, &span);
+    return oldest && mach_absolute_time() - oldest < span;
+}
 static SInt64 gCntIopFrames, gCntCopyLate, gCntCopyRedrawn;
 static bool nvAccelCopyQueue(IOService *fb, unsigned head, IOSurface *s);
 static void nvAccelCopyDrain(unsigned head);
@@ -1942,6 +1954,7 @@ NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composi
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfWaitMaxUs, 0, "longest swap wait for a composite, us");
 static SInt64 gCntIopAsync, gCntIopAsyncRefused, gCntIopAsyncDrop;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_prio, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyPrio, 0, "priority of that helper thread, relative to the kernel's own (81); an ordinary program's is -50");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_hz_capture, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyHzCapture, 0, "the same limit while a program captures the desktop (0 = none)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_hz, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyHz, 0, "most frames a second copied to a virtual machine's screen (0 = all); the newest one always arrives");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_async, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyAsync, 0, "1 = a virtual machine's screen gets its copy from a helper thread, WindowServer does not wait for it; 0 = copied inside the swap");
 NVACCEL_CNT(nvaccel_iop_frames,       gCntIopFrames,   "frames WindowServer handed over, shown or not");
@@ -1990,7 +2003,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_refused);
     sysctl_register_oid(&sysctl__debug_nvaccel_crc_head);       sysctl_register_oid(&sysctl__debug_nvaccel_crc);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_hit);   sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_miss);
-    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_prio); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_hz); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_async); sysctl_register_oid(&sysctl__debug_nvaccel_iop_frames);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_prio); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_hz); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_hz_capture); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_async); sysctl_register_oid(&sysctl__debug_nvaccel_iop_frames);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_late); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_redrawn);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_flips);
     { extern struct sysctl_oid sysctl__debug_nvaccel_svdiag; sysctl_register_oid(&sysctl__debug_nvaccel_svdiag); }
@@ -2428,6 +2441,7 @@ static unsigned nvAccelSurfChanged(NVAccel *a, struct NVRMRmHandles *h, void *su
     const uint64_t t0 = mach_absolute_time();
     void *const vram = vm->fRmHandle; const unsigned long long cookie = vm->fAllocationCookie; const unsigned gen = res->fDirtyGen;
     unsigned long long len = md->getLength(), bytes = 0;
+    if (len >= kKeptMin) nvCaptureSeen();
     if (len > vm->fBytes) len = vm->fBytes;
     res->retain();
     nvFamUnlock(a);
@@ -3183,7 +3197,8 @@ static void nvAccelCopyRun(void *p0, wait_result_t)
         }
         // Each copy takes the whole picture over the bus and reads it all, for a screen nobody may be looking at while the
         // desktop is streamed. A newer frame replaces the waiting one; a drain takes it away and ends the wait.
-        const int hz = gIopCopyHz;
+        int hz = gIopCopyHz;
+        if (gIopCopyHzCapture > 0 && (hz <= 0 || hz > gIopCopyHzCapture) && nvCaptureRunning()) hz = gIopCopyHzCapture;
         if (hz > 0 && hz < 1000 && last) {
             uint64_t gap; nanoseconds_to_absolutetime(1000000000ull / (unsigned)hz, &gap);
             const AbsoluteTime due = last + gap;
