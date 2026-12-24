@@ -282,6 +282,19 @@ fn pointer_parameter_roots(function: &ir::LlFunction, value: &str) -> HashSet<us
     roots
 }
 
+/// Whether a device or constant pointer is read out of constant memory, as from an argument buffer.
+fn loads_pointer_from_constant_memory(parsed: &LlModule) -> bool {
+    parsed.functions.iter().any(|function| {
+        function.carrier_insts().any(|inst| {
+            matches!(inst.result_ty.as_ref(), Some(LlType::Ptr(1 | 2)))
+                && inst
+                    .load()
+                    .as_deref()
+                    .is_some_and(|load| matches!(load.ptr.ty, LlType::Ptr(2)))
+        })
+    })
+}
+
 pub(super) fn requires_device_address_model(parsed: &LlModule) -> bool {
     fn local_is(value: &LlValue, values: &HashSet<String>) -> bool {
         matches!(value, LlValue::Local(name) if values.contains(name))
@@ -793,8 +806,10 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_sidecar(
     let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(san_ll);
     let mut parsed = LlModule::parse_with_stage_meta(&san_ll, kern, entry_name)?;
     // As in the relooper tier below: without device addresses a uniform block reached through an argument buffer loads as a
-    // null constant, in a module that validates (MoltenVK's texture-and-uniform shaders: Minecraft's text and terrain).
-    let requires_device_addresses = requires_device_address_model(&parsed);
+    // null constant, in a module that validates (MoltenVK's texture-and-uniform shaders: Minecraft's text and terrain). Only for
+    // pointers that come out of memory: a buffer bound directly has no address here, and its raw cursor serves atomics too.
+    let requires_device_addresses =
+        loads_pointer_from_constant_memory(&parsed) && requires_device_address_model(&parsed);
     mark_all_device_buffers_raw(&mut parsed, false);
     let mut emitter = Emitter::new(parsed).with_known_plan_rejections(
         known_ordinary_plan_rejections,
@@ -803,11 +818,7 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_sidecar(
     if requires_device_addresses {
         emitter = emitter.with_bda_device_pointers();
     }
-    finalize_all_buffers_raw_emission(
-        emitter,
-        buffer_layouts,
-        &san_ll,
-    )
+    finalize_all_buffers_raw_emission(emitter, buffer_layouts, &san_ll)
 }
 
 pub fn emit_vulkan_spirv_all_buffers_raw_with_workgroup(san_ll: &str) -> Result<Vec<u8>, String> {
