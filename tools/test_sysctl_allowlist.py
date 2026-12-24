@@ -36,6 +36,8 @@ WRITABLE = {"nvrmfb_backlight_restore", "nvaccel_igpu", "nvaccel_iop", "nvaccelf
             "nvrmfb_agdc_on_screen",
             # The Pascal bridge's power limit: refused outside of the range that the card itself reports; root-only.
             "nvrml_power_limit",
+            # Clocks above the rated one, 0 or 1; root-only.
+            "nvrml_boost",
             # Lets the window server start (any other value is ignored), and clears the call counters; root-only.
             "nvrml_hold", "nvrml_calls"}
 # Read-only diagnostics that print physical addresses or memory: registered only with boot-arg nvrmdiag=1, root only.

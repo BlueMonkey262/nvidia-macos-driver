@@ -10,14 +10,18 @@
 //   vram, vramfree           MB
 //   gen, lanes, maxgen, maxlanes   the PCI Express link
 //   mwlim                    the power limit in force; only on a card that lets it be set (debug.nvrml_power_limit)
+//   boost                    1: clocks above the rated one are allowed (debug.nvrml_boost)
+//   ecc, eccnext             error correction of the memories: on now, and after the card starts again
+//   eccbad, eccfixed         errors since the card started, not correctable and corrected; only with ecc=1
 // Pure functions, so tools/test_nvrml_status.py runs them on the host.
 #pragma once
 #include <stdint.h>
 
 enum { NVRML_ST_LOAD, NVRML_ST_MEMLOAD, NVRML_ST_ENC, NVRML_ST_DEC, NVRML_ST_MW, NVRML_ST_MWMIN, NVRML_ST_MWDEF, NVRML_ST_MWMAX, NVRML_ST_GFX,
-       NVRML_ST_MEM, NVRML_ST_PSTATE, NVRML_ST_VRAM, NVRML_ST_VRAMFREE, NVRML_ST_GEN, NVRML_ST_LANES, NVRML_ST_MAXGEN, NVRML_ST_MAXLANES, NVRML_ST_MWLIM, NVRML_ST_COUNT };
+       NVRML_ST_MEM, NVRML_ST_PSTATE, NVRML_ST_VRAM, NVRML_ST_VRAMFREE, NVRML_ST_GEN, NVRML_ST_LANES, NVRML_ST_MAXGEN, NVRML_ST_MAXLANES, NVRML_ST_MWLIM, NVRML_ST_BOOST, NVRML_ST_ECC, NVRML_ST_ECCNEXT, NVRML_ST_ECCBAD, NVRML_ST_ECCFIXED, NVRML_ST_COUNT };
 static const char *const kNvrmlStatusKeys[NVRML_ST_COUNT] = { "load", "memload", "enc", "dec", "mw", "mwmin", "mwdef", "mwmax", "gfx",
-                                                             "mem", "pstate", "vram", "vramfree", "gen", "lanes", "maxgen", "maxlanes", "mwlim" };
+                                                             "mem", "pstate", "vram", "vramfree", "gen", "lanes", "maxgen", "maxlanes", "mwlim",
+                                                             "boost", "ecc", "eccnext", "eccbad", "eccfixed" };
 typedef struct { uint32_t have, v[NVRML_ST_COUNT]; } NvrmlStatus;
 
 static inline void nvrml_st_set(NvrmlStatus *s, int key, uint32_t v) { s->have |= 1u << key; s->v[key] = v; }

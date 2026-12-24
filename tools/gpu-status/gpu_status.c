@@ -12,6 +12,7 @@
  *   limits   power_min_w, power_default_w, power_max_w
  *   link     generation, lanes, max_generation, max_lanes (PCI Express)
  *   apps     [pid, name]: programs that have the card open
+ *   ecc      on, corrected, uncorrected: error correction of the memories, and the errors since the card started
  *   settings the switches that legacyrm_desktop.sh set changes, true or false
  * This one is for NVRMLegacy (Kepler to Pascal, sysctl debug.nvrml_status) with NVAccel.
  * build: clang -O2 -Wall -framework IOKit -framework CoreFoundation -o gpu-status gpu_status.c */
@@ -111,17 +112,18 @@ static void driver_version(char *b, size_t cap)
 }
 
 // The video codecs leave out what /usr/local/etc/nvencvt.conf names, whatever the value; they ignore a file that is not root's.
-static void settings(void)
+static void settings(const char *line)
 {
     static const char *const names[3][2] = { { "h264_encoder", "NVENCVT_NO_H264=" }, { "hevc_encoder", "NVENCVT_NO_HEVC=" }, { "video_decoder", "NVENCVT_NO_DEC=" } };
     bool off[3] = { false, false, false };
-    char line[256]; struct stat st;
+    char row[256]; struct stat st;
     FILE *f = fopen("/usr/local/etc/nvencvt.conf", "r");
     if (f && fstat(fileno(f), &st) == 0 && st.st_uid == 0 && !(st.st_mode & 022))
-        while (fgets(line, sizeof line, f)) for (int i = 0; i < 3; i++) if (!strncmp(line, names[i][1], strlen(names[i][1]))) off[i] = true;
+        while (fgets(row, sizeof row, f)) for (int i = 0; i < 3; i++) if (!strncmp(row, names[i][1], strlen(names[i][1]))) off[i] = true;
     if (f) fclose(f);
     key("settings"); first = true; putchar('{');
     for (int i = 0; i < 3; i++) { key(names[i][0]); fputs(off[i] ? "false" : "true", stdout); }
+    if (field(line, "boost") >= 0) { key("boost"); fputs(field(line, "boost") ? "true" : "false", stdout); }
     putchar('}'); first = false;
 }
 
@@ -170,7 +172,11 @@ static int report(void)
         key("link"); first = true; putchar('{'); number("generation", field(line, "gen")); number("lanes", field(line, "lanes"));
         number("max_generation", field(line, "maxgen")); number("max_lanes", field(line, "maxlanes")); putchar('}'); first = false;
     }
-    if (accel) { settings(); apps(accel); }
+    if (field(line, "ecc") >= 0) {
+        key("ecc"); first = true; putchar('{'); key("on"); fputs(field(line, "ecc") ? "true" : "false", stdout);
+        number("corrected", field(line, "eccfixed")); number("uncorrected", field(line, "eccbad")); putchar('}'); first = false;
+    }
+    if (accel) { settings(line); apps(accel); }
     puts("}");
     if (pci) IOObjectRelease(pci);
     if (accel) IOObjectRelease(accel);
