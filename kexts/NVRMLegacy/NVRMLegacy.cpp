@@ -273,6 +273,7 @@ public:
     NvU64 fGranted = 0, fBudget = 0;
     bool kernelSideLocked();
     NV_STATUS grInfo(NVXXXX_CTRL_XXX_INFO *list, NvU32 n);
+    bool decodes(NvU32 engine);
     Grant *grantLocked(const void *handle) const;
     bool sharedWith(NvU32 hSrcClient, NvU32 hSrcObject, NvU32 hClient);
     IOReturn vramAlloc(struct NVRMVramRequest *r);
@@ -987,6 +988,21 @@ NV_STATUS NVRMLegacy::grInfo(NVXXXX_CTRL_XXX_INFO *list, NvU32 n)
     return st;
 }
 
+// Is this one of the RM's engine numbers for a video decoder (its class list has a class ending in b0)?
+bool NVRMLegacy::decodes(NvU32 engine)
+{
+    IOLockLock(fKLock);
+    const bool up = kernelSideLocked();
+    const NvU32 c = fKClient;
+    IOLockUnlock(fKLock);
+    NvU32 cls[64] = {};
+    NV2080_CTRL_GPU_GET_ENGINE_CLASSLIST_PARAMS p = {};
+    p.engineType = engine; p.numClasses = 64; p.classList = NV_PTR_TO_NvP64(cls);
+    if (!up || NvRmControl(c, kKSubdevice, NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST, &p, sizeof p) != NV_OK) return false;
+    for (NvU32 i = 0; i < NV_MIN(p.numClasses, (NvU32)64); i++) if ((cls[i] & 0xff) == 0xb0) return true;
+    return false;
+}
+
 Grant *NVRMLegacy::grantLocked(const void *handle) const
 {
     for (Grant *g = fGrants; g; g = g->next) if (g == handle) return g;
@@ -1513,6 +1529,18 @@ NV_STATUS NVRMLegacyClient::control(NVOS54_PARAMETERS *p, void *kparams)
         ClkList k = { u->flags, u->n, NV_PTR_TO_NvP64(clk) };
         const NV_STATUS st = NvRmControl(p->hClient, p->hObject, p->cmd, &k, sizeof k);
         if (st == NV_OK && copyout(clk, list, bytes)) return NV_ERR_INVALID_ADDRESS;
+        return st;
+    }
+    case NV906F_CTRL_CMD_RESET_CHANNEL: {
+        // The way out for a video decoder that stopped in the middle of a picture. Without it the RM waits for the engine
+        // when the channel is freed, holding its lock, and the desktop stands still. Only for a decoder's own channel.
+        struct { NvU32 engine, subdevice; } r;   // this RM's block; the reason came later
+        if (p->paramsSize != sizeof r) return NV_ERR_INVALID_PARAM_STRUCT;
+        if (!fObjs.below(p->hClient, p->hObject, 0xb0)) return NV_ERR_INSUFFICIENT_PERMISSIONS;
+        memcpy(&r, kparams, sizeof r);
+        if (r.subdevice || !fOwner->decodes(r.engine)) return NV_ERR_INVALID_ARGUMENT;
+        const NV_STATUS st = NvRmControl(p->hClient, p->hObject, p->cmd, &r, sizeof r);
+        LOG("pid %d: decoder engine %u reset -> %#x", fPid, r.engine, st);
         return st;
     }
     case NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2: {

@@ -57,6 +57,10 @@ int main() {
     o.drop(9, 1); arm("freeing the device forgets all of it", o.count() == 0);
     bool full = false; for (uint32_t i = 1; i < 2000000; i++) { if (!o.room()) { full = true; break; } o.add(9, i, 9, 1); }
     arm("there is an upper limit", full && o.count() < (1u << 20));
+    { NvrmlObjs d; d.room(); d.add(7, 1, 7, 0x80); d.add(7, 2, 1, 0xc06f); d.add(7, 3, 2, 0xc1b0); d.add(7, 4, 1, 0xc06f); d.add(7, 5, 4, 0xc097);
+      arm("a decoder's channel is told from another channel and another client's",
+          d.below(7, 2, 0xb0) && !d.below(7, 4, 0xb0) && !d.below(8, 2, 0xb0) && !d.below(7, 1, 0xb0) && !d.below(7, 0, 0xb0));
+      d.drop(7, 3); arm("and no longer once the decoder is freed", !d.below(7, 2, 0xb0)); d.clear(); }
     o.clear(); printf("%d failed\n", fails); return fails != 0;
 }'''
 with tempfile.TemporaryDirectory() as d:
