@@ -1,0 +1,20 @@
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -1080,8 +1080,17 @@
+ disk_cache_enabled()
+ {
+    /* If running as a users other than the real user disable cache */
++#if DETECT_OS_APPLE
++   /* That check is about programs that gained rights.  macOS starts
++    * WindowServer as root and it gives its rights up (real user 0, effective
++    * user _windowserver), so it compiled every desktop shader again after each
++    * restart.  The cache folder is one the effective user could write to. */
++   if (!__normal_user() && getuid() != 0)
++      return false;
++#else
+    if (!__normal_user())
+       return false;
++#endif
+ 
+    /* At user request, disable shader cache entirely.
+     * Disk cache is not enabled by default for android, for most
