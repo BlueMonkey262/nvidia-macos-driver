@@ -287,7 +287,7 @@ public:
     // a program may still hold a duplicate of a freed block. Under fKLock.
     Grant *fReady = nullptr, *fDead = nullptr;
     struct nvrml_stock fStock = {};
-    uint64_t fAsked = 0;               // when a block was last asked for or given back, in ms
+    uint64_t fAsked = 0;               // when a block was last asked for, in ms
     unsigned fTaken = 0, fMissed = 0, fMade = 0, fDeadCount = 0;
     enum { kDeadMost = 64 };           // more than this are freed without waiting for a quiet moment
     bool fKeeper = false, fKeeperStop = false;
@@ -1140,21 +1140,24 @@ unsigned NVRMLegacy::stock(char *b, unsigned cap)
 // One piece of the thread's work, with fKLock dropped while the RM is busy. False when there is nothing to do.
 bool NVRMLegacy::keepOnceLocked(uint64_t now)
 {
-    Grant *g = fDead;
+    // What is missing comes before what is to be freed, unless that piles up.
+    NvU64 len = fDeadCount > kDeadMost ? 0 : nvrml_stock_make(&fStock);
+    if (len && nvrml_vram_admit(len, fGranted, fBudget / 2) != len) len = 0;
+    Grant *g = len ? nullptr : fDead;
     if (g) { fDead = g->next; fDeadCount--; }
+    else if (len) {}
     else if (const NvU64 old = nvrml_stock_drop(&fStock, now, 300000)) {
         for (Grant **p = &fReady; *p; p = &(*p)->next) if ((*p)->len == old) { g = *p; *p = g->next; break; }
     }
     if (g) {
-        const NvU64 len = g->len;
+        const NvU64 freed = g->len;
         IOLockUnlock(fKLock);
         grantUnmake(g);
         IOLockLock(fKLock);
-        fGranted -= len;
+        fGranted -= freed;
         return true;
     }
-    const NvU64 len = nvrml_stock_make(&fStock);
-    if (!len || nvrml_vram_admit(len, fGranted, fBudget / 2) != len) return false;
+    if (!len) return false;
     fGranted += len;
     IOLockUnlock(fKLock);
     NV_STATUS st = NV_OK;
@@ -1168,15 +1171,15 @@ bool NVRMLegacy::keepOnceLocked(uint64_t now)
     return true;
 }
 
-// Works only after 10 ms without a request: the RM does one thing at a time, and a program that waits goes first.
+// Works only after 3 ms without a request: the RM does one thing at a time, and a program that waits goes first.
 void NVRMLegacy::keeperThread(void *self, wait_result_t)
 {
     NVRMLegacy *me = (NVRMLegacy *)self;
     IOLockLock(me->fKLock);
     while (!me->fKeeperStop) {
         const uint64_t now = nowMs();
-        unsigned nap = 10;
-        if (now >= me->fAsked + 10 || me->fDeadCount > kDeadMost) {
+        unsigned nap = 2;
+        if (now >= me->fAsked + 3 || me->fDeadCount > kDeadMost) {
             nvrml_stock_quiet(&me->fStock);
             if (me->keepOnceLocked(now)) continue;
             nap = 60000;
@@ -1205,8 +1208,8 @@ IOReturn NVRMLegacy::vramAlloc(struct NVRMVramRequest *r)
         why = "the BAR1 budget is spent";
         NvU64 len = nvrml_vram_admit(r->size, 0, fBudget);
         if (len && fKeeper && nvrml_stock_len(len) <= fStock.most) len = nvrml_stock_len(len);
-        if (len && fKeeper && nvrml_stock_take(&fStock, len, fAsked)) {
-            for (Grant **p = &fReady; *p; p = &(*p)->next) if ((*p)->len == len) { g = *p; *p = g->next; fTaken++; break; }
+        if (const NvU64 ready = len && fKeeper ? nvrml_stock_take(&fStock, len, fAsked) : 0) {
+            for (Grant **p = &fReady; *p; p = &(*p)->next) if ((*p)->len == ready) { g = *p; *p = g->next; fTaken++; break; }
         }
         // What waits to be freed or used counts as granted, so it goes first when the rest does not fit.
         if (!g) fMissed++;
@@ -1247,7 +1250,6 @@ IOReturn NVRMLegacy::vramFree(struct NVRMVramRequest *r)
         for (Grant **p = &fGrants; *p; p = &(*p)->next) if (*p == g) { *p = g->next; break; }
         while (g->busy) IOLockSleep(fKLock, &g->busy, THREAD_UNINT);
         if (fKeeper) {
-            fAsked = nowMs();
             g->next = fDead; fDead = g; fDeadCount++;
             IOLockWakeup(fKLock, &fKeeper, false);
         } else { fGranted -= g->len; grantUnmake(g); }

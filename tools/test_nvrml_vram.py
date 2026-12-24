@@ -58,8 +58,14 @@ int main(void) {
     assert(!nvrml_stock_make(&k) && !nvrml_stock_drop(&k, 9, 1000));     /* ... and are not made again: it settles */
     while (nvrml_stock_drop(&k, 9000, 1000));
     assert(!k.bytes && !nvrml_stock_make(&k));
-    for (int i = 0; i < 40; i++) assert(!nvrml_stock_take(&k, (uint64_t)(i + 1) << 16, 9001 + i));
-    assert(nvrml_stock_make(&k) == 40ull << 16);                         /* new kinds push out the oldest */
+    for (int i = 0; i < 90; i++) assert(!nvrml_stock_take(&k, (uint64_t)(i + 1) << 16, 9001 + i));
+    assert(nvrml_stock_make(&k) == 90ull << 16);                         /* new kinds push out the oldest */
+    struct nvrml_stock z = { .most = 64 * M };                           /* a size that changes with every picture */
+    assert(!nvrml_stock_take(&z, 6 * M, 1) && nvrml_stock_made(&z, 6 * M));
+    assert(!nvrml_stock_take(&z, 7 * M, 2) && !nvrml_stock_take(&z, 3 * M, 2) && z.bytes == 6 * M);  /* larger, or half: no */
+    assert(nvrml_stock_take(&z, 4 * M, 3) == 6 * M && !z.bytes);         /* half as much again will do */
+    assert(nvrml_stock_make(&z) == 4 * M); nvrml_stock_made(&z, 4 * M);
+    assert(nvrml_stock_make(&z) != 6 * M && nvrml_stock_take(&z, 4 * M, 4) == 4 * M);   /* the one lent is not made again */
     return 0;
 }
 '''
