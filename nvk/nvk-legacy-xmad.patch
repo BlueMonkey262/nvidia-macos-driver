@@ -1,0 +1,271 @@
+--- a/src/nouveau/compiler/nak/builder.rs
++++ b/src/nouveau/compiler/nak/builder.rs
+@@ -458,11 +458,56 @@
+             cmp_type: tp,
+             srcs: [x, y],
+             min: min,
++        });
++        dst
++    }
++
++    fn xmad(
++        &mut self,
++        srcs: [Src; 3],
++        high: [bool; 2],
++        mode: XMadMode,
++    ) -> SSAValue {
++        let dst = self.alloc_ssa(RegFile::GPR);
++        self.push_op(OpXMad {
++            dst: dst.into(),
++            srcs,
++            high,
++            mode,
+         });
+         dst
+     }
+ 
++    /// x * y where y < 0x10000
++    fn imul_u16(&mut self, x: Src, y: Src) -> SSAValue {
++        debug_assert!(self.sm() >= 50 && self.sm() < 70);
++        let lo = self.xmad(
++            [x.clone(), y.clone(), 0.into()],
++            [false, false],
++            XMadMode::Plain,
++        );
++        self.xmad([x, y, lo.into()], [true, false], XMadMode::Psl)
++    }
++
+     fn imul(&mut self, x: Src, y: Src) -> SSAValue {
++        if self.sm() >= 50 && self.sm() < 70 {
++            // imul runs in a slow unit here, the three xmads do not
++            let lo = self.xmad(
++                [x.clone(), y.clone(), 0.into()],
++                [false, false],
++                XMadMode::Plain,
++            );
++            let mid = self.xmad(
++                [x.clone(), y, 0.into()],
++                [false, true],
++                XMadMode::Mrg,
++            );
++            return self.xmad(
++                [x, mid.into(), lo.into()],
++                [true, true],
++                XMadMode::PslCbcc,
++            );
++        }
+         let dst = self.alloc_ssa(RegFile::GPR);
+         if self.sm() >= 70 {
+             self.push_op(OpIMad {
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -1566,7 +1566,19 @@
+             }
+             nir_op_imul => {
+                 assert!(alu.def.bit_size() == 32);
+-                b.imul(srcs(0), srcs(1)).into()
++                let is_u16 = |i: u8| {
++                    let src = alu.get_src(i.into());
++                    src.src
++                        .comp_as_uint(src.swizzle[0])
++                        .is_some_and(|u| u <= 0xffff)
++                };
++                if b.sm() >= 50 && b.sm() < 70 && is_u16(1) {
++                    b.imul_u16(srcs(0), srcs(1)).into()
++                } else if b.sm() >= 50 && b.sm() < 70 && is_u16(0) {
++                    b.imul_u16(srcs(1), srcs(0)).into()
++                } else {
++                    b.imul(srcs(0), srcs(1)).into()
++                }
+             }
+             nir_op_imul_2x32_64 | nir_op_umul_2x32_64 => {
+                 let signed = alu.op == nir_op_imul_2x32_64;
+--- a/src/nouveau/compiler/nak/ir.rs
++++ b/src/nouveau/compiler/nak/ir.rs
+@@ -4022,7 +4022,60 @@
+     }
+ }
+ impl_display_for_op!(OpIMad);
++
++#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
++pub enum XMadMode {
++    /// (x * y) + z
++    Plain,
++    /// ((x * y) << 16) + z
++    Psl,
++    /// (((x * y) + z) & 0xffff) | (srcs[1] << 16)
++    Mrg,
++    /// ((x * y) << 16) + (srcs[1] << 16) + z
++    PslCbcc,
++}
++
++/// 16x16-bit multiply-add with a fixed latency, where x and y are the low or
++/// the high half of the first two sources.  Only on SM50.
++#[repr(C)]
++#[derive(SrcsAsSlice, DstsAsSlice)]
++pub struct OpXMad {
++    #[dst_type(GPR)]
++    pub dst: Dst,
+ 
++    #[src_type(ALU)]
++    pub srcs: [Src; 3],
++
++    pub high: [bool; 2],
++    pub mode: XMadMode,
++}
++
++impl DisplayOp for OpXMad {
++    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(
++            f,
++            "xmad{}",
++            match self.mode {
++                XMadMode::Plain => "",
++                XMadMode::Psl => ".psl",
++                XMadMode::Mrg => ".mrg",
++                XMadMode::PslCbcc => ".psl.cbcc",
++            }
++        )?;
++        let half = |h| if h { ".h1" } else { ".h0" };
++        write!(
++            f,
++            " {}{} {}{} {}",
++            self.srcs[0],
++            half(self.high[0]),
++            self.srcs[1],
++            half(self.high[1]),
++            self.srcs[2]
++        )
++    }
++}
++impl_display_for_op!(OpXMad);
++
+ /// Only used on SM50
+ #[repr(C)]
+ #[derive(SrcsAsSlice, DstsAsSlice)]
+@@ -8159,6 +8212,7 @@
+     IMad(Box<OpIMad>),
+     IMad64(Box<OpIMad64>),
+     IMul(Box<OpIMul>),
++    XMad(Box<OpXMad>),
+     IMnMx(Box<OpIMnMx>),
+     ISetP(Box<OpISetP>),
+     Lea(Box<OpLea>),
+@@ -8325,6 +8379,7 @@
+             // Integer ALU
+             Op::BRev(_) | Op::Flo(_) | Op::PopC(_) => false,
+             Op::IMad(_) | Op::IMul(_) => sm >= 70,
++            Op::XMad(_) => true,
+             Op::BMsk(_)
+             | Op::IAbs(_)
+             | Op::IAdd2(_)
+@@ -8508,6 +8563,7 @@
+             | Op::PopC(_)
+             | Op::IMad(_)
+             | Op::IMul(_)
++            | Op::XMad(_)
+             | Op::BMsk(_)
+             | Op::IAbs(_)
+             | Op::IAdd2(_)
+@@ -9082,6 +9138,7 @@
+             | Op::IMad(_)
+             | Op::IMad64(_)
+             | Op::IMul(_)
++            | Op::XMad(_)
+             | Op::IMnMx(_)
+             | Op::ISetP(_)
+             | Op::Lea(_)
+--- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs
++++ b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+@@ -118,6 +118,7 @@
+         | Op::PopC(_)
+         | Op::IMad(_)
+         | Op::IMul(_)
++        | Op::XMad(_)
+         | Op::BMsk(_)
+         | Op::IAbs(_)
+         | Op::IAdd2(_)
+--- a/src/nouveau/compiler/nak/sm50.rs
++++ b/src/nouveau/compiler/nak/sm50.rs
+@@ -1447,6 +1447,73 @@
+ 
+         e.set_dst(&self.dst);
+         e.set_reg_src(8..16, &self.srcs[0]);
++    }
++}
++
++impl SM50Op for OpXMad {
++    fn legalize(&mut self, b: &mut LegalizeBuilder) {
++        use RegFile::GPR;
++        let [src0, src1, src2] = &mut self.srcs;
++        match self.mode {
++            XMadMode::Plain | XMadMode::Psl => {
++                if swap_srcs_if_not_reg(src0, src1, GPR) {
++                    self.high.swap(0, 1);
++                }
++                // There is no half select for an immediate
++                if self.high[1] {
++                    b.copy_alu_src_if_imm(src1, GPR, SrcType::ALU);
++                }
++            }
++            // These use all of src1
++            XMadMode::Mrg | XMadMode::PslCbcc => {
++                b.copy_alu_src_if_not_reg(src1, GPR, SrcType::ALU);
++            }
++        }
++        b.copy_alu_src_if_not_reg(src0, GPR, SrcType::ALU);
++        b.copy_alu_src_if_not_reg(src2, GPR, SrcType::ALU);
++    }
++
++    fn encode(&self, e: &mut SM50Encoder<'_>) {
++        for src in &self.srcs {
++            assert!(src.is_unmodified());
++        }
++        let (psl, mrg, cmode) = match self.mode {
++            XMadMode::Plain => (false, false, 0_u8),
++            XMadMode::Psl => (true, false, 0_u8),
++            XMadMode::Mrg => (false, true, 0_u8),
++            XMadMode::PslCbcc => (true, false, 4_u8),
++        };
++
++        match &self.srcs[1].src_ref {
++            SrcRef::Zero | SrcRef::Reg(_) => {
++                e.set_opcode(0x5b00);
++                e.set_reg_src_ref(20..28, &self.srcs[1].src_ref);
++                e.set_bit(35, self.high[1]);
++                e.set_bit(36, psl);
++                e.set_bit(37, mrg);
++                e.set_field(50..53, cmode);
++            }
++            SrcRef::Imm32(imm32) => {
++                assert!(!self.high[1] && !mrg && cmode == 0);
++                e.set_opcode(0x3600);
++                // Only the low half takes part in the multiply
++                e.set_field(20..36, *imm32 & 0xffff);
++                e.set_bit(36, psl);
++            }
++            SrcRef::CBuf(cb) => {
++                assert!(!mrg && cmode == 0);
++                e.set_opcode(0x4e00);
++                e.set_src_cb(20..39, cb);
++                e.set_bit(52, self.high[1]);
++                e.set_bit(55, psl);
++            }
++            src => panic!("Invalid xmad src1: {src}"),
++        }
++
++        e.set_dst(&self.dst);
++        e.set_reg_src_ref(8..16, &self.srcs[0].src_ref);
++        e.set_reg_src_ref(39..47, &self.srcs[2].src_ref);
++        e.set_bit(53, self.high[0]);
+     }
+ }
+ 
+@@ -3327,6 +3394,7 @@
+             Op::I2I($x) => $y,
+             Op::IMad($x) => $y,
+             Op::IMul($x) => $y,
++            Op::XMad($x) => $y,
+             Op::IMnMx($x) => $y,
+             Op::ISetP($x) => $y,
+             Op::Tex($x) => $y,
