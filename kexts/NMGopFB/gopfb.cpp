@@ -28,6 +28,7 @@
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IODeviceMemory.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread_call.h>
@@ -138,6 +139,14 @@ class NMGopFB : public IOFramebuffer {
     void findModes(IOPCIDevice *pci);
     bool setMode(unsigned mode);
     void publishTiming();
+    // A virtual machine's firmware always starts small. macOS then opened the desktop in that size and went to the one the user had chosen
+    // about 17 seconds later, with every program already there; on a busy start some never noticed and stayed laid out for the
+    // small screen. So the last mode is kept in the NVRAM and named as the default, which macOS takes before any program starts.
+    unsigned fDefault = 1;
+    thread_call_t fKeepCall = nullptr;
+    void recallMode();
+    void startInLastMode();
+    static void keepFire(thread_call_param_t p0, thread_call_param_t);
 
 public:
     IOService *probe(IOService *provider, SInt32 *score) override;
@@ -154,7 +163,7 @@ public:
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi) override;
     IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { *mode = (IODisplayModeID)fMode; *depth = 0; return kIOReturnSuccess; }
-    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { *mode = 1; *depth = 0; return kIOReturnSuccess; }
+    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { *mode = (IODisplayModeID)fDefault; *depth = 0; return kIOReturnSuccess; }
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
         if (mode < 1 || (unsigned)mode > fModeCount || !info) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
@@ -218,7 +227,7 @@ public:
         }
     }
     IOReturn connectFlags(IOIndex, IODisplayModeID mode, IOOptionBits *flags) override {
-        if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
+        if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | ((unsigned)mode == fDefault ? kDisplayModeDefaultFlag : 0);
         return kIOReturnSuccess;
     }
     IODeviceMemory *getVRAMRange() override { return fVram ? IODeviceMemory::withRange(fPhys, (IOPhysicalLength)fVram) : getApertureRange(kIOFBSystemAperture); }
@@ -316,6 +325,59 @@ void NMGopFB::findModes(IOPCIDevice *pci)
     }
     fModeCount = nmgop_vm_modes(fWidth, fHeight, fVram, startHz(), fModes);
     GFBLOG("%u display modes in %llu MB", fModeCount, (unsigned long long)(fVram >> 20));
+    recallMode();
+}
+
+#define NMGOP_KEPT "nmgop-mode"        // in the NVRAM: struct nmgop_mode
+
+void NMGopFB::recallMode()
+{
+    if (fModeCount > 1) fKeepCall = thread_call_allocate(keepFire, this);
+    IORegistryEntry *nvram = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!nvram) return;
+    if (OSObject *o = nvram->copyProperty(NMGOP_KEPT)) {
+        OSData *d = OSDynamicCast(OSData, o); nmgop_mode was = {};
+        if (d && d->getLength() == sizeof was) { memcpy(&was, d->getBytesNoCopy(), sizeof was); fDefault = nmgop_find_mode(fModes, fModeCount, was); }
+        GFBLOG("last mode %ux%u at %u Hz: the default is mode %u", was.w, was.h, was.hz, fDefault);
+        o->release();
+    }
+    nvram->release();
+}
+
+// macOS opens the desktop in the mode that it finds and goes to the user's own seconds later, when the first programs have already
+// laid out their windows (and ignores the default flag). So the screen gets the last mode before macOS sees it. The kernel draws the
+// start-up progress into the same memory and has to know the new line length.
+void NMGopFB::startInLastMode()
+{
+    if (fDefault == fMode) return;
+    IOPlatformExpert *pe = IOService::getPlatform();
+    PE_Video v {};
+    if (pe->getConsoleInfo(&v) != kIOReturnSuccess) return;
+    pe->setConsoleInfo(nullptr, kPEDisableScreen);
+    setMode(fDefault);                                       // refused: the old mode is back and the values below are the old ones
+    v.v_baseAddr = (unsigned long)fPhys | 1;                 // bit 0: a physical address; without it the kernel writes to it as it is
+    v.v_width = fWidth; v.v_height = fHeight; v.v_rowBytes = fRowBytes; v.v_offset = 0; v.v_length = 0;
+    pe->setConsoleInfo(&v, kPEEnableScreen);
+}
+
+// Half a minute after the last change, outside of IOFramebuffer's lock: a mode that is only tried is not kept.
+void NMGopFB::keepFire(thread_call_param_t p0, thread_call_param_t)
+{
+    NMGopFB *me = (NMGopFB *)p0;
+    const unsigned mode = me->fMode;
+    if (me->fStopping || mode < 1 || mode > me->fModeCount) return;
+    const nmgop_mode m = me->fModes[mode - 1];
+    IORegistryEntry *nvram = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!nvram) return;
+    OSObject *o = nvram->copyProperty(NMGOP_KEPT); OSData *was = OSDynamicCast(OSData, o);
+    if (!was || !was->isEqualTo(&m, sizeof m)) {
+        OSData *d = OSData::withBytes(&m, sizeof m);
+        const bool kept = d && nvram->setProperty(NMGOP_KEPT, d);
+        GFBLOG("mode %ux%u at %u Hz %s for the next start", m.w, m.h, m.hz, kept ? "kept" : "could NOT be kept");
+        if (d) d->release();
+    }
+    if (o) o->release();
+    nvram->release();
 }
 
 // IOFramebuffer calls this with its lock held. NVAccel asks for the size again with every frame it copies.
@@ -336,6 +398,7 @@ bool NMGopFB::setMode(unsigned mode)
     fMode = mode; fWidth = m.w; fHeight = m.h; fRowBytes = m.w * 4u;
     publishTiming();
     GFBLOG("mode %u: %ux%u at %u Hz", mode, fWidth, fHeight, fHz);
+    if (fKeepCall && !fStopping) { uint64_t d; clock_interval_to_deadline(30, kSecondScale, &d); thread_call_enter_delayed(fKeepCall, d); }
     return true;
 }
 
@@ -364,6 +427,7 @@ bool NMGopFB::start(IOService *provider)
         setProperty("IOFBDependentIndex", 0ull, 32);
         publishTiming();
         pointerInit();
+        startInLastMode();
     } else {
         setProperty("IOFBDependentID", 0x4E56524D00000001ull, 64);
         setProperty("IOFBDependentIndex", 4ull, 32);
@@ -409,6 +473,7 @@ void NMGopFB::stop(IOService *provider)
 {
     fStopping = true;
     if (fCardCall) { thread_call_cancel(fCardCall); while (!thread_call_free(fCardCall)) { thread_call_cancel(fCardCall); IOSleep(5); } fCardCall = nullptr; }
+    if (fKeepCall) { thread_call_cancel(fKeepCall); while (!thread_call_free(fKeepCall)) { thread_call_cancel(fKeepCall); IOSleep(5); } fKeepCall = nullptr; }
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
     IOFramebuffer::stop(provider);
     pointerFree();
@@ -495,7 +560,7 @@ IOReturn NMGopFB::getInformationForDisplayMode(IODisplayModeID mode, IODisplayMo
     if (mode < 1 || (unsigned)mode > fModeCount || !info) return kIOReturnBadArgument;
     bzero(info, sizeof(*info));
     info->maxDepthIndex = 0; info->nominalWidth = fModes[mode - 1].w; info->nominalHeight = fModes[mode - 1].h;
-    info->refreshRate = (fTiming[0] ? fModes[mode - 1].hz : 60u) << 16; info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
+    info->refreshRate = (fTiming[0] ? fModes[mode - 1].hz : 60u) << 16; info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | ((unsigned)mode == fDefault ? kDisplayModeDefaultFlag : 0);
     return kIOReturnSuccess;
 }
 

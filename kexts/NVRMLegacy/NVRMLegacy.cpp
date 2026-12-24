@@ -242,6 +242,10 @@ public:
     bool statusOpenLocked();
     void statusReadLocked();
     unsigned status(char *b, unsigned cap);
+    int powerLimit(NvU32 want, NvU32 *is);
+    int powerLimitLocked(NvU32 want, NvU32 *is);
+    bool powerRangeLocked(NvU32 *lo, NvU32 *def, NvU32 *hi);
+    int fPolicy = -2;                                        // the board's power policy; -2: not looked for yet
     void sysctlsGone();
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                            IOUserClient **handler) override;
@@ -555,6 +559,8 @@ void NVRMLegacy::statusReadLocked()
     if (NvRmControl(c, kStSubdevice, 0x20802630 /* PMGR power limit range */, &q, 0x284) == NV_OK && q.l.on && q.l.hi && q.l.hi != ~0u) {
         nvrml_st_set(&s, NVRML_ST_MWMIN, q.l.lo); nvrml_st_set(&s, NVRML_ST_MWDEF, q.l.def); nvrml_st_set(&s, NVRML_ST_MWMAX, q.l.hi);
     }
+    NvU32 limit = 0;
+    if (powerLimitLocked(0, &limit) == 0 && limit) nvrml_st_set(&s, NVRML_ST_MWLIM, limit);
     for (int i = 0; i < 2; i++) {                            // 0x1000: twice the shader clock; 0x10: memory; kHz
         struct { NvU32 flags, domain, actual, target, source; } k = { 0, i ? 0x10u : 0x1000u, 0, 0, 0 };
         struct { NvU32 flags, n; NvP64 list; } g = { 0, 1, NV_PTR_TO_NvP64(&k) };
@@ -589,6 +595,64 @@ unsigned NVRMLegacy::status(char *b, unsigned cap)
     return n;
 }
 
+// The 387 RM's power policies: the limits in mW that its power control holds the card to (0x2080261a reads them, 0x2080261b sets
+// them). None of this is in the headers. The board's own is known by its value: at the start it is the default of the board.
+struct PolicyControls {
+    NvU32 mask; struct { NvU32 type, limit, extra; } p[32];
+    NvU32 others[(0x33c - 0x184) / 4];
+};
+static_assert(sizeof(PolicyControls) == 0x33c, "power policies");
+enum { kPolicyUnknown = -2, kPolicyNone = -1 };
+
+bool NVRMLegacy::powerRangeLocked(NvU32 *lo, NvU32 *def, NvU32 *hi)
+{
+    union { NvU32 w[0x284 / 4]; struct { NvU32 on, now, lo, def, hi; } l; } q;
+    bzero(&q, sizeof q);
+    if (!statusOpenLocked() || NvRmControl(fStClient, kStSubdevice, 0x20802630, &q, sizeof q) != NV_OK || !q.l.on) return false;
+    *lo = q.l.lo; *def = q.l.def; *hi = q.l.hi;
+    return q.l.lo && q.l.lo <= q.l.def && q.l.def <= q.l.hi;
+}
+
+// Reads the board's limit; with `want` it is set first. 0 = this card has none that can be set.
+int NVRMLegacy::powerLimitLocked(NvU32 want, NvU32 *is)
+{
+    *is = 0;
+    PolicyControls *c = (PolicyControls *)IOMalloc(sizeof *c);
+    if (!c) return ENOMEM;
+    int rc = ENOTSUP;
+    NvU32 lo = 0, def = 0, hi = 0;
+    if (powerRangeLocked(&lo, &def, &hi)) {
+        auto get = [&](int i) { bzero(c, sizeof *c); c->mask = 1u << i; return NvRmControl(fStClient, kStSubdevice, 0x2080261a, c, sizeof *c) == NV_OK; };
+        if (fPolicy == kPolicyUnknown) {
+            fPolicy = kPolicyNone;
+            unsigned found = 0;
+            for (int i = 0; i < 32; i++) if (get(i) && c->p[i].limit == def) { fPolicy = i; found++; }
+            if (found != 1) { LOG("%u power policies have the board's default of %u mW: the limit cannot be set", found, def); fPolicy = kPolicyNone; }
+        }
+        if (fPolicy >= 0 && get(fPolicy)) {
+            rc = 0;
+            if (want && (want < lo || want > hi)) rc = EINVAL;
+            else if (want && want != c->p[fPolicy].limit) {
+                c->p[fPolicy].limit = want;
+                const NV_STATUS st = NvRmControl(fStClient, kStSubdevice, 0x2080261b, c, sizeof *c);
+                LOG("power limit %u mW: 0x%x", want, st);
+                if (st != NV_OK || !get(fPolicy) || c->p[fPolicy].limit != want) rc = EIO;
+            }
+            if (get(fPolicy)) *is = c->p[fPolicy].limit;
+        }
+    }
+    IOFree(c, sizeof *c);
+    return rc;
+}
+
+int NVRMLegacy::powerLimit(NvU32 want, NvU32 *is)
+{
+    IOLockLock(fStLock);
+    const int rc = powerLimitLocked(want, is);
+    IOLockUnlock(fStLock);
+    return rc;
+}
+
 static NVRMLegacy *gStatusOf;                                // set before the sysctl is registered, cleared after it is gone
 static int statusSysctl SYSCTL_HANDLER_ARGS
 {
@@ -609,12 +673,25 @@ static int stockSysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug, OID_AUTO, nvrml_stock, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, stockSysctl, "A",
             "video memory kept ready for new surfaces");
 
+// In mW, as in debug.nvrml_status (mwmin, mwdef, mwmax). Only root can set it; the card forgets it when it starts again.
+static int powerSysctl SYSCTL_HANDLER_ARGS
+{
+    if (!gStatusOf) return ENXIO;
+    NvU32 is = 0;
+    int rc = gStatusOf->powerLimit(0, &is), v = (int)is;
+    if (rc) return rc;
+    rc = sysctl_handle_int(oidp, &v, 0, req);
+    if (rc || !req->newptr) return rc;
+    return v > 0 ? gStatusOf->powerLimit((NvU32)v, &is) : EINVAL;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrml_power_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, powerSysctl, "I", "power limit of the card in mW");
+
 void NVRMLegacy::sysctlsGone()
 {
     if (!fSysctl) return;
     sysctl_unregister_oid(&sysctl__debug_nvrml_hold);
     sysctl_unregister_oid(&sysctl__debug_nvrml_calls);
-    if (gStatusOf == this) { sysctl_unregister_oid(&sysctl__debug_nvrml_status); sysctl_unregister_oid(&sysctl__debug_nvrml_stock); gStatusOf = nullptr; }
+    if (gStatusOf == this) { sysctl_unregister_oid(&sysctl__debug_nvrml_status); sysctl_unregister_oid(&sysctl__debug_nvrml_stock); sysctl_unregister_oid(&sysctl__debug_nvrml_power_limit); gStatusOf = nullptr; }
     fSysctl = false;
 }
 
@@ -648,7 +725,7 @@ bool NVRMLegacy::start(IOService *provider)
     PE_parse_boot_argn("nvrmlearly", &early, sizeof early);
     sysctl_register_oid(&sysctl__debug_nvrml_hold);
     sysctl_register_oid(&sysctl__debug_nvrml_calls);
-    if (!gStatusOf) { gStatusOf = this; sysctl_register_oid(&sysctl__debug_nvrml_status); sysctl_register_oid(&sysctl__debug_nvrml_stock); }
+    if (!gStatusOf) { gStatusOf = this; sysctl_register_oid(&sysctl__debug_nvrml_status); sysctl_register_oid(&sysctl__debug_nvrml_stock); sysctl_register_oid(&sysctl__debug_nvrml_power_limit); }
     fSysctl = true;
     if (hybrid && accel && early && OSCompareAndSwap(0, 1, &gHold)) { fHolding = true; getResourceService()->adjustBusy(1); }
     thread_t t;
