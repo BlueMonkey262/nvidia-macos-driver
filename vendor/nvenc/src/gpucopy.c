@@ -16,12 +16,13 @@ enum { SUB = 4 };   // the subchannel copy objects live on
 
 static double now_ms(void) { struct timespec t; NV_CLOCK_GETTIME(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 
-bool gpu_wait32(volatile NvU32 *p, NvU32 want)
+bool gpu_wait32(volatile NvU32 *p, NvU32 want) { return gpu_wait32_for(p, want, 1000); }
+bool gpu_wait32_for(volatile NvU32 *p, NvU32 want, double ms)
 {
     const double t0 = now_ms();
     while (*p != want) {
         const double t = now_ms() - t0;
-        if (t > 1000) return false;
+        if (t > ms) return false;
         if (t > 0.05) usleep(100);
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);

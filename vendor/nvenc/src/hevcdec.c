@@ -1,6 +1,7 @@
 // hevcdec.c: see hevcdec.h. Section numbers refer to ITU-T H.265.
 #include "hevcdec.h"
 #include "nv_floor.h"
+#include "nvdec_run.h"
 #include "blocklinear.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -352,7 +353,7 @@ static int decode_pending(HevcDec *d)
     chan_rewind(c);
     chan_mthd(c, 0, NVC9B0_SET_APPLICATION_ID, 1, (NvU32)NVC9B0_SET_APPLICATION_ID_ID_HEVC);
     chan_mthd(c, 0, NVC9B0_SET_CONTROL_PARAMS, 1, DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, NVDEC_CODEC_HEVC) |
-              DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _GPTIMER_ON, 1));
+              DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _GPTIMER_ON, !d->vid));   // Pascal: 69 ms, waiting for other programs' pictures included
     chan_mthd(c, 0, NVC9B0_SET_DRV_PIC_SETUP_OFFSET, 1, hi(d->setup.gpu));
     chan_mthd(c, 0, NVC9B0_SET_IN_BUF_BASE_OFFSET, 1, hi(d->bs.gpu));
     chan_mthd(c, 0, NVC9B0_SET_PICTURE_INDEX, 1, (NvU32)surf);
@@ -371,17 +372,20 @@ static int decode_pending(HevcDec *d)
         chan_mthd(c, 0, NVC9B0_SET_PICTURE_CHROMA_OFFSET0 + 4 * (NvU32)i, 1, hi(d->chroma[i].gpu));
     }
     chan_mthd(c, 0, NVC9B0_EXECUTE, 1, 0u);
-    const NvU32 val = ++d->semval; volatile NvU32 *sv = d->sem.cpu;
-    chan_mthd(c, 0, NVC9B0_SEMAPHORE_A, 3, (NvU32)(d->sem.gpu >> 32), (NvU32)d->sem.gpu, val);
-    chan_mthd(c, 0, NVC9B0_SEMAPHORE_D, 1, DRF_DEF(C9B0, _SEMAPHORE_D, _STRUCTURE_SIZE, _ONE) |
-              DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE) | DRF_DEF(C9B0, _SEMAPHORE_D, _PAYLOAD_SIZE, _32BIT));
-    const double t0 = now_ms();
-    memset(d->status.cpu, 0, sizeof(nvdec_status_s));
-    chan_submit(c);
-    if (d->vid) gpu_wait32(sv, val); else while (sv[0] != val && now_ms() - t0 < 1000) { }
+    const double t0 = now_ms(); bool finished;
+    if (d->vid) finished = nvdec_run(c, &d->sem, &d->semval, &d->status, &d->again);
+    else {
+        const NvU32 val = ++d->semval; volatile NvU32 *sv = d->sem.cpu;
+        chan_mthd(c, 0, NVC9B0_SEMAPHORE_A, 3, (NvU32)(d->sem.gpu >> 32), (NvU32)d->sem.gpu, val);
+        chan_mthd(c, 0, NVC9B0_SEMAPHORE_D, 1, DRF_DEF(C9B0, _SEMAPHORE_D, _STRUCTURE_SIZE, _ONE) |
+                  DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE) | DRF_DEF(C9B0, _SEMAPHORE_D, _PAYLOAD_SIZE, _32BIT));
+        memset(d->status.cpu, 0, sizeof(nvdec_status_s));
+        chan_submit(c);
+        while (!(finished = sv[0] == val) && now_ms() - t0 < 1000) { }
+    }
     d->engine_ms = now_ms() - t0;
     d->auN = 0;
-    if (sv[0] != val) { fprintf(stderr, "hevcdec: no completion (error notifier 0x%x)\n", chan_error(c)); return -1; }
+    if (!finished) { fprintf(stderr, "hevcdec: no completion (error notifier 0x%x)\n", chan_error(c)); return -1; }
     const nvdec_status_s *st = d->status.cpu;
     d->err_status = st->error_status; d->ok_blocks = st->hevc.frame_status_intra_cnt + st->hevc.frame_status_inter_cnt;
     if (d->verbose)
