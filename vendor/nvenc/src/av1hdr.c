@@ -24,10 +24,15 @@ static size_t obu(int type, const uint8_t *payload, size_t n, uint8_t *out)
 }
 enum { OBU_SEQUENCE_HEADER = 1, OBU_TEMPORAL_DELIMITER = 2, OBU_FRAME_HEADER = 3, OBU_METADATA = 5, OBU_FRAME = 6 };
 
-int av1_level_for(int width, int height)   // Annex A.3: MaxPicSize per level; the .1 levels for 60 fps
+int av1_level_for(int width, int height, int fps)   // Annex A.3: MaxPicSize per level; the .1 levels for 60 fps
 {
-    long ps = (long)width * height;
-    return ps <= 665856 ? 4 : ps <= 1065024 ? 5 : ps <= 2359296 ? 9 : ps <= 8912896 ? 13 : 17;   // 3.0, 3.1, 4.1, 5.1, 6.1
+    const int64_t ps = (int64_t)width * height, rate = ps * fps;
+    const int lvl = ps <= 665856 ? 4 : ps <= 1065024 ? 5 : ps <= 2359296 ? 9 : ps <= 8912896 ? 13 : 17;   // 3.0, 3.1, 4.1, 5.1, 6.1
+    if (fps <= 60) return lvl;
+    static const struct { int idx; int64_t rate; } up[] = {     // MaxDisplayRate
+        { 4, 19975680 }, { 5, 31950720 }, { 8, 70778880 }, { 9, 141557760 }, { 12, 267386880 }, { 13, 534773760 }, { 14, 1069547520 }, { 17, 2139095040 } };
+    for (unsigned i = 0; i < sizeof up / sizeof *up; i++) if (up[i].idx >= lvl && rate <= up[i].rate) return up[i].idx;
+    return 18;                                                  // 6.2
 }
 
 size_t av1_write_temporal_delimiter(uint8_t *out) { out[0] = OBU_TEMPORAL_DELIMITER << 3 | 2; out[1] = 0; return 2; }
@@ -41,7 +46,7 @@ size_t av1_write_sequence_header(const Av1SeqParams *s, uint8_t *out)   // 5.5
     put(&b, 0, 1); put(&b, 0, 1);                              // still_picture, reduced_still_picture_header
     put(&b, 0, 1); put(&b, 0, 1);                              // timing_info_present_flag, initial_display_delay_present_flag
     put(&b, 0, 5); put(&b, 0, 12);                             // operating_points_cnt_minus_1, operating_point_idc[0]
-    const int lvl = s->seq_level_idx ? s->seq_level_idx : av1_level_for(s->width, s->height);
+    const int lvl = s->seq_level_idx ? s->seq_level_idx : av1_level_for(s->width, s->height, s->fps);
     put(&b, (unsigned)lvl, 5); if (lvl > 7) put(&b, 0, 1);     // seq_level_idx, seq_tier (Main)
     const int wb = bits_for(s->width - 1), hb = bits_for(s->height - 1);
     put(&b, (unsigned)wb - 1, 4); put(&b, (unsigned)hb - 1, 4);

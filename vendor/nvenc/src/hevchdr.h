@@ -9,7 +9,8 @@
 
 typedef struct {
     int width, height;              // display size; coded size is whole 32x32 CTBs (conformance window crops it)
-    int level_idc;                  // 30 x level (93 = 3.1, 123 = 4.1, 153 = 5.1); 0 = from the picture size at 60 fps
+    int level_idc;                  // 30 x level (93 = 3.1, 123 = 4.1, 153 = 5.1); 0 = from the picture size and fps
+    int fps;                        // for the level; up to 60 counts as 60
     int log2_max_poc_lsb_minus4;    // 4 (as nullmoth's)
     int max_dec_pic_buffering;      // DPB size in pictures (references + current)
     int num_reorder;                // sps_max_num_reorder_pics (B pictures: 1)
@@ -26,7 +27,7 @@ typedef struct {
     int no_sdh, no_ts, no_cqd, no_sao, no_amp, sis;   // experiments (T6.05): coding tools off (sis: strong intra smoothing on)
 } HevcParams;
 
-int hevc_level_for(int width, int height);   // smallest Main-tier level for this size at 60 fps
+int hevc_level_for(int width, int height, int fps);   // the level for this size and rate, at least 60 fps
 size_t hevc_coded_width(const HevcParams *p);
 size_t hevc_coded_height(const HevcParams *p);
 // Annex B (start code 00 00 00 01) NAL units; return bytes written into out (needs ~128 bytes)

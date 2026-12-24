@@ -76,6 +76,7 @@ typedef struct {
     Rm rm;
     Chan chan;
     int wmb, hmb;
+    int level_fps;                  // cfg.fps at enc_open, for the level: cfg.fps may be corrected later, the headers must not change
     size_t pitch, lumaSz, chromaSz; // input picture (NVENC input layout); pitch in samples
     size_t rPitch, rLuma, rSlot;    // reconstructed pictures: one slot per DPB entry; rPitch in samples
     size_t bps;                     // bytes per sample: 1, or 2 for 10-bit (the surface pitch fields stay in samples)
@@ -118,6 +119,7 @@ typedef struct {
 
 int  enc_open(Enc *e, const EncConfig *cfg);                    // 0 = ok
 void enc_close(Enc *e);
+int    h264_level_for(int mbs, int fps);                         // level_idc for this many macroblocks at this rate
 size_t enc_headers(Enc *e, uint8_t *out);                       // SPS + PPS (HEVC: VPS + SPS + PPS), Annex B (~64 / ~96 bytes)
 size_t enc_av1_config(Enc *e, uint8_t *out);                   // AV1: the sequence header OBU (for av1C; < 32 bytes)
 // copy an NV12 frame (pitch-linear planes) into the next frame's input surface (needs enc_inflight() < depth)
