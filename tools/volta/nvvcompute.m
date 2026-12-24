@@ -74,11 +74,17 @@ static double chainRun(id<MTLComputePipelineState> p, id<MTLBuffer> out, uint32_
     return finish(cb);
 }
 static int up(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+static unsigned long disturbed;   // pairs of timed runs that gave no clock
 static double clockMHz(id<MTLComputePipelineState> p, id<MTLBuffer> out)
 {
     const uint32_t n = 100000;                       // 25.6 million steps, about 75 ms
-    const double one = chainRun(p, out, n), two = chainRun(p, out, 2 * n);
-    return two > one ? 6.0 * 256.0 * n / (two - one) / 1e6 : 0;
+    // other work on the card can hold up the shorter run until it takes longer than the longer one: no clock follows from that pair
+    for (int t = 0; t < 3; t++) {
+        const double one = chainRun(p, out, n), two = chainRun(p, out, 2 * n);
+        if (two > one) return 6.0 * 256.0 * n / (two - one) / 1e6;
+        disturbed++;
+    }
+    return 0;
 }
 // 5120 units, 16 threads for each, 256 multiply-adds a loop (16 times V4, which is four steps of four floats)
 static double floorMHz(id<MTLComputePipelineState> p, id<MTLBuffer> out)
@@ -145,6 +151,6 @@ int main(int argc, char **argv) { @autoreleasepool {
         if (now - said >= 10) { said = now; const double m = clockMHz(chain, small); if (m < lo) lo = m; if (m > hi) hi = m;
             printf("%5.0f s  passes %lu  wrong %lu  failed %lu  clock_mhz %.0f  busy %.0f%%\n", now - t0, passes + 1, wrong, failed, m, 100 * busy / (now - t0)); fflush(stdout); }
     }
-    printf("passes %lu  wrong %lu  failed %lu  clock_mhz %.0f to %.0f\n", passes, wrong, failed, lo, hi);
+    printf("passes %lu  wrong %lu  failed %lu  clock_mhz %.0f to %.0f  disturbed %lu\n", passes, wrong, failed, lo, hi, disturbed);
     return wrong || failed || !passes;
 } }
