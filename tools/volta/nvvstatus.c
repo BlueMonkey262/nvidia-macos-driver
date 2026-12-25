@@ -112,6 +112,7 @@ static bool power_limit(PowerLimit *l, NvU32 want)
     if (l->policy >= POLICIES || !(info.w[1] >> l->policy & 1)) return false;
     if (l->linked != NO_POLICY && (l->linked >= POLICIES || l->linked == l->policy || !(info.w[1] >> l->linked & 1))) l->linked = NO_POLICY;
     l->min = range(&info, l->policy, 0); l->def = range(&info, l->policy, 1); l->max = range(&info, l->policy, 2);
+    if (l->min && l->min < l->def / 2) l->min = l->def / 2;   /* the card would take less (a V100 100 W), but may get unstable there */
     if (!l->min || l->min > l->def || l->def > l->max || l->max > 2000000) return false;
     c.mask = info.w[1];
     if (!ask(sub, POLICY_GET, &c, sizeof c)) return false;
