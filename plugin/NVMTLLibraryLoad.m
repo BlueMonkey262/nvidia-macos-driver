@@ -606,6 +606,21 @@ uint32_t nvmtl_air_text_flags(NSString *ll) {
     if (keep) objc_setAssociatedObject(ll, NVMTL_AIRFLAGS_KEY, @(f), OBJC_ASSOCIATION_RETAIN);
     return f;
 }
+// The first 8 bytes of the sha256 of a module's text, for the pipeline key line and fault reports. VideoToolbox makes a new
+// function from the same text for every picture it scales, so the answer is kept on the text, not on the function.
+static const void *NVMTL_AIRKEY_KEY = &NVMTL_AIRKEY_KEY;
+uint64_t nvmtl_air_text_key(NSString *ll) {
+    if (!ll.length) return 0;
+    const BOOL keep = ll.length >= 4096 && objc_getAssociatedObject(ll, NVMTL_AIRTEXT_KEY) != nil;
+    NSNumber *have = keep ? objc_getAssociatedObject(ll, NVMTL_AIRKEY_KEY) : nil;
+    if (have) return have.unsignedLongLongValue;
+    const char *s = ll.UTF8String; unsigned char dg[CC_SHA256_DIGEST_LENGTH]; uint64_t v = 0;
+    if (!s) return 0;
+    CC_SHA256(s, (CC_LONG)strlen(s), dg);
+    for (int i = 0; i < 8; i++) v = (v << 8) | dg[i];
+    if (keep) objc_setAssociatedObject(ll, NVMTL_AIRKEY_KEY, @(v), OBJC_ASSOCIATION_RETAIN);
+    return v;
+}
 static NVMTLAirDigest *nvmtl_air_state(NSString *ll) {
     if (!ll) return nil;
     // Only long strings we marked: every CF-backed string is a kind of NSMutableString, so a class test keeps nothing.
