@@ -1564,6 +1564,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     // holds the index of a dead view (NVK reissues a destroyed view's descriptor index to the next view created)
     if (_resid) nvmtl_resid_texture_gone(_resid);
     if (_sampledDepthView) nvmtl_vk_image_view_destroy(_sampledDepthView);
+    free(_redrawn); _redrawn = NULL;
     nvmtl_tex_objs_gone++;
     if (_tbView || _tbAlias) { nvmtl_vk_texel_view_destroy(_tbAlias, _tbView); _tbView = _tbAlias = NULL; }
     if (_ownView) nvmtl_vk_image_view_destroy(_ownView);
@@ -3904,6 +3905,31 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     return c;
 }
 #define NVMTL_HZ_BLIT(src, dst) __attribute__((cleanup(nvmtl_hz_blit_close))) nvk_cmdbuf *hzblit_ = nvmtl_hz_blit_open(_cb, (id)(src), (id)(dst)); (void)hzblit_
+// WindowServer only: what it redrew of a display surface in this command buffer, and its reads of that for glass (nvmtl_backdrop_edge.h)
+static BOOL nvmtl_glass_edges(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_GLASS_EDGES"); on = !strcmp(getprogname(), "WindowServer") && !(e && e[0] == '0'); }
+    return on; }
+static uint64_t nvmtl_redraw_no(NVMTLCommandBuffer *cb) { static _Atomic uint64_t next = 1; if (!cb->_redrawNo) cb->_redrawNo = atomic_fetch_add(&next, 1); return cb->_redrawNo; }
+// Before an indexed draw. YES: the scissor in sc has to be used for this draw instead of the encoder's.
+static BOOL nvmtl_glass_edge_draw(NVMTLRenderCommandEncoder *e, NSUInteger indices, NSInteger baseVertex, uint32_t sc[4]) {
+    if (!e->_ps || !e->_target || ![e->_ps->_blend hasPrefix:@"0"]) return NO;       // only draws that replace what was there
+    NVMTLTexture *t = e->_target->_parent ? e->_target->_parent : e->_target;
+    if (t->_surf) {
+        nvk_image *im = [t nvi]; const uint32_t *c = e->_sc;
+        const BOOL all = !e->_hasSC;
+        if (!all && !c[0] && !c[1] && c[2] >= im->w && c[3] >= im->h) return NO;     // limited by its vertices instead
+        if (!t->_redrawn && !(t->_redrawn = calloc(1, sizeof *t->_redrawn))) return NO;
+        nvmtl_redrawn_add(t->_redrawn, nvmtl_redraw_no(e->_cb), all, c[0], c[1], c[2], c[3]);
+        return NO; }
+    NVMTLTexture *src = e->_glassSrc;
+    if (!e->_keepsTarget || !e->_hasSC || !e->_hasVP || !src || !src->_redrawn || baseVertex || indices < 6 || indices % 6 || indices > 600
+        || ![e->_ps->_vname hasPrefix:@"fixed_vert"]) return NO;
+    const NSUInteger quads = indices / 6; NVMTLBuffer *vb = e->_vbufAt[1], *mb = e->_vbufAt[2];
+    const char *v = vb.contents, *m = mb.contents;
+    if (!v || !m || e->_vbufOff[1] + quads * 4 * 48 > vb->_b.size || e->_vbufOff[2] + 64 > mb->_b.size) return NO;
+    float mm[16]; memcpy(mm, m + e->_vbufOff[2], sizeof mm); memcpy(sc, e->_sc, 4 * sizeof *sc);
+    return nvmtl_backdrop_trim(src->_redrawn, nvmtl_redraw_no(e->_cb), (const float *)(v + e->_vbufOff[1]), (uint32_t)quads, mm, e->_vp[2], [src nvi]->h, sc); }
 @implementation NVMTLRenderCommandEncoder
 // NVMTL_HAZARD: end the pass, take a full barrier and begin it again with every attachment loaded (as a pipeline with
 // fewer attachments does). forceFull: this encoder keeps render passes from here on.
@@ -4644,6 +4670,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     NVMTLTexture *nt = (NVMTLTexture *)t;
     if (!nt) { nvlog("setFragmentTexture: nil at index %lu", (unsigned long)i); return; }
     nvmtl_retain_resource(_cb, nt);
+    if (i == 3) { NVMTLTexture *rt = nt->_parent ? nt->_parent : nt; _glassSrc = rt->_surf ? rt : nil; }
     nvmtl_surface_cpu_dump(nt->_parent ? nt->_parent : nt);
     nvmtl_surface_in_for_cb(_cb, nt);
     { NVMTLTexture *rt = nt->_parent ? nt->_parent : nt; nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
@@ -5090,8 +5117,11 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
     if ([self nvmtlVertexInputs]) return;
     nvtrace("  indexed count %lu u32 %d off %lu instances %lu baseVertex %ld", (unsigned long)count, it == MTLIndexTypeUInt32, (unsigned long)off, (unsigned long)instances, (long)baseVertex);
+    uint32_t edge[4]; const BOOL cut = nvmtl_glass_edges() && nvmtl_glass_edge_draw(self, count, baseVertex, edge);
+    if (cut) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)edge[0], (int32_t)edge[1], edge[2], edge[3]);
     nvmtl_vk_cmd_draw_indexed(&_cb->_c, &b->_b, off, (uint32_t)count, it == MTLIndexTypeUInt32,
                               (uint32_t)instances, (int32_t)baseVertex, (uint32_t)baseInstance);
+    if (cut) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)it
                   indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off instanceCount:(NSUInteger)i {
@@ -7701,7 +7731,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     nvmtl_g79_flush(self);
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
     _nEnc++;
-    e->_cb = self; e->_target = (NVMTLTexture *)d.colorAttachments[0].texture;
+    e->_cb = self; e->_target = (NVMTLTexture *)d.colorAttachments[0].texture; e->_keepsTarget = d.colorAttachments[0].loadAction == MTLLoadActionLoad;
     if (!_resources) _resources = [NVMTLResSet new];
     if (e->_target) [_resources addObject:e->_target];
     if (d.depthAttachment.texture) [_resources addObject:d.depthAttachment.texture];
