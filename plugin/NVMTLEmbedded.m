@@ -174,9 +174,9 @@ static NSArray<NSArray *> *nvmtl_static_samplers(NVMTLFunction *fn)
         cached = objc_getAssociatedObject(fn, NVMTL_SSAMP_KEY);
         if (cached) return cached;
         char e[512] = { 0 };
-        NSData *d = (fn->_air && fn->_stage.length && nvmtl_xlate_ready() && xlate_refl)
-                  ? nvmtl_reflect_air_cached(fn, fn->_air, fn->_stage, e, sizeof e) : nil;
-        NSDictionary *refl = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL] : nil;
+        const BOOL can = fn->_air && fn->_stage.length && nvmtl_xlate_ready() && xlate_refl;
+        NSDictionary *refl = can ? nvmtl_function_reflection(fn) : nil;
+        if (can && !refl) refl = nvmtl_reflection_parsed(nvmtl_reflect_air_cached(fn, fn->_air, fn->_stage, e, sizeof e));
         NSArray *all = [refl isKindOfClass:[NSDictionary class]] ? refl[@"bindings"] : nil;
         for (NSDictionary *b in [all isKindOfClass:[NSArray class]] ? all : @[]) {
             if (![b isKindOfClass:[NSDictionary class]] || ![b[@"kind"] isEqual:@"StaticSampler"]) continue;

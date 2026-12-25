@@ -2210,6 +2210,18 @@ static NSData *nvmtl_translate_link_cached(NSString *ll, NSString *stage, const 
     return result;
 }
 
+// The reflection JSON as objects. The memo hands the same data to every function made with the same constants, so the parsed
+// form is kept on it. It is immutable all the way down (no mutable-container option), so functions can share it.
+static id nvmtl_reflection_parsed(NSData *d)
+{
+    static char kKey;
+    if (!d.length) return nil;
+    id have = objc_getAssociatedObject(d, &kKey);
+    if (have) return have;
+    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+    if (obj) objc_setAssociatedObject(d, &kKey, obj, OBJC_ASSOCIATION_RETAIN);
+    return obj;
+}
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function)
 {
     if (!function) return nil;
@@ -2223,7 +2235,7 @@ NSDictionary *nvmtl_function_reflection(NVMTLFunction *function)
         NSData *d = nvmtl_reflect_air_cached(function, ll, stage, e, sizeof e);
         if (!d) { nvlog("reflection for %s FAILED: %s", name.UTF8String, e); return nil; }
         size_t jn = d.length;
-        NSDictionary *refl = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+        NSDictionary *refl = nvmtl_reflection_parsed(d);
         if ([refl isKindOfClass:[NSDictionary class]] && refl.count) function->_refl = refl;
         else nvlog("reflection for %s: JSON did not parse (%zu bytes)", name.UTF8String, jn);
         return function->_refl.count ? function->_refl : nil;
@@ -2644,13 +2656,14 @@ NSArray<NSDictionary *> *nvmtl_embedded_bindings(NVMTLFunction *function)
             return function->_embedded;
         }
         (void)j; (void)jn;
-        NSData *d = nvmtl_reflect_air_cached(function, ll, stage, e, sizeof e);
-        if (!d) {
+        NSDictionary *refl = nvmtl_function_reflection(function);   // the same reflection, usually there already
+        NSData *d = refl ? nil : nvmtl_reflect_air_cached(function, ll, stage, e, sizeof e);
+        if (!refl && !d) {
             nvlog("embedded: reflection for %s FAILED: %s — resources NOT resolved", who, e);
             function->_embedded = @[];
             return function->_embedded;
         }
-        NSDictionary *refl = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+        if (!refl) refl = nvmtl_reflection_parsed(d);
         NSArray *all = refl[@"bindings"];
         NSMutableArray *mine = [NSMutableArray new];
         if ([all isKindOfClass:[NSArray class]]) {
