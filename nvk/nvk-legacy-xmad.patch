@@ -1,0 +1,494 @@
+--- a/src/nouveau/compiler/nak/builder.rs
++++ b/src/nouveau/compiler/nak/builder.rs
+@@ -458,11 +458,56 @@
+             cmp_type: tp,
+             srcs: [x, y],
+             min: min,
++        });
++        dst
++    }
++
++    fn xmad(
++        &mut self,
++        srcs: [Src; 3],
++        high: [bool; 2],
++        mode: XMadMode,
++    ) -> SSAValue {
++        let dst = self.alloc_ssa(RegFile::GPR);
++        self.push_op(OpXMad {
++            dst: dst.into(),
++            srcs,
++            high,
++            mode,
+         });
+         dst
+     }
+ 
++    /// x * y where y < 0x10000
++    fn imul_u16(&mut self, x: Src, y: Src) -> SSAValue {
++        debug_assert!(self.sm() >= 50 && self.sm() < 70);
++        let lo = self.xmad(
++            [x.clone(), y.clone(), 0.into()],
++            [false, false],
++            XMadMode::Plain,
++        );
++        self.xmad([x, y, lo.into()], [true, false], XMadMode::Psl)
++    }
++
+     fn imul(&mut self, x: Src, y: Src) -> SSAValue {
++        if self.sm() >= 50 && self.sm() < 70 {
++            // imul runs in a slow unit here, the three xmads do not
++            let lo = self.xmad(
++                [x.clone(), y.clone(), 0.into()],
++                [false, false],
++                XMadMode::Plain,
++            );
++            let mid = self.xmad(
++                [x.clone(), y, 0.into()],
++                [false, true],
++                XMadMode::Mrg,
++            );
++            return self.xmad(
++                [x, mid.into(), lo.into()],
++                [true, true],
++                XMadMode::PslCbcc,
++            );
++        }
+         let dst = self.alloc_ssa(RegFile::GPR);
+         if self.sm() >= 70 {
+             self.push_op(OpIMad {
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -796,19 +796,25 @@
+                         signed,
+                     });
+                 } else {
+-                    let range = b.alloc_ssa(RegFile::GPR);
+-                    b.push_op(OpPrmt {
+-                        dst: range.into(),
+-                        srcs: [srcs(1), srcs(2)],
+-                        sel: 0x0040.into(),
+-                        mode: PrmtMode::Index,
+-                    });
++                    let as_const = |i: u8| {
++                        let src = alu.get_src(i.into());
++                        src.src.comp_as_uint(src.swizzle[0])
++                    };
++                    let range: Src = match (as_const(1), as_const(2)) {
++                        (Some(pos), Some(bits)) => {
++                            let range = (pos & 0xff) | ((bits & 0xff) << 8);
++                            u32::try_from(range).unwrap().into()
++                        }
++                        _ => b
++                            .prmt(srcs(1), srcs(2), [0, 4, 0, 0])
++                            .into(),
++                    };
+ 
+                     b.push_op(OpBfe {
+                         dst: dst.into(),
+                         base: srcs(0),
+                         signed,
+-                        range: range.into(),
++                        range,
+                         reverse: false,
+                     });
+                 };
+@@ -1566,7 +1572,19 @@
+             }
+             nir_op_imul => {
+                 assert!(alu.def.bit_size() == 32);
+-                b.imul(srcs(0), srcs(1)).into()
++                let is_u16 = |i: u8| {
++                    let src = alu.get_src(i.into());
++                    src.src
++                        .comp_as_uint(src.swizzle[0])
++                        .is_some_and(|u| u <= 0xffff)
++                };
++                if b.sm() >= 50 && b.sm() < 70 && is_u16(1) {
++                    b.imul_u16(srcs(0), srcs(1)).into()
++                } else if b.sm() >= 50 && b.sm() < 70 && is_u16(0) {
++                    b.imul_u16(srcs(1), srcs(0)).into()
++                } else {
++                    b.imul(srcs(0), srcs(1)).into()
++                }
+             }
+             nir_op_imul_2x32_64 | nir_op_umul_2x32_64 => {
+                 let signed = alu.op == nir_op_imul_2x32_64;
+--- a/src/nouveau/compiler/nak/ir.rs
++++ b/src/nouveau/compiler/nak/ir.rs
+@@ -4022,6 +4022,59 @@
+     }
+ }
+ impl_display_for_op!(OpIMad);
++
++#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
++pub enum XMadMode {
++    /// (x * y) + z
++    Plain,
++    /// ((x * y) << 16) + z
++    Psl,
++    /// (((x * y) + z) & 0xffff) | (srcs[1] << 16)
++    Mrg,
++    /// ((x * y) << 16) + (srcs[1] << 16) + z
++    PslCbcc,
++}
++
++/// 16x16-bit multiply-add with a fixed latency, where x and y are the low or
++/// the high half of the first two sources.  Only on SM50.
++#[repr(C)]
++#[derive(SrcsAsSlice, DstsAsSlice)]
++pub struct OpXMad {
++    #[dst_type(GPR)]
++    pub dst: Dst,
++
++    #[src_type(ALU)]
++    pub srcs: [Src; 3],
++
++    pub high: [bool; 2],
++    pub mode: XMadMode,
++}
++
++impl DisplayOp for OpXMad {
++    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(
++            f,
++            "xmad{}",
++            match self.mode {
++                XMadMode::Plain => "",
++                XMadMode::Psl => ".psl",
++                XMadMode::Mrg => ".mrg",
++                XMadMode::PslCbcc => ".psl.cbcc",
++            }
++        )?;
++        let half = |h| if h { ".h1" } else { ".h0" };
++        write!(
++            f,
++            " {}{} {}{} {}",
++            self.srcs[0],
++            half(self.high[0]),
++            self.srcs[1],
++            half(self.high[1]),
++            self.srcs[2]
++        )
++    }
++}
++impl_display_for_op!(OpXMad);
+ 
+ /// Only used on SM50
+ #[repr(C)]
+@@ -4690,6 +4743,24 @@
+     pub integer_rnd: bool,
+ }
+ 
++impl OpF2F {
++    /// F2F is a variable-latency instruction with a quarter of the rate of an
++    /// addition.  GP100 adds 16-bit floats at full rate and can give the
++    /// result as f32, so there f16 to f32 is encoded as HADD2.F32 x + -0,
++    /// which is exact.  The other Pascals have HADD2, but it is slower than
++    /// F2F on them.
++    pub fn is_sm60_hadd2(&self, sm: u8) -> bool {
++        sm == 60
++            && self.src_type == FloatType::F16
++            && self.dst_type == FloatType::F32
++            && !self.integer_rnd
++            && match &self.src.src_ref {
++                SrcRef::Zero | SrcRef::SSA(_) | SrcRef::Reg(_) => true,
++                _ => false,
++            }
++    }
++}
++
+ impl SrcsAsSlice for OpF2F {
+     fn srcs_as_slice(&self) -> &[Src] {
+         std::slice::from_ref(&self.src)
+@@ -8159,6 +8230,7 @@
+     IMad(Box<OpIMad>),
+     IMad64(Box<OpIMad64>),
+     IMul(Box<OpIMul>),
++    XMad(Box<OpXMad>),
+     IMnMx(Box<OpIMnMx>),
+     ISetP(Box<OpISetP>),
+     Lea(Box<OpLea>),
+@@ -8325,6 +8397,7 @@
+             // Integer ALU
+             Op::BRev(_) | Op::Flo(_) | Op::PopC(_) => false,
+             Op::IMad(_) | Op::IMul(_) => sm >= 70,
++            Op::XMad(_) => true,
+             Op::BMsk(_)
+             | Op::IAbs(_)
+             | Op::IAdd2(_)
+@@ -8349,6 +8422,7 @@
+             | Op::Bfe(_) => true,
+ 
+             // Conversions are variable latency?!?
++            Op::F2F(op) if op.is_sm60_hadd2(sm) => true,
+             Op::F2F(_) | Op::F2I(_) | Op::I2F(_) | Op::I2I(_) | Op::FRnd(_) => {
+                 false
+             }
+@@ -8508,6 +8582,7 @@
+             | Op::PopC(_)
+             | Op::IMad(_)
+             | Op::IMul(_)
++            | Op::XMad(_)
+             | Op::BMsk(_)
+             | Op::IAbs(_)
+             | Op::IAdd2(_)
+@@ -9082,6 +9157,7 @@
+             | Op::IMad(_)
+             | Op::IMad64(_)
+             | Op::IMul(_)
++            | Op::XMad(_)
+             | Op::IMnMx(_)
+             | Op::ISetP(_)
+             | Op::Lea(_)
+--- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs
++++ b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+@@ -118,6 +118,7 @@
+         | Op::PopC(_)
+         | Op::IMad(_)
+         | Op::IMul(_)
++        | Op::XMad(_)
+         | Op::BMsk(_)
+         | Op::IAbs(_)
+         | Op::IAdd2(_)
+--- a/src/nouveau/compiler/nak/sm50.rs
++++ b/src/nouveau/compiler/nak/sm50.rs
+@@ -1450,6 +1450,73 @@
+     }
+ }
+ 
++impl SM50Op for OpXMad {
++    fn legalize(&mut self, b: &mut LegalizeBuilder) {
++        use RegFile::GPR;
++        let [src0, src1, src2] = &mut self.srcs;
++        match self.mode {
++            XMadMode::Plain | XMadMode::Psl => {
++                if swap_srcs_if_not_reg(src0, src1, GPR) {
++                    self.high.swap(0, 1);
++                }
++                // There is no half select for an immediate
++                if self.high[1] {
++                    b.copy_alu_src_if_imm(src1, GPR, SrcType::ALU);
++                }
++            }
++            // These use all of src1
++            XMadMode::Mrg | XMadMode::PslCbcc => {
++                b.copy_alu_src_if_not_reg(src1, GPR, SrcType::ALU);
++            }
++        }
++        b.copy_alu_src_if_not_reg(src0, GPR, SrcType::ALU);
++        b.copy_alu_src_if_not_reg(src2, GPR, SrcType::ALU);
++    }
++
++    fn encode(&self, e: &mut SM50Encoder<'_>) {
++        for src in &self.srcs {
++            assert!(src.is_unmodified());
++        }
++        let (psl, mrg, cmode) = match self.mode {
++            XMadMode::Plain => (false, false, 0_u8),
++            XMadMode::Psl => (true, false, 0_u8),
++            XMadMode::Mrg => (false, true, 0_u8),
++            XMadMode::PslCbcc => (true, false, 4_u8),
++        };
++
++        match &self.srcs[1].src_ref {
++            SrcRef::Zero | SrcRef::Reg(_) => {
++                e.set_opcode(0x5b00);
++                e.set_reg_src_ref(20..28, &self.srcs[1].src_ref);
++                e.set_bit(35, self.high[1]);
++                e.set_bit(36, psl);
++                e.set_bit(37, mrg);
++                e.set_field(50..53, cmode);
++            }
++            SrcRef::Imm32(imm32) => {
++                assert!(!self.high[1] && !mrg && cmode == 0);
++                e.set_opcode(0x3600);
++                // Only the low half takes part in the multiply
++                e.set_field(20..36, *imm32 & 0xffff);
++                e.set_bit(36, psl);
++            }
++            SrcRef::CBuf(cb) => {
++                assert!(!mrg && cmode == 0);
++                e.set_opcode(0x4e00);
++                e.set_src_cb(20..39, cb);
++                e.set_bit(52, self.high[1]);
++                e.set_bit(55, psl);
++            }
++            src => panic!("Invalid xmad src1: {src}"),
++        }
++
++        e.set_dst(&self.dst);
++        e.set_reg_src_ref(8..16, &self.srcs[0].src_ref);
++        e.set_reg_src_ref(39..47, &self.srcs[2].src_ref);
++        e.set_bit(53, self.high[0]);
++    }
++}
++
+ impl SM50Op for OpIMnMx {
+     fn legalize(&mut self, b: &mut LegalizeBuilder) {
+         use RegFile::GPR;
+@@ -1762,6 +1829,21 @@
+     fn encode(&self, e: &mut SM50Encoder<'_>) {
+         // The swizzle is handled by the .high bit below.
+         let src = self.src.clone().without_swizzle();
++        if self.is_sm60_hadd2(e.sm.sm()) {
++            e.set_opcode(0x5d10);
++            e.set_dst(&self.dst);
++            e.set_reg_src_ref(8..16, &src.src_ref);
++            e.set_reg_src_ref(20..28, &SrcRef::Zero);
++            e.set_bit(31, true); // -0
++            e.set_bit(39, self.ftz);
++            e.set_bit(43, src.src_mod.has_fneg());
++            e.set_bit(44, src.src_mod.has_fabs());
++            // Source format: 2 = .h0, 3 = .h1
++            let high = self.src.src_swizzle == SrcSwizzle::Yy;
++            e.set_field(47..49, if high { 3_u8 } else { 2_u8 });
++            e.set_field(49..51, 1_u8); // f32 result
++            return;
++        }
+         match &src.src_ref {
+             SrcRef::Zero | SrcRef::Reg(_) => {
+                 e.set_opcode(0x5ca8);
+@@ -3327,6 +3409,7 @@
+             Op::I2I($x) => $y,
+             Op::IMad($x) => $y,
+             Op::IMul($x) => $y,
++            Op::XMad($x) => $y,
+             Op::IMnMx($x) => $y,
+             Op::ISetP($x) => $y,
+             Op::Tex($x) => $y,
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -218,8 +218,104 @@
+    if (!enabled)
+       return false;
+    return nir_shader_instructions_pass(nir, nak_cg_u2f_magic_instr, nir_metadata_control_flow, NULL);
++}
++
++/* Maxwell and Pascal: the same trick for signed 8- and 16-bit values and for 32-bit values that are known to be below
++ * 2^23, such as a few bits taken out of a word. A signed value is moved up by half its range first, which one more
++ * exact subtraction, folded into the constant, takes back. */
++static bool
++nak_cg_i2f_magic_instr(nir_builder *b, nir_instr *instr, void *data)
++{
++   struct hash_table *range_ht = data;
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   if (alu->op != nir_op_u2f32 && alu->op != nir_op_i2f32)
++      return false;
++   const unsigned bs = nir_src_bit_size(alu->src[0].src);
++   b->cursor = nir_before_instr(instr);
++   nir_def *f;
++   if (bs == 32) {
++      for (unsigned i = 0; i < alu->def.num_components; i++) {
++         nir_scalar s = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[i]);
++         if (nir_scalar_is_const(s) || nir_unsigned_upper_bound(b->shader, range_ht, s) >= (1u << 23))
++            return false;
++      }
++      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
++      f = nir_fadd_imm(b, nir_ior_imm(b, x, 0x4B000000), -8388608.0);
++   } else if (alu->op == nir_op_i2f32 && (bs == 8 || bs == 16)) {
++      const uint32_t half = 1u << (bs - 1);
++      nir_instr *upi = nir_def_instr(alu->src[0].src.ssa);
++      nir_alu_instr *up = upi->type == nir_instr_type_alu ? nir_instr_as_alu(upi) : NULL;
++      if (bs == 8 && up && up->op == nir_op_unpack_32_4x8) {
++         nir_def *word = nir_ixor(b, nir_ssa_for_alu_src(b, up, 0), nir_imm_int(b, 0x80808080));
++         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++         for (unsigned i = 0; i < alu->def.num_components; i++) {
++            nir_def *bits = nir_prmt_nv(b, nir_imm_int(b, 0x7650 | alu->src[0].swizzle[i]), word,
++                                        nir_imm_int(b, 0x4B000000));
++            comps[i] = nir_fadd_imm(b, bits, -8388608.0 - half);
++         }
++         f = nir_vec(b, comps, alu->def.num_components);
++      } else {
++         nir_def *x = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 0));
++         f = nir_fadd_imm(b, nir_ixor(b, x, nir_imm_int(b, 0x4B000000 | half)), -8388608.0 - half);
++      }
++   } else {
++      return false;
++   }
++   nir_def_replace(&alu->def, f);
++   return true;
++}
++
++static bool
++nak_cg_i2f_magic(nir_shader *nir, const struct nak_compiler *nak)
++{
++   const char *e = getenv("NVMTL_NAK_NO_U2FMAGIC");
++   if (nak->sm < 50 || nak->sm >= 70 || (e != NULL && e[0] == '1'))
++      return false;
++   struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
++   bool progress = nir_shader_instructions_pass(nir, nak_cg_i2f_magic_instr, nir_metadata_control_flow, range_ht);
++   _mesa_hash_table_destroy(range_ht, NULL);
++   return progress;
+ }
+ 
++/* (bits - 2^23) + c -> bits + (c - 2^23) for a small whole c: every value in it is a whole number below 2^24, so both
++ * give the same result, and one addition is saved. */
++static bool
++nak_cg_magic_fold_instr(nir_builder *b, nir_instr *instr, UNUSED void *data)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   if (alu->op != nir_op_fadd || alu->def.bit_size != 32 || alu->def.num_components != 1)
++      return false;
++   for (unsigned i = 0; i < 2; i++) {
++      nir_scalar c = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), !i);
++      nir_scalar in = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), i);
++      if (!nir_scalar_is_const(c) || !nir_scalar_is_alu(in) || nir_scalar_alu_op(in) != nir_op_fadd)
++         continue;
++      const double add = nir_scalar_as_float(c);
++      if (!(add >= -1048576.0 && add <= 1048576.0) || add != (double)(int)add)
++         continue;
++      nir_scalar bits = nir_scalar_chase_alu_src(in, 0), k = nir_scalar_chase_alu_src(in, 1);
++      if (!nir_scalar_is_const(k) || !nir_scalar_is_alu(bits))
++         continue;
++      const double sub = nir_scalar_as_float(k);
++      if (!(sub <= -8388608.0 && sub >= -8388608.0 - 32768.0))
++         continue;
++      const nir_op op = nir_scalar_alu_op(bits);
++      if (op != nir_op_ior && op != nir_op_ixor && op != nir_op_prmt_nv)
++         continue;
++      nir_scalar magic = nir_scalar_chase_alu_src(bits, op == nir_op_prmt_nv ? 2 : 1);
++      if (!nir_scalar_is_const(magic) || (nir_scalar_as_uint(magic) & 0xffff0000) != 0x4B000000)
++         continue;
++      b->cursor = nir_before_instr(instr);
++      nir_def_replace(&alu->def, nir_fadd_imm(b, nir_mov_scalar(b, bits), add + sub));
++      return true;
++   }
++   return false;
++}
++
+ void
+ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
+ {
+@@ -3051,7 +3147,11 @@
+ 
+    OPT(nir, nir_opt_fp_math_ctrl);
+    OPT(nir, nak_cg_u2f_magic);
++   OPT(nir, nak_cg_i2f_magic, nak);
+    nak_optimize_nir(nir, nak);
++   if (nak->sm >= 50 && nak->sm < 70 &&
++       nir_shader_instructions_pass(nir, nak_cg_magic_fold_instr, nir_metadata_control_flow, NULL))
++      nak_optimize_nir(nir, nak);
+ 
+    /* NVMTL speed (patch_nak_licm.py): hoist loop invariants out of loops, as NVIDIA's compiler does (MPS
+     * ndArrayConvolution2D re-read its argument words every iteration). NAK_NO_LICM=1 = off. */
+--- a/src/nouveau/compiler/nak_nir_algebraic.py
++++ b/src/nouveau/compiler/nak_nir_algebraic.py
+@@ -57,6 +57,13 @@
+         ('lea_nv', a, b, s), 'nak->sm >= 70'),
+ ]
+ 
++# Maxwell and Pascal take a field out of a word with one instruction
++for bits in range(1, 25):
++    algebraic_lowering += [
++        (('iand', ('ushr(is_used_once)', 'a@32', '#b'), (1 << bits) - 1),
++            ('ubitfield_extract', a, ('iand', b, 31), bits), 'nak->sm >= 50 && nak->sm < 70'),
++    ]
++
+ for f2f16 in ['f2f16', 'f2f16_rtz', 'f2f16_rtne']:
+     algebraic_lowering += [
+         (('vec2', (f2f16 + '(is_used_once)', 'a@32'), (f2f16 + '(is_used_once)', 'b@32')), (f2f16, ('vec2', a, b)), 'nak->sm >= 86')

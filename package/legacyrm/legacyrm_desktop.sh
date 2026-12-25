@@ -13,6 +13,7 @@ R=${NULLMOTH_DESKTOP_ROOT:-}                  # a test points this at a scratch 
 DIR=$R/Library/NullMoth/legacyrm
 SELF=/Library/NullMoth/legacyrm/legacyrm_desktop.sh   # what the plist names, whatever $R is
 TRIES=$DIR/desktop-tries
+NOBOOST=$DIR/boost-off                       # there: the card stays at its rated clock, set again at every start
 POWER=$DIR/power-limit                       # in W; the card itself forgets its limit at a restart
 LABEL=com.nullmoth.legacyrm-desktop
 PLIST=$R/Library/LaunchDaemons/$LABEL.plist
@@ -47,10 +48,19 @@ set_power() {
   echo "$w W"
 }
 
+set_boost() {
+  local v
+  case $1 in on) v=1;; off) v=0;; *) echo "A setting is either on or off." >&2; return 1;; esac
+  wr nvrml_boost=$v; [ "$(rd nvrml_boost)" = $v ] || { echo "The card did not accept the change." >&2; return 1; }
+  if [ $v = 1 ]; then rm -f "$NOBOOST"; else : > "$NOBOOST"; fi || { echo "The change is made, but could not be kept for the next start." >&2; return 1; }
+  echo "boost $1"
+}
+
 # the switches of the control app. The video codecs read VIDEO in every program that starts; a line there leaves one out
 VIDEO=$R/usr/local/etc/nvencvt.conf
 set_switch() {
   local name on=$2
+  [ "$1" = boost ] && { set_boost "$on"; return; }
   case $1 in h264_encoder) name=NVENCVT_NO_H264;; hevc_encoder) name=NVENCVT_NO_HEVC;; video_decoder) name=NVENCVT_NO_DEC;; *) echo "There is no setting called $1." >&2; return 1;; esac
   case $on in on|off) ;; *) echo "A setting is either on or off." >&2; return 1;; esac
   mkdir -p "$(dirname "$VIDEO")" && { [ ! -e "$VIDEO" ] || grep -v "^$name=" "$VIDEO"; [ "$on" = on ] || echo "$name=1"; } > "$VIDEO.new" && chmod 644 "$VIDEO.new" && mv -f "$VIDEO.new" "$VIDEO" ||
@@ -82,14 +92,14 @@ settle() {
   # 23 rounds, and up to 120 while the same login window lives without a picture: after a driver update every shader is
   # translated again before the first one, which took longer than 23 s and counted a working start as failed
   while [ $i -lt 23 ] || { [ $i -lt 120 ] && [ $crashed = 0 ] && [ -n "$ws" ] && [ "$(pictures)" -le 0 ] && ! { [ "$1" = restarted ] && logged_in; }; }; do
-    nap 1; i=$((i + 1)); now=$(pgrep -x WindowServer)
+    nap 1; i=$((i + 1)); now=$(pgrep -x -u _windowserver WindowServer)
     [ -n "$now" ] || continue                   # gone: a crash (another one follows) or the end of a shutdown
     [ -z "$ws" ] || [ "$now" = "$ws" ] || [ $i -le 8 ] || { crashed=1; seen=0; }
     ws=$now
     [ $crashed = 0 ] && [ "$(pictures)" -gt 0 ] && seen=1
   done
   frames=$(pictures); blank=$(rd nvaccel_iop_blank)
-  if [ $crashed = 0 ] && [ -n "$ws" ] && [ "$(pgrep -x WindowServer)" = "$ws" ] && [ "$frames" -gt 0 ]; then
+  if [ $crashed = 0 ] && [ -n "$ws" ] && [ "$(pgrep -x -u _windowserver WindowServer)" = "$ws" ] && [ "$frames" -gt 0 ]; then
     echo 0 > "$TRIES"; say "the card draws the desktop ($frames frames with a picture so far)"
   elif [ "$1" = restarted ] && logged_in; then echo 0 > "$TRIES"; say "somebody logged in while this was checking; counted as working"
   else say "the login window did not settle (process ${ws:-none}, frames with a picture $frames of $((frames + ${blank:-0}))); attempt $((tries + 1)) of 2"; fi
@@ -108,6 +118,7 @@ run() {
     sleep 1
   done
   keep_power
+  [ ! -e "$NOBOOST" ] || wr nvrml_boost=0
   [ "$(rd nvrml_hold)" = 1 ] && held=1
   if [ $held = 0 ] && logged_in; then
     say "somebody logged in before the card was ready; the card takes over at the next logout"
@@ -153,6 +164,6 @@ P
     chmod 644 "$PLIST"; [ -n "$R" ] || chown root:wheel "$PLIST"
     echo "installed; it runs at the next start";;
   remove) launchctl bootout "system/$LABEL" 2>/dev/null
-    rm -f "$PLIST" "$TRIES" "$POWER" "$DIR/legacyrm_desktop.sh"; echo "removed";;
+    rm -f "$PLIST" "$TRIES" "$POWER" "$NOBOOST" "$DIR/legacyrm_desktop.sh"; echo "removed";;
   *) echo "usage: legacyrm_desktop.sh install|remove|status|retry|run|power-limit WATTS|set SETTING on|off" >&2; exit 2;;
 esac

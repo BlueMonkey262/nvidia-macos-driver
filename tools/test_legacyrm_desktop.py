@@ -18,7 +18,7 @@ case $1 in
 esac'''
 
 
-def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', blank='1', cmd='run', logout=False, term=False, crash_loop=False, late=0, kept=None, more=(), video=None):
+def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', blank='1', cmd='run', logout=False, term=False, crash_loop=False, late=0, kept=None, more=(), video=None, noboost=False):
     with tempfile.TemporaryDirectory() as d:
         t = pathlib.Path(d); (t / 'bin').mkdir(); (t / 'sys').mkdir()
         keep = t / 'root/Library/NullMoth/legacyrm'; keep.mkdir(parents=True); (t / 'root/Library/LaunchDaemons').mkdir()
@@ -35,12 +35,13 @@ def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, cras
         if kept is not None: (keep / 'power-limit').write_text(kept + '\n')
         conf = t / 'root/usr/local/etc/nvencvt.conf'
         if video is not None: conf.parent.mkdir(parents=True); conf.write_text(video)
+        if noboost: (keep / 'boost-off').touch()
         if tries is not None: (keep / 'desktop-tries').write_text(tries + '\n')
         (t / 'user').write_text(user + '\n'); (t / 'ws').write_text('100\n')
         kill = 'echo killed >> "$T/kills"; echo 200 > "$T/ws"' + ('; touch "$T/crash"' if crash else '') + ('; touch "$T/dock"' if login_at_kill else '')
         tools = {'sysctl': SYSCTL, 'sleep': '[ -e "$T/late" ] && { echo x >> "$T/late_naps"; [ "$(wc -l < "$T/late_naps")" -lt "$(cat "$T/late")" ] || echo 50 > "$T/sys/debug.nvaccel_iop_ok"; }; [ -e "$T/term" ] && { echo x >> "$T/naps"; [ "$(wc -l < "$T/naps")" -ge 10 ] && { : > "$T/ws"; kill -TERM $PPID; exec /usr/bin/sleep 3; }; }; if [ -e "$T/logout" ]; then echo root > "$T/user"; [ -e "$T/dock" ] && mv "$T/dock" "$T/gone"; mv "$T/logout" "$T/out"; elif [ -e "$T/dock" ] || [ "$(cat "$T/user")" != root ]; then exec /bin/sleep 0.2; fi; [ -e "$T/crash" ] && echo $RANDOM$RANDOM > "$T/ws"; :', 'logger': ':', 'sync': ':', 'launchctl': ':',
                  'stat': 'cat "$T/user"', 'killall': kill,
-                 'pgrep': 'case $2 in Dock) [ -e "$T/dock" ];; WindowServer) cat "$T/ws";; esac'}
+                 'pgrep': 'case $* in *Dock) [ -e "$T/dock" ];; *WindowServer) cat "$T/ws";; esac'}
         for n, b in tools.items():
             p = t / 'bin' / n; p.write_text('#!/bin/bash\n' + b + '\n'); p.chmod(0o755)
         s = t / 's.sh'; s.write_text(SCRIPT.read_text().replace('PATH=/usr/bin:/bin:/usr/sbin:/sbin;', f'PATH={t}/bin:/usr/bin:/bin;', 1))
@@ -48,7 +49,7 @@ def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, cras
         r = subprocess.run((['timeout', '2'] if stays else []) + ['bash', str(s), cmd, *more], capture_output=True, text=True, timeout=90,
                            env={**os.environ, 'T': str(t), 'NULLMOTH_DESKTOP_ROOT': str(t / 'root'), 'NULLMOTH_DESKTOP_WAIT': '3'})
         rd = lambda p: p.read_text() if p.exists() else ''
-        return dict(video=rd(conf).splitlines(), power=rd(t / 'sys/debug.nvrml_power_limit').strip(), kept=rd(keep / 'power-limit').strip(), err=r.stderr, rc='waiting' if r.returncode == 124 else r.returncode, out=r.stdout, kills=rd(t / 'kills').count('killed'), tries=rd(keep / 'desktop-tries').strip(), writes=rd(t / 'writes').split(),
+        return dict(boost=rd(t / 'sys/debug.nvrml_boost').strip(), noboost=(keep / 'boost-off').exists(), video=rd(conf).splitlines(), power=rd(t / 'sys/debug.nvrml_power_limit').strip(), kept=rd(keep / 'power-limit').strip(), err=r.stderr, rc='waiting' if r.returncode == 124 else r.returncode, out=r.stdout, kills=rd(t / 'kills').count('killed'), tries=rd(keep / 'desktop-tries').strip(), writes=rd(t / 'writes').split(),
                     plist=(t / 'root/Library/LaunchDaemons/com.nullmoth.legacyrm-desktop.plist').exists())
 
 
@@ -109,4 +110,11 @@ r = switch('hevc_encoder', 'on', video=mine); arm('and on again', r['rc'] == 0 a
 r = switch('video_decoder', 'on', video='NVENCVT_NO_DEC=1\n'); arm('the last line can go', r['rc'] == 0 and r['video'] == [], r)
 for bad in (('x', 'on'), ('hevc_encoder', 'maybe'), ('hevc_encoder',), ()):
     r = switch(*bad, video=mine); arm(f'{bad} is refused and changes nothing', r['rc'] == 1 and r['video'] == mine.splitlines(), r)
+b = {'nvrml_boost': '1'}
+r = switch('boost', 'off', sysctls=b); arm('boost off is set and kept', r['rc'] == 0 and r['boost'] == '0' and r['noboost'] and not r['video'], r)
+r = switch('boost', 'on', sysctls={'nvrml_boost': '0'}, noboost=True); arm('boost on again', r['rc'] == 0 and r['boost'] == '1' and not r['noboost'], r)
+r = switch('boost', 'off'); arm('a card without the switch says so', r['rc'] == 1 and not r['noboost'] and r['err'], r)
+r = switch('boost', '', sysctls=b); arm('boost needs on or off', r['rc'] == 1 and r['boost'] == '1' and not r['noboost'], r)
+r = run(sysctls={**b, **held}, noboost=True); arm('boost off is set again at the start', r['boost'] == '0' and r['tries'] == '0', r)
+r = run(sysctls={**b, **held}); arm('and left alone otherwise', r['boost'] == '1' and r['writes'] == want + ['debug.nvrml_hold=0'], r)
 print(f'{fails} failed'); sys.exit(1 if fails else 0)

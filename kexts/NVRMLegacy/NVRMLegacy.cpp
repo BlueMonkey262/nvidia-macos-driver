@@ -244,6 +244,9 @@ public:
     unsigned status(char *b, unsigned cap);
     int powerLimit(NvU32 want, NvU32 *is);
     int powerLimitLocked(NvU32 want, NvU32 *is);
+    int boost(int set, int *is);
+    int boostLocked(int set, int *is);
+    void eccReadLocked(NvrmlStatus *s);
     bool powerRangeLocked(NvU32 *lo, NvU32 *def, NvU32 *hi);
     int fPolicy = -2;                                        // the board's power policy; -2: not looked for yet
     void sysctlsGone();
@@ -561,6 +564,9 @@ void NVRMLegacy::statusReadLocked()
     }
     NvU32 limit = 0;
     if (powerLimitLocked(0, &limit) == 0 && limit) nvrml_st_set(&s, NVRML_ST_MWLIM, limit);
+    int may = 0;
+    if (boostLocked(-1, &may) == 0) nvrml_st_set(&s, NVRML_ST_BOOST, (NvU32)may);
+    eccReadLocked(&s);
     for (int i = 0; i < 2; i++) {                            // 0x1000: twice the shader clock; 0x10: memory; kHz
         struct { NvU32 flags, domain, actual, target, source; } k = { 0, i ? 0x10u : 0x1000u, 0, 0, 0 };
         struct { NvU32 flags, n; NvP64 list; } g = { 0, 1, NV_PTR_TO_NvP64(&k) };
@@ -653,10 +659,56 @@ int NVRMLegacy::powerLimit(NvU32 want, NvU32 *is)
     return rc;
 }
 
+// Clocks above the rated ones. The RM asks several clients in turn; the global one (2) is what a tool of the user's sets:
+// 0 leaves the card alone, 2 keeps it at the rated clock. `set` < 0 only reads. 1 = the card may boost.
+int NVRMLegacy::boostLocked(int set, int *is)
+{
+    struct { NvU32 client, action; } q = { 2, 0 };
+    if (!statusOpenLocked()) return ENXIO;
+    if (set >= 0) {
+        q.action = set ? 0 : 2;
+        const NV_STATUS st = NvRmControl(fStClient, kStSubdevice, 0x2080206f /* PERF_RATED_TDP_SET_CONTROL */, &q, sizeof q);
+        LOG("boost clocks %s: 0x%x", set ? "on" : "off", st);
+        if (st != NV_OK) return st == NV_ERR_NOT_SUPPORTED ? ENOTSUP : EIO;
+        q = { 2, 0 };
+    }
+    if (NvRmControl(fStClient, kStSubdevice, 0x2080206e /* PERF_RATED_TDP_GET_CONTROL */, &q, sizeof q) != NV_OK) return ENOTSUP;
+    *is = q.action != 2;
+    return set >= 0 && *is != (set != 0) ? EIO : 0;
+}
+
+int NVRMLegacy::boost(int set, int *is)
+{
+    IOLockLock(fStLock);
+    const int rc = boostLocked(set, is);
+    IOLockUnlock(fStLock);
+    return rc;
+}
+
+// Error correction of the card's memories: on now, the setting for the next start of the card, errors since then.
+void NVRMLegacy::eccReadLocked(NvrmlStatus *s)
+{
+    struct Unit { NvU8 enabled, supported, pad[6]; NvU64 dbe, dbeKept, sbe, sbeKept; };
+    struct Ecc { Unit unit[9]; NvU32 flags, pad; };
+    static_assert(sizeof(Ecc) == 0x170, "the 387 RM's ECC status");
+    struct { NvU32 now, factory; } c = { ~0u, ~0u };
+    if (NvRmControl(fStClient, kStSubdevice, 0x20800133 /* GPU_QUERY_ECC_CONFIGURATION */, &c, sizeof c) == NV_OK && c.now <= 1) nvrml_st_set(s, NVRML_ST_ECCNEXT, c.now);
+    Ecc *e = (Ecc *)IOMalloc(sizeof *e);
+    if (!e) return;
+    bzero(e, sizeof *e);
+    if (NvRmControl(fStClient, kStSubdevice, 0x2080012f /* GPU_QUERY_ECC_STATUS */, e, sizeof *e) == NV_OK) {
+        bool any = false, on = false; NvU64 bad = 0, fixed = 0;
+        for (const Unit &u : e->unit) if (u.supported) { any = true; if (u.enabled) { on = true; bad += u.dbe; fixed += u.sbe; } }
+        if (any) nvrml_st_set(s, NVRML_ST_ECC, on);
+        if (on) { nvrml_st_set(s, NVRML_ST_ECCBAD, bad > 0xffffffffu ? 0xffffffffu : (NvU32)bad); nvrml_st_set(s, NVRML_ST_ECCFIXED, fixed > 0xffffffffu ? 0xffffffffu : (NvU32)fixed); }
+    }
+    IOFree(e, sizeof *e);
+}
+
 static NVRMLegacy *gStatusOf;                                // set before the sysctl is registered, cleared after it is gone
 static int statusSysctl SYSCTL_HANDLER_ARGS
 {
-    char b[320];
+    char b[512];
     if (req->newptr) return EPERM;
     if (!gStatusOf) return ENXIO;
     return SYSCTL_OUT(req, b, gStatusOf->status(b, sizeof b) + 1);
@@ -686,12 +738,23 @@ static int powerSysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvrml_power_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, powerSysctl, "I", "power limit of the card in mW");
 
+static int boostSysctl SYSCTL_HANDLER_ARGS
+{
+    if (!gStatusOf) return ENXIO;
+    int v = 0, rc = gStatusOf->boost(-1, &v), is = 0;
+    if (rc) return rc;
+    rc = sysctl_handle_int(oidp, &v, 0, req);
+    if (rc || !req->newptr) return rc;
+    return v == 0 || v == 1 ? gStatusOf->boost(v, &is) : EINVAL;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrml_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, boostSysctl, "I", "1: clocks above the rated one are allowed");
+
 void NVRMLegacy::sysctlsGone()
 {
     if (!fSysctl) return;
     sysctl_unregister_oid(&sysctl__debug_nvrml_hold);
     sysctl_unregister_oid(&sysctl__debug_nvrml_calls);
-    if (gStatusOf == this) { sysctl_unregister_oid(&sysctl__debug_nvrml_status); sysctl_unregister_oid(&sysctl__debug_nvrml_stock); sysctl_unregister_oid(&sysctl__debug_nvrml_power_limit); gStatusOf = nullptr; }
+    if (gStatusOf == this) { sysctl_unregister_oid(&sysctl__debug_nvrml_status); sysctl_unregister_oid(&sysctl__debug_nvrml_stock); sysctl_unregister_oid(&sysctl__debug_nvrml_power_limit); sysctl_unregister_oid(&sysctl__debug_nvrml_boost); gStatusOf = nullptr; }
     fSysctl = false;
 }
 
@@ -725,7 +788,7 @@ bool NVRMLegacy::start(IOService *provider)
     PE_parse_boot_argn("nvrmlearly", &early, sizeof early);
     sysctl_register_oid(&sysctl__debug_nvrml_hold);
     sysctl_register_oid(&sysctl__debug_nvrml_calls);
-    if (!gStatusOf) { gStatusOf = this; sysctl_register_oid(&sysctl__debug_nvrml_status); sysctl_register_oid(&sysctl__debug_nvrml_stock); sysctl_register_oid(&sysctl__debug_nvrml_power_limit); }
+    if (!gStatusOf) { gStatusOf = this; sysctl_register_oid(&sysctl__debug_nvrml_status); sysctl_register_oid(&sysctl__debug_nvrml_stock); sysctl_register_oid(&sysctl__debug_nvrml_power_limit); sysctl_register_oid(&sysctl__debug_nvrml_boost); }
     fSysctl = true;
     if (hybrid && accel && early && OSCompareAndSwap(0, 1, &gHold)) { fHolding = true; getResourceService()->adjustBusy(1); }
     thread_t t;
