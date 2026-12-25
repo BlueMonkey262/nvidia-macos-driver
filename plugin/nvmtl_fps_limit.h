@@ -97,8 +97,12 @@ static inline uint64_t nvmtl_fps_pace(nvmtl_fps_pacer *p, uint64_t now_ns)
    average number of threads that stood waiting. NVMTL_FPS_ADAPT=0 leaves it out; a limit the user set replaces it. */
 #define NVMTL_FPS_ADAPT_FLOOR 50
 #define NVMTL_FPS_ADAPT_WINDOW_NS 250000000ull
-#define NVMTL_FPS_ADAPT_BUSY 0.75   /* threads waiting, averaged over a window: one step down */
-#define NVMTL_FPS_ADAPT_CALM 0.25   /* below this for a while: one step up */
+/* Threads waiting, by measurement (Minecraft, 3 cores, streamed, P100): 60 pictures a second 0.5 with half the
+   processor idle, 80: 1.35 and the world logic waits 8 % of the time, 120 or no limit: 3 and it waits 75 %. Short waits are
+   normal, and garbage collection makes single windows of 3, so one window alone decides nothing. */
+#define NVMTL_FPS_ADAPT_FULL 2.5    /* in two windows running: one step down */
+#define NVMTL_FPS_ADAPT_BUSY 1.75   /* in the middle of the last four: one step down */
+#define NVMTL_FPS_ADAPT_CALM 0.9    /* in the middle of the last four, for a while: one step up */
 
 /* Which commits are a new picture, for applications that show their pictures themselves (Vulkan games: MoltenVK calls
    -[CAMetalDrawable present], the command buffer never hears of it). A window has at most 3 drawables and every picture goes
@@ -115,7 +119,7 @@ static inline int nvmtl_fps_picture(nvmtl_fps_pictures *p, uint32_t surface, uin
 }
 
 typedef struct {
-    int hz, step, calm, calm_needed, since_up;
+    int hz, step, calm, calm_needed, since_up, looks; double last[4];
     uint64_t at_ns, ready_ns, ran_ns;
     nvmtl_fps_pacer pacer;
 } nvmtl_fps_adapt;
@@ -135,19 +139,29 @@ static inline int nvmtl_fps_adapt_look(nvmtl_fps_adapt *a, uint64_t now, uint64_
     const uint64_t dt = now - a->at_ns; const int first = !a->at_ns, step = a->step;
     const double waiting = ((double)(ready_ns - a->ready_ns) - (double)(ran_ns - a->ran_ns)) / (double)(dt ? dt : 1);
     a->at_ns = now; a->ready_ns = ready_ns; a->ran_ns = ran_ns;
-    if (first || dt > 8 * NVMTL_FPS_ADAPT_WINDOW_NS) return 0;      /* nothing was drawn for a while: the average says nothing */
+    if (first || dt > 8 * NVMTL_FPS_ADAPT_WINDOW_NS) { a->looks = 0; return 0; }    /* nothing was drawn for a while: the average says nothing */
     if (a->since_up < 1 << 20) a->since_up++;
-    if (waiting > NVMTL_FPS_ADAPT_BUSY) {
+    const double before = a->looks ? a->last[(a->looks - 1) & 3] : 0;
+    a->last[a->looks++ & 3] = waiting;
+    double lo = a->last[0], hi = lo, middle = lo;                   /* the middle of the last four: without the largest and the smallest */
+    if (a->looks >= 4) {
+        for (int i = 1; i < 4; i++) { const double w = a->last[i]; middle += w; if (w < lo) lo = w; if (w > hi) hi = w; }
+        middle = (middle - lo - hi) / 2;
+    }
+    const int full = before > NVMTL_FPS_ADAPT_FULL && waiting > NVMTL_FPS_ADAPT_FULL;
+    if (!full && a->looks < 4) return 0;
+    if (full || middle > NVMTL_FPS_ADAPT_BUSY) {
         a->calm = 0;
         if (a->step == 0 || a->hz / (a->step + 1) >= NVMTL_FPS_ADAPT_FLOOR) {
             /* the last step up brought the waiting back at once: stay longer next time instead of swinging */
-            if (a->since_up <= 8) a->calm_needed = a->calm_needed < 64 ? a->calm_needed * 2 : 64;
+            if (a->since_up <= 12) a->calm_needed = a->calm_needed < 64 ? a->calm_needed * 2 : 64;
             else if (a->since_up > 240) a->calm_needed = 8;
             a->step++;
         }
-    } else if (waiting >= NVMTL_FPS_ADAPT_CALM) a->calm = 0;
+    } else if (middle >= NVMTL_FPS_ADAPT_CALM) a->calm = 0;
     else if (a->step && ++a->calm >= a->calm_needed) { a->calm = 0; a->step--; a->since_up = 0; }
     if (a->step == step) return 0;
+    a->looks = 0;                                                   /* what was seen at the old rate says nothing about the new one */
     nvmtl_fps_pacer_init(&a->pacer, nvmtl_fps_adapt_limit(a));
     return 1;
 }
