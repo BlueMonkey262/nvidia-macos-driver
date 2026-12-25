@@ -488,10 +488,18 @@ static dispatch_queue_t nvmtl_ws_root_queue(void) {
         dispatch_queue_t (*make)(const char *, unsigned long, const pthread_attr_t *, dispatch_block_t) = dlsym(RTLD_DEFAULT, "dispatch_pthread_root_queue_create");
         int policy = 0; struct sched_param like;
         pthread_t (*mainThread)(void) = dlsym(RTLD_DEFAULT, "pthread_main_thread_np");
-        if (make && mainThread && !pthread_getschedparam(mainThread(), &policy, &like)) root = make("nvmtl.windowserver", 0, NULL, ^{
-            const int rc = pthread_setschedparam(pthread_self(), policy, &like);
-            if (rc) nvlog("WindowServer's queues: scheduling %d/%d refused (%d)", policy, like.sched_priority, rc);
-        });
+        // The threads are also made with it: one that starts at 31 and then raises itself first has to get a core at 31. They
+        // end after a few seconds without work, so the first frame after a still desktop waited 50-180 ms on a busy machine.
+        pthread_attr_t made; pthread_attr_init(&made);
+        if (make && mainThread && !pthread_getschedparam(mainThread(), &policy, &like)) {
+            pthread_attr_setinheritsched(&made, PTHREAD_EXPLICIT_SCHED); pthread_attr_setschedpolicy(&made, policy);
+            pthread_attr_setschedparam(&made, &like);
+            root = make("nvmtl.windowserver", 0, &made, ^{
+                const int rc = pthread_setschedparam(pthread_self(), policy, &like);
+                if (rc) nvlog("WindowServer's queues: scheduling %d/%d refused (%d)", policy, like.sched_priority, rc);
+            });
+        }
+        pthread_attr_destroy(&made);
         nvlog("WindowServer's queues: %s (%d/%d)", root ? "threads at its own priority" : "ordinary threads", policy, root ? like.sched_priority : 0);
     });
     return root;
