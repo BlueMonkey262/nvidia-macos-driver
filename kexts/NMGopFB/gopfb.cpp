@@ -33,6 +33,7 @@
 #include <pexpert/pexpert.h>
 #include <kern/thread_call.h>
 #include <libkern/version.h>
+#include <sys/sysctl.h>
 #include "nvrm_vram_abi.h"
 #include "nm_hybrid.h"
 #include "nm_hybrid_abi.h"
@@ -41,6 +42,11 @@
 
 #include <architecture/i386/pio.h>
 #define GFBLOG(fmt, ...) IOLog("NMGopFB: " fmt "\n", ##__VA_ARGS__)
+
+// 1: a virtual machine's screen goes to sleep the way IOGraphicsFamily does it, which tells WindowServer. With 0 the change
+// is only acknowledged: the screen is off and WindowServer goes on drawing for it (a locked desktop's video wallpaper too).
+static int gScreenSleep = 1;
+SYSCTL_INT(_debug, OID_AUTO, nmgop_screen_sleep, CTLFLAG_RW | CTLFLAG_LOCKED, &gScreenSleep, 0, "screen sleep reaches WindowServer");
 
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
@@ -72,6 +78,7 @@ class NMGopFB : public IOFramebuffer {
     thread_call_t fVblTimer = nullptr;
     uint64_t fVblNext = 0;
     volatile bool fStopping = false;
+    bool fVmScreen = false;
     uint64_t fPhys = 0;
     uint32_t fWidth = 0, fHeight = 0, fRowBytes = 0;
     int fHyLevel = 0;
@@ -202,7 +209,12 @@ public:
     IOReturn setApertureEnable(IOPixelAperture, IOOptionBits) override { return kIOReturnSuccess; }
     IOReturn setStartupDisplayMode(IODisplayModeID, IOIndex) override { return kIOReturnSuccess; }
     // Same power handling as NMIntelFB and NVRMFB, which share the controller (IOFBDependentID): acknowledge at once.
-    IOReturn setPowerState(unsigned long ordinal, IOService *) override {
+    IOReturn setPowerState(unsigned long ordinal, IOService *whom) override {
+        if (gScreenSleep && fVmScreen) {   // a controller of its own: nothing else waits on it (setAttribute sends the events)
+            const IOReturn r = IOFramebuffer::setPowerState(ordinal, whom);
+            GFBLOG("screen power %lu, %d", ordinal, (int)r);
+            return r;
+        }
         handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
         return kIOPMAckImplied;
     }
@@ -425,6 +437,8 @@ bool NMGopFB::start(IOService *provider)
         // virtual machine's display is screen 0 of its own group; NVAccel knows it by its class and keeps it as head 4.
         setProperty("IOFBDependentID", 0x4E56524D00000005ull, 64);
         setProperty("IOFBDependentIndex", 0ull, 32);
+        fVmScreen = true;
+        sysctl_register_oid(&sysctl__debug_nmgop_screen_sleep);
         publishTiming();
         pointerInit();
         startInLastMode();
@@ -471,6 +485,7 @@ bool NMGopFB::takeCardName()
 
 void NMGopFB::stop(IOService *provider)
 {
+    if (fVmScreen) sysctl_unregister_oid(&sysctl__debug_nmgop_screen_sleep);
     fStopping = true;
     if (fCardCall) { thread_call_cancel(fCardCall); while (!thread_call_free(fCardCall)) { thread_call_cancel(fCardCall); IOSleep(5); } fCardCall = nullptr; }
     if (fKeepCall) { thread_call_cancel(fKeepCall); while (!thread_call_free(fKeepCall)) { thread_call_cancel(fKeepCall); IOSleep(5); } fKeepCall = nullptr; }

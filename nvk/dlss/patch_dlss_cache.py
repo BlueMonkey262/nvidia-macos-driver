@@ -725,20 +725,27 @@ edit("src/nouveau/vulkan/nvk_cmd_dispatch.c",
       assert(qmd_size_B <= sizeof(qmd));""")
 
 
-# 2 MB pages for large compute buffers (NVK_HUGEPAGE=1, opt-in). CUDA maps big cuMemAlloc ranges with 2 MB
+# 2 MB pages for large compute buffers (NVK_HUGEPAGE=1; Pascal behind the legacy bridge from 32 MB on by itself). CUDA maps big cuMemAlloc ranges with 2 MB
 # pages; a 4.7 GB model streamed every token through 64 KB pages costs TLB reach. Only plain VRAM buffers
 # (pte_kind 0, not tiled) of at least 2 MB; both the physical allocation and its VA start on 2 MB.
+# A build without the legacy bridge's patches has no nvrm_xnu_is_legacy(): there nothing is on by itself.
+LEGACY = "nvrm_xnu_is_legacy()" if "nvrm_xnu_is_legacy()" in open(
+    os.path.join(root, "src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c")).read() else "false"
 edit("src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c",
      "\t\tnvbig_va_align_B = MAX2(va_align_B, NVK_NV_BIG_PAGE_B);\n\t}\n",
      "\t\tnvbig_va_align_B = MAX2(va_align_B, NVK_NV_BIG_PAGE_B);\n\t}\n"
+     "\t/* 2 MB pages. Pascal behind the legacy bridge uses them for large untiled blocks without being asked: a language\n"
+     "\t * model writes 1.0 % (1 GB) to 1.5 % (7 GB) faster on GP100. From 32 MB on, rounding up costs little memory.\n"
+     "\t * NVK_HUGEPAGE=0 / 1 forces them off / on for everything from 2 MB. */\n"
      "\tstatic int nvhuge_on = -1;\n"
-     "\tif (nvhuge_on < 0) { const char *e = getenv(\"NVK_HUGEPAGE\"); nvhuge_on = (e && *e == '1') ? 1 : 0; }\n"
-     "\tconst bool nvhuge = nvhuge_on && !isSystemMem && pte_kind == 0 && tile_mode == 0 &&\n"
-     "\t                    size_B >= (2ull << 20);\n"
+     "\tif (nvhuge_on < 0) { const char *e = getenv(\"NVK_HUGEPAGE\"); nvhuge_on = (e && *e) ? (*e == '1' ? 1 : 0) : 2; }\n"
+     "\tconst bool nvhuge = !isSystemMem && pte_kind == 0 && tile_mode == 0 &&\n"
+     "\t                    (nvhuge_on == 1 ? size_B >= (2ull << 20) :\n"
+     "\t                     nvhuge_on == 2 && @@LEGACY@@ && nvkmd_nvrm_vram_big() && size_B >= (32ull << 20));\n"
      "\tif (nvhuge) {\n"
      "\t\tsize_B = align64(size_B, 2ull << 20);\n"
      "\t\tnvbig_va_align_B = MAX2(nvbig_va_align_B, 2ull << 20);\n"
-     "\t}\n")
+     "\t}\n".replace("@@LEGACY@@", LEGACY))
 edit("src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c",
      "\t\t\t\tparams.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);\n\t\t\t}\n",
      "\t\t\t\tparams.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);\n\t\t\t}\n"
@@ -747,6 +754,19 @@ edit("src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c",
      "\t\t\t\tparams.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _HUGE);\n"
      "\t\t\t\tparams.attr2 |= DRF_DEF(OS32, _ATTR2, _PAGE_SIZE_HUGE, _2MB);\n"
      "\t\t\t}\n")
+edit("src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c",
+     "   NV_STATUS nvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys, hClass, &params);\n",
+     "\tconst NV_MEMORY_ALLOCATION_PARAMS asked = params;   /* the RM writes its answer into params */\n"
+     "   NV_STATUS nvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys, hClass, &params);\n"
+     "\tif (nvRes != NV_OK && nvhuge) {\n"
+     "\t\t/* no free run of 2 MB pages left: 64 KB pages, as without them */\n"
+     "\t\tparams = asked;\n"
+     "\t\tparams.attr &= ~(0x3u << 23);\n"
+     "\t\tparams.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);\n"
+     "\t\tparams.attr2 &= ~DRF_SHIFTMASK(NVOS32_ATTR2_PAGE_SIZE_HUGE);\n"
+     "\t\thMemoryPhys = 0;\n"
+     "\t\tnvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys, hClass, &params);\n"
+     "\t}\n")
 
 # Kernels declared static (file-local __global__) are local ELF symbols in nvcc's output; the CUDA driver still
 # finds them by name. The entry marker is STO_CUDA_ENTRY (0x10) in st_other. Without this, every static kernel in

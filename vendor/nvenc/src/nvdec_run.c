@@ -9,6 +9,10 @@
 #include "nvdec_drv.h"
 
 enum { TRIES = 6 };
+// How long a picture may take before the engine counts as stopped. Everybody's video stands still meanwhile. The longest good
+// 4K picture took 29 ms with three programs decoding beside a fourth, 96 ms beside heavy copying (P100, 2600 pictures).
+// A picture sent again gets longer: a machine slower than that must not reset the engine over and over.
+enum { WAIT_MS = 200, WAIT_AGAIN_MS = 400 };
 
 bool nvdec_run(Chan *c, const RmMem *sem, NvU32 *semval, const RmMem *status, unsigned *again)
 {
@@ -25,7 +29,7 @@ bool nvdec_run(Chan *c, const RmMem *sem, NvU32 *semval, const RmMem *status, un
         bool busy; NvU32 before = chan_resets(c, &busy);
         for (int n = 0; busy && n < 400; n++) { usleep(500); before = chan_resets(c, &busy); }
         if (chan_submit(c)) return false;
-        const bool done = gpu_wait32_for(sv, val, 400);
+        const bool done = gpu_wait32_for(sv, val, i ? WAIT_AGAIN_MS : WAIT_MS);
         const NvU32 err = done ? st->error_status : 0;
         // A picture cut short by another program's reset is reported complete, without an error and with every block decoded.
         const bool late = busy, cut = chan_resets(c, &busy) != before || late;

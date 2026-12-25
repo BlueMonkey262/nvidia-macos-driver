@@ -15,7 +15,8 @@ ROOT = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__
 # The kexts the package ships (kexts/NVRM/fb and kexts/NVRM/agdc are older copies that no build uses).
 SOURCES = ["kexts/NVRM/NVRM.cpp", "kexts/NVRM/os-xnu2.cpp", "kexts/NVRM/os-nvkms-xnu.cpp", "kexts/NVRM/nvrm_surfshare.cpp",
            "kexts/NVRM/accel/nvrm-accel.cpp", "kexts/NVRMFB/fb/nvrm-fb.cpp", "kexts/NVRMAGDC/nvrm-agdc.cpp",
-           "kexts/NMIntelFB/intelfb.cpp", "kexts/NVRMLegacy/NVRMLegacy.cpp"]
+           "kexts/NMIntelFB/intelfb.cpp", "kexts/NVRMLegacy/NVRMLegacy.cpp",
+           "kexts/NMGopFB/gopfb.cpp"]
 # Writable sysctls: root-only (no CTLFLAG_ANYBODY), each a display or WindowServer-path switch support asks users to
 # set with sudo. Reviewed 2.6.6.
 WRITABLE = {"nvrmfb_backlight_restore", "nvaccel_igpu", "nvaccel_iop", "nvaccelfb", "nvaccel_vm_sticky", "nvaccel_iop_flip", "nvaccel_surface_gpu_on",
@@ -39,7 +40,9 @@ WRITABLE = {"nvrmfb_backlight_restore", "nvaccel_igpu", "nvaccel_iop", "nvaccelf
             # Clocks above the rated one, 0 or 1; root-only.
             "nvrml_boost",
             # Lets the window server start (any other value is ignored), and clears the call counters; root-only.
-            "nvrml_hold", "nvrml_calls"}
+            "nvrml_hold", "nvrml_calls",
+            # Whether a virtual machine's screen tells the window server that it sleeps, read only as zero/non-zero; root-only.
+            "nmgop_screen_sleep"}
 # Read-only diagnostics that print physical addresses or memory: registered only with boot-arg nvrmdiag=1, root only.
 PHYSICAL = {"nvrm_watchpage", "nvrm_physmap", "nvrm_pvsentinel", "nvrm_winwhy", "nvrm_pvchain", "nvrm_winraw"}
 DECL = re.compile(r"SYSCTL_(?:INT|UINT|QUAD|PROC|STRING|OPAQUE|LONG|ULONG)\s*\(\s*_debug\s*,\s*OID_AUTO\s*,\s*(\w+)\s*,(.*?)\)\s*;", re.S)

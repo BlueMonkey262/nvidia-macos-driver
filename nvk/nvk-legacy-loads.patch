@@ -1,0 +1,368 @@
+diff -urN a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -577,6 +577,9 @@
+         pass!(s, opt_copy_prop);
+         pass!(s, opt_dce);
+         pass!(s, opt_out);
++        if nak.sm >= 50 && nak.sm < 70 {
++            pass!(s, opt_lop2_to_lop3);
++        }
+         pass!(s, legalize);
+         pass!(s, opt_dce);
+         if split != 0 {
+@@ -641,7 +644,13 @@
+         if pick && nir.info.stage() == MESA_SHADER_COMPUTE {
+             let b = build(false, 0);
+             let spills = |x: &ShaderInfo| x.num_spills_to_mem + x.num_fills_from_mem + x.num_spills_to_reg;
+-            if b.info.max_warps_per_sm >= a.info.max_warps_per_sm
++            // Maxwell and Pascal: short matrix kernels wait for their loads, and starting all of them first gains more than
++            // the additional warps do (measured on GP100: 24 warps with loads first beat 32, and 28 beat 64).
++            let enough = nak.sm >= 50
++                && nak.sm < 70
++                && b.info.max_warps_per_sm >= 24
++                && b.info.num_static_cycles * 100 < a.info.num_static_cycles * 97;
++            if (b.info.max_warps_per_sm >= a.info.max_warps_per_sm || enough)
+                 && spills(&b.info) <= spills(&a.info)
+                 && b.info.num_static_cycles < a.info.num_static_cycles
+             {
+diff -urN a/src/nouveau/compiler/nak/opt_instr_sched_common.rs b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+--- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs
++++ b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+@@ -305,6 +305,16 @@
+         // Memory ops
+         Op::Ldc(_) | Op::Ldcg(_) => 4,
+ 
++        Op::Ld(ld)
++            if sm.sm() >= 50
++                && sm.sm() < 70
++                && matches!(ld.access.space, MemSpace::Global(_)) =>
++        {
++            // Even a hit in the first cache takes far more than the 32 below on
++            // Maxwell and Pascal.  Anything from 100 to 400 measured the same.
++            200
++        }
++
+         Op::Ld(_)
+         | Op::Ldsm(_)
+         | Op::Movm(_)
+diff -urN a/src/nouveau/compiler/nak/opt_lop.rs b/src/nouveau/compiler/nak/opt_lop.rs
+--- a/src/nouveau/compiler/nak/opt_lop.rs
++++ b/src/nouveau/compiler/nak/opt_lop.rs
+@@ -264,6 +264,162 @@
+     }
+ }
+ 
++/// The operands of two OpLop2s that can become one OpLop3
++struct Lop2Pair {
++    op: LogicOp3,
++    regs: [Option<Src>; 3],
++    imm: Option<u32>,
++    reg_imm: Option<u32>,
++}
++
++fn lop2_pair(outer: &OpLop2, inner: &OpLop2, inner_idx: usize) -> Option<Lop2Pair> {
++    let all = [&inner.srcs[0], &inner.srcs[1], &outer.srcs[1 - inner_idx]];
++    let mut pair = Lop2Pair {
++        op: LogicOp3::new_const(false),
++        regs: [None, None, None],
++        imm: None,
++        reg_imm: None,
++    };
++    // Which source of the new instruction each operand goes to: only the
++    // second one can be an immediate, and only a short one.
++    let mut slot = [usize::MAX; 3];
++    let is_i20 = |i: u32| matches!(i & 0xfff80000, 0 | 0xfff80000);
++    for (i, src) in all.iter().enumerate() {
++        if let SrcRef::Imm32(imm) = src.src_ref {
++            if !src.src_mod.is_none() {
++                return None;
++            }
++            if is_i20(imm) && pair.imm.is_none() {
++                pair.imm = Some(imm);
++                slot[i] = 1;
++            } else if pair.reg_imm.is_none() {
++                pair.reg_imm = Some(imm);
++                slot[i] = 2;
++            } else {
++                return None;
++            }
++        }
++    }
++    for (i, src) in all.iter().enumerate() {
++        match &src.src_ref {
++            SrcRef::Imm32(_) => (),
++            SrcRef::SSA(ssa) if ssa.comps() == 1 && ssa.file() == RegFile::GPR => {
++                let s = (0..3).find(|s| !slot.contains(s)).unwrap();
++                slot[i] = s;
++                pair.regs[s] = Some(src.src_ref.clone().into());
++            }
++            _ => return None,
++        }
++    }
++    let not = all.map(|s| s.src_mod.is_bnot());
++    let eval = |op: LogicOp2, a: u8, b: u8| match op {
++        LogicOp2::And => a & b,
++        LogicOp2::Or => a | b,
++        LogicOp2::Xor => a ^ b,
++        LogicOp2::PassB => b,
++    };
++    let inner_not = outer.srcs[inner_idx].src_mod.is_bnot();
++    pair.op = LogicOp3::new_lut(&|x, y, z| {
++        let s = [x, y, z];
++        let v = |i: usize| if not[i] { !s[slot[i]] } else { s[slot[i]] };
++        let t = eval(inner.op, v(0), v(1));
++        let t = if inner_not { !t } else { t };
++        eval(outer.op, t, v(2))
++    });
++    Some(pair)
++}
++
++/// Maxwell and Pascal have LOP3 too.  Merges an OpLop2 into the only OpLop2
++/// that uses it.  A long immediate has to be in a register for this, which is
++/// only done when several instructions of the block can share it.
++fn merge_lop2(f: &mut Function) {
++    let mut uses: FxHashMap<SSAValue, u32> = FxHashMap::default();
++    for b in &f.blocks {
++        for instr in &b.instrs {
++            instr.for_each_ssa_use(|ssa| *uses.entry(*ssa).or_insert(0) += 1);
++        }
++    }
++    for b in &mut f.blocks {
++        let mut defs: FxHashMap<SSAValue, usize> = FxHashMap::default();
++        let mut pairs: Vec<(usize, usize, Lop2Pair)> = Vec::new();
++        let mut merged: Vec<bool> = vec![false; b.instrs.len()];
++        let mut imms: FxHashMap<u32, u32> = FxHashMap::default();
++        for (ip, instr) in b.instrs.iter().enumerate() {
++            let Op::Lop2(op) = &instr.op else { continue };
++            let Some(dst) = op.dst.as_ssa() else { continue };
++            if !instr.pred.is_true() || dst.file() != RegFile::GPR {
++                continue;
++            }
++            for i in 0..2 {
++                let SrcRef::SSA(ssa) = &op.srcs[i].src_ref else {
++                    continue;
++                };
++                let Some(&d) = defs.get(&ssa[0]) else { continue };
++                if uses.get(&ssa[0]) != Some(&1) || merged[d] {
++                    continue;
++                }
++                let Op::Lop2(inner) = &b.instrs[d].op else { panic!() };
++                if let Some(pair) = lop2_pair(op, inner, i) {
++                    if let Some(imm) = pair.reg_imm {
++                        *imms.entry(imm).or_insert(0) += 1;
++                    }
++                    merged[ip] = true;
++                    pairs.push((ip, d, pair));
++                    break;
++                }
++            }
++            defs.insert(dst[0], ip);
++        }
++        pairs.retain(|(_, _, p)| p.reg_imm.is_none_or(|i| imms[&i] >= 3));
++        if pairs.is_empty() {
++            continue;
++        }
++
++        let mut gone = vec![false; b.instrs.len()];
++        for (_, d, _) in &pairs {
++            gone[*d] = true;
++        }
++        let mut pairs = pairs.into_iter().peekable();
++        let mut imm_regs: FxHashMap<u32, SSAValue> = FxHashMap::default();
++        let mut out = Vec::new();
++        for (ip, mut instr) in std::mem::take(&mut b.instrs).into_iter().enumerate() {
++            if let Some((_, _, pair)) = pairs.next_if(|(i, _, _)| *i == ip) {
++                let mut srcs: [Src; 3] = [0.into(), 0.into(), 0.into()];
++                for (s, r) in srcs.iter_mut().zip(pair.regs) {
++                    if let Some(r) = r {
++                        *s = r;
++                    }
++                }
++                if let Some(imm) = pair.imm {
++                    srcs[1] = imm.into();
++                }
++                if let Some(imm) = pair.reg_imm {
++                    let reg = *imm_regs.entry(imm).or_insert_with(|| {
++                        let reg = f.ssa_alloc.alloc(RegFile::GPR);
++                        out.push(Instr::new(OpCopy {
++                            dst: reg.into(),
++                            src: imm.into(),
++                        }));
++                        reg
++                    });
++                    srcs[2] = reg.into();
++                }
++                let Op::Lop2(op) = &instr.op else { panic!() };
++                instr.op = OpLop3 {
++                    dst: op.dst.clone(),
++                    srcs,
++                    op: pair.op,
++                }
++                .into();
++            }
++            if !gone[ip] {
++                out.push(instr);
++            }
++        }
++        b.instrs = out;
++    }
++}
++
+ impl Shader<'_> {
+     pub fn opt_lop(&mut self) {
+         for f in &mut self.functions {
+@@ -271,4 +427,10 @@
+             pass.run(f);
+         }
+     }
++
++    pub fn opt_lop2_to_lop3(&mut self) {
++        for f in &mut self.functions {
++            merge_lop2(f);
++        }
++    }
+ }
+diff -urN a/src/nouveau/compiler/nak/sm50.rs b/src/nouveau/compiler/nak/sm50.rs
+--- a/src/nouveau/compiler/nak/sm50.rs
++++ b/src/nouveau/compiler/nak/sm50.rs
+@@ -1680,6 +1680,45 @@
+     }
+ }
+ 
++impl SM50Op for OpLop3 {
++    fn legalize(&mut self, b: &mut LegalizeBuilder) {
++        use RegFile::GPR;
++        let [src0, src1, src2] = &mut self.srcs;
++        b.copy_alu_src_if_not_reg(src0, GPR, SrcType::ALU);
++        b.copy_alu_src_if_i20_overflow(src1, GPR, SrcType::ALU);
++        b.copy_alu_src_if_not_reg(src2, GPR, SrcType::ALU);
++    }
++
++    fn encode(&self, e: &mut SM50Encoder<'_>) {
++        // The opcode of the immediate and constant buffer forms is only the
++        // top byte, the truth table is below it.
++        match &self.srcs[1].src_ref {
++            SrcRef::Zero | SrcRef::Reg(_) => {
++                e.set_opcode(0x5be0);
++                e.set_reg_src(20..28, &self.srcs[1]);
++                e.set_field(28..36, self.op.lut);
++                e.set_pred_dst(48..51, &Dst::None);
++            }
++            SrcRef::Imm32(imm32) => {
++                e.set_field(57..64, 0x3c_u8 >> 1);
++                e.set_src_imm_i20(20..39, 56, *imm32);
++                assert!(self.srcs[1].is_unmodified());
++                e.set_field(48..56, self.op.lut);
++            }
++            SrcRef::CBuf(cb) => {
++                e.set_field(57..64, 0x02_u8 >> 1);
++                e.set_src_cb(20..39, cb);
++                e.set_field(48..56, self.op.lut);
++            }
++            src => panic!("Invalid lop3 src1: {src}"),
++        }
++
++        e.set_dst(&self.dst);
++        e.set_reg_src(8..16, &self.srcs[0]);
++        e.set_reg_src(39..47, &self.srcs[2]);
++    }
++}
++
+ impl SM50Op for OpPopC {
+     fn legalize(&mut self, b: &mut LegalizeBuilder) {
+         use RegFile::GPR;
+@@ -3400,6 +3439,7 @@
+             Op::Ldc($x) => $y,
+             Op::St($x) => $y,
+             Op::Lop2($x) => $y,
++            Op::Lop3($x) => $y,
+             Op::Shf($x) => $y,
+             Op::Shl($x) => $y,
+             Op::Shr($x) => $y,
+diff -urN a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -223,6 +223,38 @@
+ /* Maxwell and Pascal: the same trick for signed 8- and 16-bit values and for 32-bit values that are known to be below
+  * 2^23, such as a few bits taken out of a word. A signed value is moved up by half its range first, which one more
+  * exact subtraction, folded into the constant, takes back. */
++/* A few bits taken out of the middle of a word, none of them above bit 22 */
++static bool
++nak_cg_field(nir_shader *nir, struct hash_table *range_ht, nir_scalar s, nir_scalar *word, unsigned *shift, unsigned *bits)
++{
++   if (!nir_scalar_is_alu(s))
++      return false;
++   uint32_t mask = ~0u;
++   if (nir_scalar_alu_op(s) == nir_op_iand && nir_scalar_is_const(nir_scalar_chase_alu_src(s, 1))) {
++      mask = nir_scalar_as_uint(nir_scalar_chase_alu_src(s, 1));
++      s = nir_scalar_chase_alu_src(s, 0);
++      if (mask == 0 || (mask & (mask + 1)) != 0 || !nir_scalar_is_alu(s))
++         return false;
++   }
++   const nir_op op = nir_scalar_alu_op(s);
++   if (op != nir_op_ushr && op != nir_op_ubfe)
++      return false;
++   nir_scalar amount = nir_scalar_chase_alu_src(s, 1);
++   if (!nir_scalar_is_const(amount))
++      return false;
++   *shift = nir_scalar_as_uint(amount) & 31;
++   *word = nir_scalar_chase_alu_src(s, 0);
++   if (op == nir_op_ubfe) {
++      nir_scalar count = nir_scalar_chase_alu_src(s, 2);
++      if (!nir_scalar_is_const(count) || (nir_scalar_as_uint(count) & 31) == 0)
++         return false;
++      mask &= (1u << (nir_scalar_as_uint(count) & 31)) - 1;
++   }
++   mask &= BITFIELD_MASK(util_last_bit(nir_unsigned_upper_bound(nir, range_ht, *word))) >> *shift;
++   *bits = util_last_bit(mask);
++   return *shift > 0 && *bits > 0 && *shift + *bits <= 23;
++}
++
+ static bool
+ nak_cg_i2f_magic_instr(nir_builder *b, nir_instr *instr, void *data)
+ {
+@@ -241,8 +273,20 @@
+          if (nir_scalar_is_const(s) || nir_unsigned_upper_bound(b->shader, range_ht, s) >= (1u << 23))
+             return false;
+       }
+-      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+-      f = nir_fadd_imm(b, nir_ior_imm(b, x, 0x4B000000), -8388608.0);
++      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++      for (unsigned i = 0; i < alu->def.num_components; i++) {
++         nir_scalar s = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[i]);
++         nir_scalar word;
++         unsigned shift = 0, bits = 0;
++         if (nak_cg_field(b->shader, range_ht, s, &word, &shift, &bits)) {
++            /* The bits stay where they are, and the exponent gives the lowest one the value 1: one LOP3 */
++            nir_def *field = nir_iand_imm(b, nir_mov_scalar(b, word), ((1u << bits) - 1) << shift);
++            comps[i] = nir_fadd_imm(b, nir_ior_imm(b, field, (150u - shift) << 23), -(double)(1u << (23 - shift)));
++         } else {
++            comps[i] = nir_fadd_imm(b, nir_ior_imm(b, nir_mov_scalar(b, s), 0x4B000000), -8388608.0);
++         }
++      }
++      f = nir_vec(b, comps, alu->def.num_components);
+    } else if (alu->op == nir_op_i2f32 && (bs == 8 || bs == 16)) {
+       const uint32_t half = 1u << (bs - 1);
+       nir_instr *upi = nir_def_instr(alu->src[0].src.ssa);
+@@ -301,13 +345,17 @@
+       if (!nir_scalar_is_const(k) || !nir_scalar_is_alu(bits))
+          continue;
+       const double sub = nir_scalar_as_float(k);
+-      if (!(sub <= -8388608.0 && sub >= -8388608.0 - 32768.0))
+-         continue;
+       const nir_op op = nir_scalar_alu_op(bits);
+       if (op != nir_op_ior && op != nir_op_ixor && op != nir_op_prmt_nv)
+          continue;
+       nir_scalar magic = nir_scalar_chase_alu_src(bits, op == nir_op_prmt_nv ? 2 : 1);
+-      if (!nir_scalar_is_const(magic) || (nir_scalar_as_uint(magic) & 0xffff0000) != 0x4B000000)
++      if (!nir_scalar_is_const(magic))
++         continue;
++      const uint32_t m = nir_scalar_as_uint(magic);
++      const bool whole = (m & 0xffff0000) == 0x4B000000 && sub <= -8388608.0 && sub >= -8388608.0 - 32768.0;
++      const bool field = op == nir_op_ior && (m & 0x7fffff) == 0 && (m >> 23) >= 128 && (m >> 23) < 150 &&
++                         sub == -(double)(1u << ((m >> 23) - 127));
++      if (!whole && !field)
+          continue;
+       b->cursor = nir_before_instr(instr);
+       nir_def_replace(&alu->def, nir_fadd_imm(b, nir_mov_scalar(b, bits), add + sub));
