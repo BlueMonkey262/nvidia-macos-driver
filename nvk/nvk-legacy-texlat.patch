@@ -1,0 +1,18 @@
+diff -urN a/src/nouveau/compiler/nak/opt_instr_sched_common.rs b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+--- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs
++++ b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+@@ -287,6 +287,14 @@
+         // Uniform ops
+         Op::Redux(_) | Op::R2UR(_) => 15,
+ 
++        // Texture reads take longer than the 32 below on Maxwell and Pascal as
++        // well: soft shadows gained 2 % with anything from 100 to 400.
++        Op::Tex(_) | Op::Tld(_) | Op::Tld4(_) | Op::Txd(_)
++            if sm.sm() >= 50 && sm.sm() < 70 =>
++        {
++            200
++        }
++
+         // Texture ops
+         Op::Tex(_)
+         | Op::Tld(_)
