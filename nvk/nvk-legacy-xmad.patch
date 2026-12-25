@@ -1,3 +1,58 @@
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -562,7 +562,7 @@
+     // so a compute shader is built both ways and keeps the order without the prepass only when it costs no occupancy
+     // and no spills and has fewer static cycles. NVMTL_NAK_PREPASS_PICK=0 = always the prepass (upstream behaviour);
+     // NVMTL_NAK_NO_PREPASS=1 = never.
+-    let build = |prepass: bool| {
++    let build = |prepass: bool, split: u8| {
+         let mut s = nak_shader_from_nir(nak, nir, &sm, has_task_shader);
+ 
+         if DEBUG.print() {
+@@ -579,6 +579,9 @@
+         pass!(s, opt_out);
+         pass!(s, legalize);
+         pass!(s, opt_dce);
++        if split != 0 {
++            s.split_shared_loads(split);
++        }
+         if prepass {
+             pass!(s, opt_instr_sched_prepass);
+         }
+@@ -607,11 +610,30 @@
+     let never = std::env::var("NVMTL_NAK_NO_PREPASS").map_or(false, |v| v == "1");
+     let pick = std::env::var("NVMTL_NAK_PREPASS_PICK").map_or(true, |v| v != "0");
+     let s = if never {
+-        build(false)
++        build(false, 0)
+     } else {
+-        let a = build(true);
++        let mut a = build(true, 0);
++        // Maxwell and Pascal have no uniform registers and spill sooner. Large matrix kernels load values from shared memory
++        // four registers at a time and long before their use; in smaller parts and later, the same values often fit. Only
++        // shaders that spill are built again, and the version that uses the least memory is kept.
++        if nak.sm < 70
++            && nir.info.stage() == MESA_SHADER_COMPUTE
++            && nir.info.shared_size > 0
++            && a.info.num_spills_to_mem + a.info.num_fills_from_mem > 0
++        {
++            for (prepass, split) in [(true, 2), (false, 2), (false, 1)] {
++                let c = build(prepass, split);
++                let mem = |x: &ShaderInfo| x.num_spills_to_mem + x.num_fills_from_mem;
++                if c.info.max_warps_per_sm >= a.info.max_warps_per_sm
++                    && (mem(&c.info), c.info.num_static_cycles)
++                        < (mem(&a.info), a.info.num_static_cycles)
++                {
++                    a = c;
++                }
++            }
++        }
+         if pick && nir.info.stage() == MESA_SHADER_COMPUTE {
+-            let b = build(false);
++            let b = build(false, 0);
+             let spills = |x: &ShaderInfo| x.num_spills_to_mem + x.num_fills_from_mem + x.num_spills_to_reg;
+             if b.info.max_warps_per_sm >= a.info.max_warps_per_sm
+                 && spills(&b.info) <= spills(&a.info)
 --- a/src/nouveau/compiler/nak/builder.rs
 +++ b/src/nouveau/compiler/nak/builder.rs
 @@ -458,11 +458,56 @@
@@ -116,7 +171,15 @@
                  let signed = alu.op == nir_op_imul_2x32_64;
 --- a/src/nouveau/compiler/nak/ir.rs
 +++ b/src/nouveau/compiler/nak/ir.rs
-@@ -4022,6 +4022,59 @@
+@@ -24,6 +24,7 @@
+ use compiler::smallvec::SmallVec;
+ use compiler::vec_pair::VecPair;
+ use nak_ir_proc::*;
++use rustc_hash::FxHashMap;
+ use std::cmp::{max, min};
+ use std::fmt;
+ use std::fmt::Write;
+@@ -4022,6 +4023,59 @@
      }
  }
  impl_display_for_op!(OpIMad);
@@ -176,10 +239,12 @@
  
  /// Only used on SM50
  #[repr(C)]
-@@ -4690,6 +4743,24 @@
+@@ -4688,6 +4742,24 @@
+     ///
+     /// Not available on SM70+
      pub integer_rnd: bool,
- }
- 
++}
++
 +impl OpF2F {
 +    /// F2F is a variable-latency instruction with a quarter of the rate of an
 +    /// addition.  GP100 adds 16-bit floats at full rate and can give the
@@ -196,12 +261,10 @@
 +                _ => false,
 +            }
 +    }
-+}
-+
+ }
+ 
  impl SrcsAsSlice for OpF2F {
-     fn srcs_as_slice(&self) -> &[Src] {
-         std::slice::from_ref(&self.src)
-@@ -8159,6 +8230,7 @@
+@@ -8159,6 +8231,7 @@
      IMad(Box<OpIMad>),
      IMad64(Box<OpIMad64>),
      IMul(Box<OpIMul>),
@@ -209,7 +272,7 @@
      IMnMx(Box<OpIMnMx>),
      ISetP(Box<OpISetP>),
      Lea(Box<OpLea>),
-@@ -8325,6 +8397,7 @@
+@@ -8325,6 +8398,7 @@
              // Integer ALU
              Op::BRev(_) | Op::Flo(_) | Op::PopC(_) => false,
              Op::IMad(_) | Op::IMul(_) => sm >= 70,
@@ -217,7 +280,7 @@
              Op::BMsk(_)
              | Op::IAbs(_)
              | Op::IAdd2(_)
-@@ -8349,6 +8422,7 @@
+@@ -8349,6 +8423,7 @@
              | Op::Bfe(_) => true,
  
              // Conversions are variable latency?!?
@@ -225,7 +288,7 @@
              Op::F2F(_) | Op::F2I(_) | Op::I2F(_) | Op::I2I(_) | Op::FRnd(_) => {
                  false
              }
-@@ -8508,6 +8582,7 @@
+@@ -8508,6 +8583,7 @@
              | Op::PopC(_)
              | Op::IMad(_)
              | Op::IMul(_)
@@ -233,7 +296,7 @@
              | Op::BMsk(_)
              | Op::IAbs(_)
              | Op::IAdd2(_)
-@@ -9082,6 +9157,7 @@
+@@ -9082,6 +9158,7 @@
              | Op::IMad(_)
              | Op::IMad64(_)
              | Op::IMul(_)
@@ -241,6 +304,135 @@
              | Op::IMnMx(_)
              | Op::ISetP(_)
              | Op::Lea(_)
+@@ -10048,6 +10125,65 @@
+     }
+ 
+     true
++}
++
++/// How many instructions ahead of its use a shared memory load should start
++const SHARED_LOAD_LEAD: usize = 48;
++
++fn sink_shared_loads(b: &mut BasicBlock) {
++    let mut first_use: FxHashMap<SSAValue, usize> = FxHashMap::default();
++    let mut last_ip = b.instrs.len();
++    // For each instruction, the loads that go in front of it
++    let mut before: Vec<Vec<usize>> = vec![Vec::new(); b.instrs.len() + 1];
++    let mut sinks = vec![false; b.instrs.len()];
++    for ip in (0..b.instrs.len()).rev() {
++        let instr = &b.instrs[ip];
++        match &instr.op {
++            Op::Ld(ld) if ld.access.space == MemSpace::Shared => {
++                let mut to = last_ip;
++                instr.for_each_ssa_def(|ssa| {
++                    if let Some(u) = first_use.get(ssa) {
++                        to = min(to, *u);
++                    }
++                });
++                let to = to.saturating_sub(SHARED_LOAD_LEAD);
++                if to > ip + 1 {
++                    sinks[ip] = true;
++                    before[to].push(ip);
++                }
++            }
++            // Nothing else without side effects matters here
++            Op::St(_)
++            | Op::Atom(_)
++            | Op::Bar(_)
++            | Op::MemBar(_)
++            | Op::Ld(_)
++            | Op::PhiSrcs(_) => {
++                if !matches!(&instr.op, Op::Ld(_)) {
++                    last_ip = ip;
++                }
++            }
++            op if op.is_branch() => last_ip = ip,
++            _ => (),
++        }
++        instr.for_each_ssa_use(|ssa| {
++            first_use.insert(*ssa, ip);
++        });
++    }
++    if !sinks.contains(&true) {
++        return;
++    }
++    let mut old: Vec<Option<Instr>> =
++        std::mem::take(&mut b.instrs).into_iter().map(Some).collect();
++    for ip in 0..=old.len() {
++        // Collected bottom to top
++        for load in before[ip].iter().rev() {
++            b.instrs.push(old[*load].take().unwrap());
++        }
++        if ip < old.len() && !sinks[ip] {
++            b.instrs.push(old[ip].take().unwrap());
++        }
++    }
+ }
+ 
+ impl Shader<'_> {
+@@ -10061,6 +10197,62 @@
+         }
+     }
+ 
++    /// Splits loads from shared memory into parts of at most max_comps
++    /// registers.  A wide load is cheaper, but all of its registers are taken
++    /// until the last one has been used.
++    pub fn split_shared_loads(&mut self, max_comps: u8) {
++        let mem_type = match max_comps {
++            1 => MemType::B32,
++            2 => MemType::B64,
++            _ => panic!("Unsupported part size"),
++        };
++        self.map_instrs(|mut instr, _| {
++            let Op::Ld(ld) = &mut instr.op else {
++                return SmallVec::from([instr]);
++            };
++            let Some(dst) = ld.dst.as_ssa().cloned() else {
++                return SmallVec::from([instr]);
++            };
++            if ld.access.space != MemSpace::Shared
++                || !matches!(ld.access.mem_type, MemType::B64 | MemType::B128)
++                || dst.comps() <= max_comps
++                || !instr.pred.is_true()
++            {
++                return SmallVec::from([instr]);
++            }
++            let mut parts = MappedInstrs::new();
++            for c in (0..dst.comps()).step_by(max_comps.into()) {
++                let i = usize::from(c);
++                let part: SSARef = if max_comps == 2 {
++                    [dst[i], dst[i + 1]].into()
++                } else {
++                    dst[i].into()
++                };
++                let mut access = ld.access.clone();
++                access.mem_type = mem_type;
++                parts.push(Instr::new(OpLd {
++                    dst: part.into(),
++                    addr: ld.addr.clone(),
++                    uniform_addr: ld.uniform_addr.clone(),
++                    pred: ld.pred.clone(),
++                    offset: ld.offset + i32::from(c) * 4,
++                    stride: ld.stride,
++                    access,
++                }));
++            }
++            parts
++        });
++
++        // The parts are still where the wide load was.  Move each one down to
++        // shortly before its first use, never past something that could write
++        // the memory.
++        for f in &mut self.functions {
++            for b in &mut f.blocks {
++                sink_shared_loads(b);
++            }
++        }
++    }
++
+     pub fn map_instrs(
+         &mut self,
+         mut map: impl FnMut(Instr, &mut SSAValueAllocator) -> MappedInstrs,
 --- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs
 +++ b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
 @@ -118,6 +118,7 @@
