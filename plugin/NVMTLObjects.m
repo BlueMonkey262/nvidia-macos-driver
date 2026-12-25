@@ -265,7 +265,8 @@ static void nvmtl_conf_settle(void)
     // NVMTL_AIRCACHE does. A cache folder shared with every other process mixed entries of different modes. A cache the
     // user named (the process environment or nvrm610.conf) wins.
     char root[1024] = "", air[1100] = "";
-    if (!getenv("NVMTL_AIRCACHE")) {
+    // (A profile for any program of a name only sets how it runs, not how shaders are made: that one shares the cache.)
+    if (*p->bundle_prefix && !getenv("NVMTL_AIRCACHE")) {
         NSArray *c = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
         const char *caches = c.count ? [c[0] fileSystemRepresentation] : NULL;
         if (caches && nvmtl_app_cache_root(root, sizeof root, caches, bid)) {
@@ -7933,6 +7934,39 @@ static int nvmtl_fps_by_drawable;   // pictures of this process come through nvm
 // Held at its normal level, not raised above it. Only a thread seen lowered in 30 looks (one look every 8 commits that
 // drew into a surface): the policy also takes the thread's QoS class away, so a thread that keeps its level on its own
 // is left alone. NVMTL_DRAW_PRIO=0 leaves it out.
+static kern_return_t nvmtl_hold_level(thread_t t, int base) {
+    // without a class a thread starts from 31; the importance puts it back on the level it had
+    thread_extended_policy_data_t fixed = { .timeshare = 0 }; thread_precedence_policy_data_t level = { .importance = base - 31 };
+    const kern_return_t k = thread_policy_set(t, THREAD_EXTENDED_POLICY, (thread_policy_t)&fixed, THREAD_EXTENDED_POLICY_COUNT);
+    return k ? k : thread_policy_set(t, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&level, THREAD_PRECEDENCE_POLICY_COUNT);
+}
+// NVMTL_HOLD_THREADS=<name>[,<name>...]: the same for other threads of the app, by a part of their name. Holding only the
+// drawing thread lets it pass the thread that moves the game's world, which macOS lowers just the same. Looks every 2 s, as
+// a game starts that thread anew with every world.
+static void nvmtl_hold_named(void) {
+    static const char *names; static int on = -1; static uint64_t next; static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
+    if (!on) return;
+    const uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (t < __atomic_load_n(&next, __ATOMIC_RELAXED) || !os_unfair_lock_trylock(&lk)) return;
+    next = t + 2000000000ull;
+    if (on < 0) { names = getenv("NVMTL_HOLD_THREADS"); on = names && *names; }
+    thread_act_array_t all = NULL; mach_msg_type_number_t count = 0;
+    if (on && task_threads(mach_task_self(), &all, &count) == KERN_SUCCESS) {
+        for (mach_msg_type_number_t i = 0; i < count; i++) {
+            thread_extended_info_data_t now; mach_msg_type_number_t n = THREAD_EXTENDED_INFO_COUNT; char list[256], *save = NULL;
+            if (!thread_info(all[i], THREAD_EXTENDED_INFO, (thread_info_t)&now, &n) && now.pth_policy == POLICY_TIMESHARE && now.pth_name[0]) {
+                strlcpy(list, names, sizeof list);
+                for (char *w = strtok_r(list, ",", &save); w; w = strtok_r(NULL, ",", &save)) if (strstr(now.pth_name, w)) {
+                    const kern_return_t k = nvmtl_hold_level(all[i], now.pth_priority);
+                    nvlog("thread \"%s\": held at priority %d, was at %d (%d)", now.pth_name, now.pth_priority, now.pth_curpri, (int)k); break;
+                }
+            }
+            mach_port_deallocate(mach_task_self(), all[i]);
+        }
+        vm_deallocate(mach_task_self(), (vm_address_t)all, count * sizeof *all);
+    }
+    os_unfair_lock_unlock(&lk);
+}
 static void nvmtl_draw_prio(NVMTLCommandBuffer *cb) {
     static __thread int seen, lowered;
     if (seen < 0 || !cb->_surfDirty.count || (++seen & 7)) return;
@@ -7946,11 +7980,8 @@ static void nvmtl_draw_prio(NVMTLCommandBuffer *cb) {
     if (now.pth_policy != POLICY_TIMESHARE) { seen = -1; return; }   // fixed or real-time already, by the app's own choice
     if (now.pth_curpri > now.pth_priority - 3 || ++lowered < 30) return;
     seen = -1;
-    // without a class a thread starts from 31; the importance puts it back on the level it had
-    thread_extended_policy_data_t fixed = { .timeshare = 0 }; thread_precedence_policy_data_t level = { .importance = now.pth_priority - 31 };
-    const kern_return_t k = thread_policy_set(me, THREAD_EXTENDED_POLICY, (thread_policy_t)&fixed, THREAD_EXTENDED_POLICY_COUNT);
-    const kern_return_t l = k ? k : thread_policy_set(me, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&level, THREAD_PRECEDENCE_POLICY_COUNT);
-    nvlog("drawing thread: held at priority %d, macOS had lowered it to %d (%d, %d)", now.pth_priority, now.pth_curpri, (int)k, (int)l);
+    const kern_return_t k = nvmtl_hold_level(me, now.pth_priority);
+    nvlog("drawing thread: held at priority %d, macOS had lowered it to %d (%d)", now.pth_priority, now.pth_curpri, (int)k);
 }
 // The automatic limit (nvmtl_fps_limit.h), a switch of the control app's and off without it: slows an application's drawing
 // only while its own threads wait for a core.
@@ -7989,6 +8020,7 @@ static void nvmtl_fps_after_commit(uint32_t surface) {
 }
 - (void)commit {
     nvmtl_draw_prio(self);
+    if (_surfDirty.count) nvmtl_hold_named();
     IOSurfaceRef target = _surfDirty.count ? ((id<MTLTexture>)_surfDirty.anyObject).iosurface : NULL; const uint32_t targetID = target ? IOSurfaceGetID(target) : 0;
     if (nvmtl_cbt_on() && !_cbtCommit) _cbtCommit = nvmtl_cbt_now();
     [self nvmtlSubmitWithEvents];
