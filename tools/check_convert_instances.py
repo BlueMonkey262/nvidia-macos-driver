@@ -65,7 +65,7 @@ int main(int argc, char **argv) {
     fclose(f);
     VkAccelerationStructureInstanceKHR *out = calloc(count ? count : 1, 64);
     uint32_t *uid = calloc(count ? count : 1, 4);
-    nvmtl_vk_convert_instances(mtl, stride, count, addrs, n_as, out, mtl_type, uid, ifts);
+    nvmtl_vk_convert_instances(mtl, stride, count, addrs, n_as, out, mtl_type, uid, ifts, 0);
     FILE *o = fopen(argv[2], "wb");
     fwrite(out, 64, count, o); fwrite(uid, 4, count, o); fclose(o);
     return 0;
