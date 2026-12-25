@@ -72,7 +72,7 @@ for fn in ('image_write_region', 'image_read_region'):
 # plane is a full uint32 from the caller and reached deviceCacheForIOSurface before any clamp.
 # Anchor on the mangled call, not the readable name: the comment above the clamp names the function too,
 # and an earlier version of this arm matched that comment and passed while measuring nothing.
-sv = accel.split('static IOReturn nvAccelSurfVram')[1][:2600]
+sv = accel.split('static IOReturn nvAccelSurfVram')[1].split('\n}\n')[0]   # the whole function
 call = '_ZN22IOGraphicsAccelerator223deviceCacheForIOSurface'
 check('the surface escape bounds the caller plane before the cache lookup',
       'if (p->plane > 15)' in sv and call in sv

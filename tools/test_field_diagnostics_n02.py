@@ -3,8 +3,8 @@
 
   boot hold release (#25): carries uptime and cap-timer wait, so a log shows whether the display armed before or after
   the registry went quiet.
-  mach port ownership (#384 class, #623, #686): the plugin's only mach_port_deallocate is the one that returns the right
-  task_identity_token_get_task_port handed it, once.
+  mach port ownership (#384 class, #623, #686): the plugin returns the right task_identity_token_get_task_port handed it, once,
+  and one right for each thread that task_threads listed.
 
 usage: test_field_diagnostics_n02.py [repo root]"""
 import pathlib, re, sys
@@ -30,7 +30,13 @@ for f in list((root / 'plugin').glob('*.[mhc]')) + list((root / 'plugin').glob('
     for n, l in enumerate(f.read_text(errors='replace').splitlines(), 1):
         if 'mach_port_deallocate' in l:
             sites.append(f'{f.name}:{n}')
-check('the plugin has exactly one mach_port_deallocate', len(sites) == 1, ', '.join(sites))
+objs = (root / 'plugin/NVMTLObjects.m').read_text()
+j = objs.index('static void nvmtl_hold_named(')
+held = objs[j:objs.index('\n}\n', j)]
+check('the plugin gives back ports in two places only: the owner check and the thread list',
+      len(sites) == 2 and held.count('mach_port_deallocate') == 1, ', '.join(sites))
+check('the thread list is given back once per thread, then the list itself',
+      held.index('task_threads(') < held.index('mach_port_deallocate(mach_task_self(), all[i])') < held.index('vm_deallocate('))
 h = (root / 'plugin/NVMTLObjects.h').read_text()
 j = h.index('static inline kern_return_t nvmtl_owner_check(')
 fn = h[j:h.index('\n}\n', j)]
