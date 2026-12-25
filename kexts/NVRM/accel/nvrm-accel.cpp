@@ -2530,6 +2530,55 @@ static unsigned nvAccelSurfChanged(NVAccel *a, struct NVRMRmHandles *h, void *su
 #else
 #define NV_FAM_PAGEOFF(ev, a1, out, a3) IOAccelResource2::pageoff(ev, a1, out, a3)
 #endif
+// What a page-off held while the accelerator lock was free. The family still uses the resource and, through its cache, the
+// surface after pageoff returns; it holds the cache but not the surface. When a program that was closing gave up the surface
+// during the wait, ours was the last reference: let go on return, the family then locked a freed surface and the Mac
+// panicked (IOSurfaceDeviceCache::processorDataUpdated, at a restart). So they are let go by another thread, after it has
+// had the accelerator lock once: the family is done with them by then.
+extern "C" int thread_call_enter(struct thread_call *call);
+struct NVLater { NVLater *next; OSObject *res, *surf; NVAccel *accel; };
+static NVLater *volatile gLater;
+static struct thread_call *volatile gLaterCall;
+static void nvLaterRun(void *, void *)
+{
+    NVLater *n;
+    do n = gLater; while (n && !OSCompareAndSwapPtr(n, nullptr, (void *volatile *)&gLater));
+    while (n) {
+        NVLater *const next = n->next;
+        const bool locked = nvFamLock(n->accel, false);
+        n->res->release();
+        if (locked) nvFamUnlock(n->accel);
+        n->surf->release();
+        n->accel->release();
+        IOFree(n, sizeof *n);
+        n = next;
+    }
+}
+struct NVHeld {
+    NVLater *n = nullptr;
+    // Before the lock is released. False: nothing is held, and the lock must stay.
+    bool take(OSObject *res, void *surf, NVAccel *a)
+    {
+        if (!gLaterCall) {
+            struct thread_call *c = thread_call_allocate(nvLaterRun, nullptr);
+            if (c) (void)OSCompareAndSwapPtr(nullptr, c, (void *volatile *)&gLaterCall);
+        }
+        if (!gLaterCall || !(n = (NVLater *)IOMalloc(sizeof *n))) return false;
+        n->res = res; n->surf = (OSObject *)surf; n->accel = a;
+        res->retain(); n->surf->retain(); a->retain();
+        return true;
+    }
+    ~NVHeld()
+    {
+        if (!n) return;
+        do n->next = gLater; while (!OSCompareAndSwapPtr(n->next, n, (void *volatile *)&gLater));
+        thread_call_enter(gLaterCall);
+    }
+};
+// The family is going through its list of resources (unload_dirty_resources sets this bit for as long). It has read the next
+// entry already, which another thread could free while the lock is out of our hands. The bit's place is known for macOS 26.
+extern "C" const int version_major;
+static bool nvFamWalks(NVAccel *a) { return version_major == 25 && (((const volatile unsigned char *)a)[0xc78] & 0x40); }
 void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long long a3)
 {
     volatile unsigned char *r = (volatile unsigned char *)this;
@@ -2549,15 +2598,13 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     // a CPU lock that arrives while WindowServer's GPU is still writing this surface waits for that write first, as a
     // normal IOSurfaceLock does on Apple's drivers (the commit marked it pending; see nvmtl_ws_mark_pending)
     // While the accelerator lock is free (the unlocked wait below) another thread may drop the last reference to this
-    // resource or to its accelerator. Both are held until this function returns, so nothing here ever reads freed memory;
-    // whatever the family changed meanwhile is read again after the lock is back.
-    struct NVHold { OSObject *o = nullptr; ~NVHold() { if (o) o->release(); } } holdRes, holdAccel;
+    // resource, its surface or its accelerator. All are held until the family is done with them (NVLater); whatever it
+    // changed meanwhile is read again after the lock is back.
+    NVHeld heldWait, heldCopy;
     {   const unsigned sid = _ZNK9IOSurface12getSurfaceIDEv(surf);
         NVAccel *a = NVAccel::resolve(fAccel);
-        if (gPoUnlocked && a && nvSurfIsPending(sid) && a->mayRelease()) {
+        if (gPoUnlocked && a && nvSurfIsPending(sid) && a->mayRelease() && !nvFamWalks(a) && heldWait.take(this, surf, a)) {
             const uint64_t t0 = mach_absolute_time();
-            retain(); holdRes.o = this;
-            a->retain(); holdAccel.o = a;
             nvFamUnlock(a);
             nvSurfWaitReady(sid, true);
             nvFamLock(a, false);
@@ -2591,14 +2638,9 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     // by the copy (NVRMLegacy's grant), the surface and the resource by us.
     void *const vram = vm->fRmHandle; const unsigned long long cookie = vm->fAllocationCookie; const unsigned gen = fDirtyGen;
     NVAccel *const ua = gPoUnlockedCopy ? NVAccel::resolve(fAccel) : nullptr;
-    const bool unlocked = ua && ua->mayRelease();
-    NVHold holdSurf; bool relocked = false;
-    if (unlocked) {
-        if (!holdRes.o) { retain(); holdRes.o = this; }
-        if (!holdAccel.o) { ua->retain(); holdAccel.o = ua; }
-        ((OSObject *)surf)->retain(); holdSurf.o = (OSObject *)surf;
-        nvFamUnlock(ua);
-    }
+    const bool unlocked = ua && ua->mayRelease() && !nvFamWalks(ua) && heldCopy.take(this, surf, ua);
+    bool relocked = false;
+    if (unlocked) nvFamUnlock(ua);
   again:
     if (IOLock *lk = nvSVStageLock()) {
         IOLockLock(lk);
@@ -2659,7 +2701,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         }
         IOFree(pa, pages * sizeof *pa);
     }
-    if (holdSurf.o && !relocked) {     // the stage lock is given back by now: never both, in this order
+    if (unlocked && !relocked) {     // the stage lock is given back by now: never both, in this order
         nvFamLock(ua, false); relocked = true;
         OSAddAtomic64(1, &gCntPoCopied);
         const unsigned sid = _ZNK9IOSurface12getSurfaceIDEv(surf);
