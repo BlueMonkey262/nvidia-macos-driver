@@ -87,4 +87,68 @@ static inline uint64_t nvmtl_fps_pace(nvmtl_fps_pacer *p, uint64_t now_ns)
     p->next_ns += p->interval_ns;
     return wait;
 }
+
+/* ---- the automatic limit: only while the application's own threads wait for a processor core ------------------------------
+   With few cores, a game that draws as fast as it can takes the cores its own world logic needs: the picture counter reads
+   190 while the world moves 7 times a second (Minecraft on 3 cores: its logic thread got a core 10 % of the time). Pictures
+   above the refresh rate are never seen, so those go first. Steps are the refresh rate divided by 1, 2, 3 ... (every picture
+   is then shown for the same number of refreshes), never below NVMTL_FPS_ADAPT_FLOOR. Nothing waits for a core: no limit.
+   The signal is macOS's own count of the time the process's threads were ready to run, minus the time they ran, which is the
+   average number of threads that stood waiting. NVMTL_FPS_ADAPT=0 leaves it out; a limit the user set replaces it. */
+#define NVMTL_FPS_ADAPT_FLOOR 50
+#define NVMTL_FPS_ADAPT_WINDOW_NS 250000000ull
+#define NVMTL_FPS_ADAPT_BUSY 0.75   /* threads waiting, averaged over a window: one step down */
+#define NVMTL_FPS_ADAPT_CALM 0.25   /* below this for a while: one step up */
+
+/* Which commits are a new picture, for applications that show their pictures themselves (Vulkan games: MoltenVK calls
+   -[CAMetalDrawable present], the command buffer never hears of it). A window has at most 3 drawables and every picture goes
+   into another one than the last, so a commit that drew into another surface than the one before is a new picture. More than
+   3 surfaces in one window of time means several windows or a resize: nothing is counted then. */
+typedef struct { uint32_t last, seen[3]; int n, many; uint64_t since; } nvmtl_fps_pictures;
+static inline int nvmtl_fps_picture(nvmtl_fps_pictures *p, uint32_t surface, uint64_t now)
+{
+    if (now - p->since >= NVMTL_FPS_ADAPT_WINDOW_NS) { p->many = p->n > 3; p->n = 0; p->since = now; }
+    int i = 0; while (i < p->n && i < 3 && p->seen[i] != surface) i++;
+    if (i == p->n || i == 3) { if (p->n < 3) p->seen[p->n] = surface; if (p->n < 4) p->n++; }
+    const int fresh = surface != p->last; p->last = surface;
+    return fresh && !p->many && p->n <= 3;
+}
+
+typedef struct {
+    int hz, step, calm, calm_needed, since_up;
+    uint64_t at_ns, ready_ns, ran_ns;
+    nvmtl_fps_pacer pacer;
+} nvmtl_fps_adapt;
+
+static inline void nvmtl_fps_adapt_init(nvmtl_fps_adapt *a, double hz)
+{
+    memset(a, 0, sizeof *a);
+    a->hz = hz >= NVMTL_FPS_MIN && hz <= NVMTL_FPS_MAX ? (int)(hz + 0.5) : 60;
+    a->calm_needed = 8; a->since_up = 1 << 20;
+}
+static inline int nvmtl_fps_adapt_limit(const nvmtl_fps_adapt *a) { return a->step ? a->hz / a->step : 0; }
+static inline int nvmtl_fps_adapt_due(const nvmtl_fps_adapt *a, uint64_t now) { return now - a->at_ns >= NVMTL_FPS_ADAPT_WINDOW_NS; }
+
+/* One look: the process's totals of ready time (running included) and running time. Returns 1 when the limit changed. */
+static inline int nvmtl_fps_adapt_look(nvmtl_fps_adapt *a, uint64_t now, uint64_t ready_ns, uint64_t ran_ns)
+{
+    const uint64_t dt = now - a->at_ns; const int first = !a->at_ns, step = a->step;
+    const double waiting = ((double)(ready_ns - a->ready_ns) - (double)(ran_ns - a->ran_ns)) / (double)(dt ? dt : 1);
+    a->at_ns = now; a->ready_ns = ready_ns; a->ran_ns = ran_ns;
+    if (first || dt > 8 * NVMTL_FPS_ADAPT_WINDOW_NS) return 0;      /* nothing was drawn for a while: the average says nothing */
+    if (a->since_up < 1 << 20) a->since_up++;
+    if (waiting > NVMTL_FPS_ADAPT_BUSY) {
+        a->calm = 0;
+        if (a->step == 0 || a->hz / (a->step + 1) >= NVMTL_FPS_ADAPT_FLOOR) {
+            /* the last step up brought the waiting back at once: stay longer next time instead of swinging */
+            if (a->since_up <= 8) a->calm_needed = a->calm_needed < 64 ? a->calm_needed * 2 : 64;
+            else if (a->since_up > 240) a->calm_needed = 8;
+            a->step++;
+        }
+    } else if (waiting >= NVMTL_FPS_ADAPT_CALM) a->calm = 0;
+    else if (a->step && ++a->calm >= a->calm_needed) { a->calm = 0; a->step--; a->since_up = 0; }
+    if (a->step == step) return 0;
+    nvmtl_fps_pacer_init(&a->pacer, nvmtl_fps_adapt_limit(a));
+    return 1;
+}
 #endif

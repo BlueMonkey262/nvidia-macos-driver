@@ -36,6 +36,42 @@ int main(void)
     arm("after a stall it restarts from now instead of firing a burst to catch up", w1 > 0 && w1 <= 10000000ull);
     nvmtl_fps_pacer_init(&p, 0);
     arm("a limit of 0 never waits", nvmtl_fps_pace(&p, 1) == 0 && nvmtl_fps_pace(&p, 2) == 0);
+    {   /* the automatic limit */
+        nvmtl_fps_adapt a; nvmtl_fps_adapt_init(&a, 120); uint64_t now = 1000000000ull, ready = 0, ran = 0; const uint64_t W = NVMTL_FPS_ADAPT_WINDOW_NS;
+#define LOOK(threads_waiting) (now += W, ran += W, ready += W + (uint64_t)((threads_waiting) * W), nvmtl_fps_adapt_look(&a, now, ready, ran))
+        nvmtl_fps_adapt_look(&a, now, ready, ran);
+        for (int i = 0; i < 40; i++) LOOK(0.0);
+        arm("nothing waits for a core: no automatic limit", nvmtl_fps_adapt_limit(&a) == 0);
+        LOOK(3.0); arm("threads wait: first the refresh rate", nvmtl_fps_adapt_limit(&a) == 120);
+        LOOK(3.0); arm("they still wait: half the refresh rate", nvmtl_fps_adapt_limit(&a) == 60);
+        for (int i = 0; i < 40; i++) LOOK(9.0);
+        arm("never below the floor, however many wait", nvmtl_fps_adapt_limit(&a) == 60);
+        for (int i = 0; i < 40; i++) LOOK(0.5);
+        arm("between the two marks nothing changes", nvmtl_fps_adapt_limit(&a) == 60);
+        int n = 0; while (nvmtl_fps_adapt_limit(&a) == 60 && n < 100) { LOOK(0.0); n++; }
+        arm("it lifts after two calm seconds", n == 8 && nvmtl_fps_adapt_limit(&a) == 120);
+        int swings = 0;                                    /* 120 always brings the waiting back, 60 never does */
+        for (int i = 0; i < 240; i++) swings += LOOK(nvmtl_fps_adapt_limit(&a) == 60 ? 0.0 : 3.0);
+        arm("a rate that keeps failing is tried ever less often", swings <= 12 && swings >= 2);
+        for (int i = 0; i < 400; i++) LOOK(0.0);
+        arm("and it still ends without a limit when nothing waits", nvmtl_fps_adapt_limit(&a) == 0);
+        const int before = nvmtl_fps_adapt_limit(&a); now += 60 * W; ready += 600 * W; nvmtl_fps_adapt_look(&a, now, ready, ran);
+        arm("a long pause in drawing decides nothing", nvmtl_fps_adapt_limit(&a) == before);
+        nvmtl_fps_adapt_init(&a, 60); nvmtl_fps_adapt_look(&a, now, ready, ran); for (int i = 0; i < 9; i++) LOOK(5.0);
+        arm("a 60 Hz screen is never cut to 30", nvmtl_fps_adapt_limit(&a) == 60);
+        nvmtl_fps_adapt_init(&a, 0); nvmtl_fps_adapt_look(&a, now, ready, ran); LOOK(5.0);
+        arm("an unknown refresh rate counts as 60", nvmtl_fps_adapt_limit(&a) == 60);
+    }
+
+    {   /* which commits are a new picture */
+        nvmtl_fps_pictures q; memset(&q, 0, sizeof q); uint64_t now = 5000000000ull; int n = 0;
+        for (int i = 0; i < 300; i++) { now += 8000000; n += nvmtl_fps_picture(&q, 10 + i % 3, now); n += nvmtl_fps_picture(&q, 10 + i % 3, now); }
+        arm("three drawables, two commits a picture: every picture counts once", n == 300);
+        memset(&q, 0, sizeof q); n = 0; for (int i = 0; i < 300; i++) { now += 4000000; n += nvmtl_fps_picture(&q, (i & 1 ? 20 : 30) + (i / 2) % 2, now); }
+        arm("two windows are never slowed after the first moment", n <= 3);
+        memset(&q, 0, sizeof q); n = 0; for (int i = 0; i < 300; i++) { now += 8000000; n += nvmtl_fps_picture(&q, 7, now); }
+        arm("one surface drawn again and again is not counted", n <= 1);
+    }
     printf(fails ? "FAILED %d\n" : "PASS all arms\n", fails);
     return fails != 0;
 }
