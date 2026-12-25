@@ -1,4 +1,5 @@
 // vp9dec.c: see vp9dec.h. Section numbers refer to the VP9 specification v0.7.
+#include "gpucopy.h"
 #include "vp9dec.h"
 #include "nv_floor.h"
 #include "vp9tables.h"
@@ -331,7 +332,7 @@ int vp9dec_frame(Vp9Dec *d, const uint8_t *buf, size_t n)
               DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE) | DRF_DEF(C9B0, _SEMAPHORE_D, _PAYLOAD_SIZE, _32BIT));
     const double t0 = now_ms();
     chan_submit(c);
-    while (sv[0] != val && now_ms() - t0 < 1000) { }
+    gpu_wait32(sv, val);
     d->engine_ms = now_ms() - t0;
     if (sv[0] != val) { fprintf(stderr, "vp9dec: no completion (error notifier 0x%x)\n", chan_error(c)); return -1; }
     const nvdec_status_s *st = d->status.cpu;

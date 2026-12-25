@@ -1,4 +1,5 @@
 // vc1dec.c: see vc1dec.h. Section numbers refer to SMPTE 421M.
+#include "gpucopy.h"
 #include "vc1dec.h"
 #include "nv_floor.h"
 #include "blocklinear.h"
@@ -174,7 +175,7 @@ static int decode(Vc1Dec *d, const uint8_t *data, size_t n, const NvU32 *offs, i
               DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE) | DRF_DEF(C9B0, _SEMAPHORE_D, _PAYLOAD_SIZE, _32BIT));
     const double t0 = now_ms();
     chan_submit(c);
-    while (sv[0] != val && now_ms() - t0 < 1000) { }
+    gpu_wait32(sv, val);
     d->engine_ms = now_ms() - t0;
     if (sv[0] != val) {
         NvU64 fa; NvU32 ft; char fs[32];

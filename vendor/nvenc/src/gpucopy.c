@@ -75,7 +75,7 @@ bool gpucopy_surface(GpuCopy *g, IOSurfaceRef s)
 {
     enum { MISSES = 8 };
     g->cur = -1; g->wrote = false;
-    if (!g->rm || !g->rm->legacy || !s || g->cardMiss >= MISSES) return false;
+    if (!g->rm || !rm_video_on_card(g->rm) || !s || g->cardMiss >= MISSES) return false;
     uint8_t *base = IOSurfaceGetBaseAddress(s);
     if (!base) return false;
     int at = -1, lru = 0;

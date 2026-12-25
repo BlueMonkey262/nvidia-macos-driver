@@ -69,6 +69,9 @@ NV_STATUS rm_mem_import(Rm *rm, RmMem *m, void *cpu, NvU64 size);
 NV_STATUS rm_mem_surface(Rm *rm, RmMem *m, NvU32 surfaceID, NvU64 size, NvU64 have, NvU64 *src, bool encoder);
 // The GPU has written the surface's video memory: from now on that is the newest copy, and a CPU lock fetches it. 0 = the kernel took it
 NV_STATUS rm_surface_newest(Rm *rm, NvU32 surfaceID);
+// Decoded pictures stay in video memory and the copy engine takes them out: Pascal behind NVRMLegacy, and Volta (tested on a Tesla V100).
+// Elsewhere they lie in system memory and the CPU puts the tiles in rows. NVDEC_ON_CARD=0/1 forces it.
+bool rm_video_on_card(Rm *rm);
 void rm_mem_free(Rm *rm, RmMem *m);
 // CPU-map any RM object that supports it (memory, usermode doorbell page) through a fresh connection
 NV_STATUS rm_map_cpu(Rm *rm, NvHandle parent, NvHandle obj, NvU64 size, bool sysmem, RmConn *conn, void **cpu);

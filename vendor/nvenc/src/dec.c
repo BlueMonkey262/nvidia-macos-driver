@@ -29,7 +29,7 @@ int h264dec_open(H264Dec *d, Rm *rm, unsigned maxW, unsigned maxH)
     struct { RmMem *m; size_t size; } b[] = {
         { &d->setup, 0x10000 }, { &d->bs, d->auCap + 0x10000 }, { &d->offs, 0x2000 }, { &d->status, 0x1000 },
         { &d->coloc, mbs * 256 * DEC_SURFACES }, { &d->hist, 8u << 20 }, { &d->mbhist, 8u << 20 }, { &d->sem, 0x1000 } };
-    d->vid = rm->legacy;
+    d->vid = rm_video_on_card(rm);
     if (d->vid && gpucopy_open(&d->copy, rm, (d->pitch + 64) * d->maxH * 2, 1)) return -1;
     for (size_t i = 0; i < sizeof b / sizeof b[0]; i++) {
         const bool v = d->vid && (b[i].m == &d->coloc || b[i].m == &d->hist || b[i].m == &d->mbhist);   // only the engine uses these
@@ -302,7 +302,7 @@ static int decode_pending(H264Dec *d)
     chan_rewind(c);
     chan_mthd(c, 0, NVC9B0_SET_APPLICATION_ID, 1, (NvU32)NVC9B0_SET_APPLICATION_ID_ID_H264);
     chan_mthd(c, 0, NVC9B0_SET_CONTROL_PARAMS, 1, DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, NVDEC_CODEC_H264) |
-              DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _GPTIMER_ON, !d->vid));   // Pascal: 69 ms, waiting for other programs' pictures included
+              DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _GPTIMER_ON, !d->rm->legacy));   // Pascal: 69 ms, waiting for other programs' pictures included
     chan_mthd(c, 0, NVC9B0_SET_DRV_PIC_SETUP_OFFSET, 1, hi(d->setup.gpu));
     chan_mthd(c, 0, NVC9B0_SET_IN_BUF_BASE_OFFSET, 1, hi(d->bs.gpu));
     chan_mthd(c, 0, NVC9B0_SET_PICTURE_INDEX, 1, (NvU32)surf);
@@ -317,14 +317,14 @@ static int decode_pending(H264Dec *d)
     }
     chan_mthd(c, 0, NVC9B0_EXECUTE, 1, 0u);
     const double t0 = now_ms(); bool finished;
-    if (d->vid) finished = nvdec_run(c, &d->sem, &d->semval, &d->status, &d->again);
+    if (d->rm->legacy) finished = nvdec_run(c, &d->sem, &d->semval, &d->status, &d->again);
     else {
         const NvU32 val = ++d->semval; volatile NvU32 *sv = d->sem.cpu;
         chan_mthd(c, 0, NVC9B0_SEMAPHORE_A, 3, (NvU32)(d->sem.gpu >> 32), (NvU32)d->sem.gpu, val);
         chan_mthd(c, 0, NVC9B0_SEMAPHORE_D, 1, DRF_DEF(C9B0, _SEMAPHORE_D, _STRUCTURE_SIZE, _ONE) |
                   DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE) | DRF_DEF(C9B0, _SEMAPHORE_D, _PAYLOAD_SIZE, _32BIT));
         chan_submit(c);
-        while (!(finished = sv[0] == val) && now_ms() - t0 < 1000) { }
+        finished = gpu_wait32(sv, val);
     }
     d->engine_ms = now_ms() - t0;
     if (!finished) { fprintf(stderr, "dec: no completion (error notifier 0x%x)\n", chan_error(c)); return -1; }

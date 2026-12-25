@@ -37,7 +37,7 @@ int hevcdec_open(HevcDec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth
     NV_NVDEC_ALLOCATION_PARAMETERS dp = { .size = sizeof dp, .prohibitMultipleInstances = 0, .engineInstance = 0 };
     { const NvU32 c = rm_class(rm, RM_CLS_NVDEC); d->turing = c == 0xc4b0 || c == 0xc1b0 || c == 0xc2b0; }
     if (chan_create(rm, &d->chan, NV2080_ENGINE_TYPE_NVDEC0, rm_class(rm, RM_CLS_NVDEC), &dp)) { fprintf(stderr, "hevcdec: channel failed\n"); return -1; }
-    d->vid = rm->legacy;
+    d->vid = rm_video_on_card(rm);
     if (d->vid && gpucopy_open(&d->copy, rm, (d->pitch + 64) * d->maxH * (chroma_format == 3 ? 3 : 2), 1)) return -1;
     const size_t b16 = (size_t)(d->maxW / 16) * (d->maxH / 16);
     // co-located MVs: 128 bytes per 16x16 block per picture (generous; the headers give no size)
@@ -353,7 +353,7 @@ static int decode_pending(HevcDec *d)
     chan_rewind(c);
     chan_mthd(c, 0, NVC9B0_SET_APPLICATION_ID, 1, (NvU32)NVC9B0_SET_APPLICATION_ID_ID_HEVC);
     chan_mthd(c, 0, NVC9B0_SET_CONTROL_PARAMS, 1, DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _CODEC_TYPE, NVDEC_CODEC_HEVC) |
-              DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _GPTIMER_ON, !d->vid));   // Pascal: 69 ms, waiting for other programs' pictures included
+              DRF_NUM(C9B0, _SET_CONTROL_PARAMS, _GPTIMER_ON, !d->rm->legacy));   // Pascal: 69 ms, waiting for other programs' pictures included
     chan_mthd(c, 0, NVC9B0_SET_DRV_PIC_SETUP_OFFSET, 1, hi(d->setup.gpu));
     chan_mthd(c, 0, NVC9B0_SET_IN_BUF_BASE_OFFSET, 1, hi(d->bs.gpu));
     chan_mthd(c, 0, NVC9B0_SET_PICTURE_INDEX, 1, (NvU32)surf);
@@ -373,7 +373,7 @@ static int decode_pending(HevcDec *d)
     }
     chan_mthd(c, 0, NVC9B0_EXECUTE, 1, 0u);
     const double t0 = now_ms(); bool finished;
-    if (d->vid) finished = nvdec_run(c, &d->sem, &d->semval, &d->status, &d->again);
+    if (d->rm->legacy) finished = nvdec_run(c, &d->sem, &d->semval, &d->status, &d->again);
     else {
         const NvU32 val = ++d->semval; volatile NvU32 *sv = d->sem.cpu;
         chan_mthd(c, 0, NVC9B0_SEMAPHORE_A, 3, (NvU32)(d->sem.gpu >> 32), (NvU32)d->sem.gpu, val);
@@ -381,7 +381,7 @@ static int decode_pending(HevcDec *d)
                   DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE) | DRF_DEF(C9B0, _SEMAPHORE_D, _PAYLOAD_SIZE, _32BIT));
         memset(d->status.cpu, 0, sizeof(nvdec_status_s));
         chan_submit(c);
-        while (!(finished = sv[0] == val) && now_ms() - t0 < 1000) { }
+        finished = gpu_wait32(sv, val);
     }
     d->engine_ms = now_ms() - t0;
     d->auN = 0;

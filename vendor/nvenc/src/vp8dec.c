@@ -1,4 +1,5 @@
 // vp8dec.c: see vp8dec.h. Section numbers refer to RFC 6386.
+#include "gpucopy.h"
 #include "vp8dec.h"
 #include "nv_floor.h"
 #include "vp8tables.h"
@@ -187,7 +188,7 @@ int vp8dec_frame(Vp8Dec *d, const uint8_t *buf, size_t len)
               DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE) | DRF_DEF(C9B0, _SEMAPHORE_D, _PAYLOAD_SIZE, _32BIT));
     const double t0 = now_ms();
     chan_submit(c);
-    while (sv[0] != val && now_ms() - t0 < 1000) { }
+    gpu_wait32(sv, val);
     d->engine_ms = now_ms() - t0;
     if (sv[0] != val) {
         NvU64 fa; NvU32 ft; char fs[32];

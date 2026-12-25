@@ -268,6 +268,13 @@ NV_STATUS rm_surface_newest(Rm *rm, NvU32 surfaceID)
     return rm_esc(rm, rm->ctl, 0xE3, &q, sizeof q) ? NV_ERR_GENERIC : q.status;
 }
 
+bool rm_video_on_card(Rm *rm)
+{
+    const char *e = getenv("NVDEC_ON_CARD");
+    if (e && *e && !rm->legacy) return e[0] == '1';
+    return rm->legacy || rm_class(rm, RM_CLS_NVDEC) == 0xc3b0;
+}
+
 void rm_mem_free(Rm *rm, RmMem *m)
 {
     if (m->map.conn || m->map.addr) rm_unmap_cpu(rm, &m->map);
