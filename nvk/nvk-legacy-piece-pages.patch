@@ -1,0 +1,17 @@
+--- a/src/nouveau/vulkan/nvk_device_memory.c	2026-12-25 09:03:10.760596514 -0800
++++ b/src/nouveau/vulkan/nvk_device_memory.c	2026-12-25 09:03:10.762596508 -0800
+@@ -396,10 +396,12 @@
+    const uint64_t base_align_B = 2ull << 20;
+    struct nvkmd_va *va = NULL;
+ 
+-   /* A large allocation shared by many: at least 16 MiB, with the image at most a quarter of it */
++   /* A large allocation shared by many: at least 16 MiB, with the image at most a quarter of it. From 32 MiB on every
++    * image: such an allocation can have 2 MB pages, and the 387 RM refuses to map a piece of one that does not start on
++    * 2 MB (Minecraft's panorama, 24 MB in a 64 MB heap, stayed black). */
+    if (!pdev->nvkmd->kmd_info.shares_kind_va || pte_kind == 0 || mem->dedicated_image != NULL ||
+        (mem->mem->flags & NVKMD_MEM_SHARED) || !(mem->mem->flags & (NVKMD_MEM_LOCAL | NVKMD_MEM_VRAM)) ||
+-       mem->mem->size_B < (16ull << 20) || size_B > mem->mem->size_B / 4 ||
++       mem->mem->size_B < (16ull << 20) || (size_B > mem->mem->size_B / 4 && mem->mem->size_B < (32ull << 20)) ||
+        offset_B > mem->mem->size_B || size_B > mem->mem->size_B - offset_B || align_B > base_align_B)
+       return NULL;
+ 
