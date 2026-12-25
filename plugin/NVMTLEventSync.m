@@ -938,7 +938,11 @@ static BOOL nvmtl_commit_ahead_on(void) {
 static atomic_int nvmtl_ahead_state; // 0 idle, 1 running, 2 running and asked again
 static void nvmtl_ahead_kick(void) {
     static dispatch_once_t once; static dispatch_queue_t ahead;
-    dispatch_once(&once, ^{ ahead = dispatch_queue_create("nvmtl.ahead", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
+    // WindowServer waits for this pass as well, whenever the GPU is still busy with an earlier frame (nvmtl_ws_root_queue)
+    dispatch_once(&once, ^{
+        ahead = nvmtl_ws_root_queue() ? dispatch_queue_create_with_target("nvmtl.ahead", DISPATCH_QUEUE_SERIAL, nvmtl_ws_root_queue())
+              : dispatch_queue_create("nvmtl.ahead", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    });
     if (atomic_exchange(&nvmtl_ahead_state, 2) != 0) return;
     dispatch_async(ahead, ^{
         do {
