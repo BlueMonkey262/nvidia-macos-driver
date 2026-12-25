@@ -11278,17 +11278,19 @@ static uint32_t heap_memtype_bits(void)
     nvlog("vk: placement-heap memory types: 0x%x", bits);
     return bits;
 }
-static int nvmtl_vk_heap_create_body(size_t size, int host_visible, nvk_heap *out);
-int nvmtl_vk_heap_create(size_t size, int host_visible, nvk_heap *out)
+static int nvmtl_vk_heap_create_body(size_t size, int host_visible, int sparse, nvk_heap *out);
+static int nvmtl_vk_heap_create_kind(size_t size, int host_visible, int sparse, nvk_heap *out)
 {
     const uint64_t t0 = nvmtl_perf_now();
     nvk_heap pending = {0};
-    const int r = nvmtl_vk_heap_create_body(size, host_visible, &pending);
+    const int r = nvmtl_vk_heap_create_body(size, host_visible, sparse, &pending);
     if (r) memset(out, 0, sizeof *out);
     else *out = pending;
     nvmtl_perf_note(NVP_HEAP, t0, size);
     return r;
 }
+int nvmtl_vk_heap_create(size_t size, int host_visible, nvk_heap *out) { return nvmtl_vk_heap_create_kind(size, host_visible, 0, out); }
+int nvmtl_vk_heap_create_sparse(size_t size, nvk_heap *out) { return nvmtl_vk_heap_create_kind(size, 0, 1, out); }
 // A fresh MTLHeap reads as zero on Apple's stack (the kernel scrubs pages at allocation; a re-placement inside a live
 // heap is NOT zeroed, and aliasing relies on that), so an argument-buffer item the app never wrote holds NULL pointers
 // its kernels null-check. A fresh VkDeviceMemory holds whatever VRAM held - this process's earlier allocations - and
@@ -11336,11 +11338,23 @@ int nvmtl_vk_heap_zero(nvk_heap *h, const char *what)
           what, (void *)h, h->mem, (unsigned long long)h->size, dt / 1e6, how, (unsigned long long)g_heap_zero_n, (unsigned long long)(g_heap_zero_bytes >> 20), g_heap_zero_ns / 1e6);
     return 0;
 }
-static int nvmtl_vk_heap_create_body(size_t size, int host_visible, nvk_heap *out)
+// Sparse blocks may have memory types of their own (on Pascal the usual one has 2 MB pages, which cannot be split).
+static uint32_t heap_sparse_memtype_bits(void)
+{
+    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT, VK_IMAGE_TYPE_2D,
+        VK_FORMAT_R8G8B8A8_UNORM, { 256, 256, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
+    VkImage im = VK_NULL_HANDLE;
+    if (pvkCreateImage(g_dev, &ici, NULL, &im) != VK_SUCCESS) return 0;
+    VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, im, &mr);
+    pvkDestroyImage(g_dev, im, NULL);
+    return mr.memoryTypeBits;
+}
+static int nvmtl_vk_heap_create_body(size_t size, int host_visible, int sparse, nvk_heap *out)
 {
     if (nvmtl_vk_init()) return -1;
     memset(out, 0, sizeof *out); out->size = size; out->host_visible = host_visible;
-    uint32_t bits = heap_memtype_bits();
+    uint32_t bits = sparse ? heap_sparse_memtype_bits() : heap_memtype_bits();
     int mt = memtype(bits, host_visible ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt < 0) { nvlog("vk: no memory type serves a %s placement heap (bits 0x%x)", host_visible ? "shared" : "private", bits); return -1; }
     VkMemoryAllocateFlagsInfo mafi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };

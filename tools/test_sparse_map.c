@@ -29,6 +29,12 @@ int main(void)
     arm("an edge block is clipped to the level: 104 wide at x = 896", n == 2 && t[0].x == 896 && t[0].w == 104 && t[0].h == 128 && t[1].y == 128 && t[1].tx == 7 && t[1].ty == 1);
     n = nvmtl_sparse_tiles(1024, 1024, 1, 2, g, o0, (uint32_t[3]){ 256, 256, 1 }, t, 64);
     arm("level 2 is 256x256: 2 x 2 tiles", n == 4 && t[3].x == 128 && t[3].y == 128);
+    { uint32_t o[3] = { 7, 1, 0 }, s[3] = { 1, 2, 1 };
+      arm("tile (7,1) size 1x2 of a 1000-wide level is texels (896,128) size 104x256", nvmtl_sparse_region_from_tiles(1000, 1024, 1, 0, g, o, s) == 1
+          && o[0] == 896 && o[1] == 128 && s[0] == 104 && s[1] == 256 && !nvmtl_sparse_region_refusal(1000, 1024, 1, 0, 4, g, o, s)); }
+    { uint32_t o[3] = { 7, 0, 0 }, s[3] = { 2, 1, 1 }, o2[3] = { 8, 0, 0 }, s2[3] = { 1, 1, 1 }, s0[3] = { 0, 1, 1 }, big[3] = { 0xffffffffu, 1, 1 };
+      arm("tile regions past the edge, empty or huge are refused", !nvmtl_sparse_region_from_tiles(1024, 1024, 1, 0, g, o, s) && !nvmtl_sparse_region_from_tiles(1024, 1024, 1, 0, g, o2, s2)
+          && !nvmtl_sparse_region_from_tiles(1024, 1024, 1, 0, g, (uint32_t[3]){ 0, 0, 0 }, s0) && !nvmtl_sparse_region_from_tiles(1024, 1024, 1, 0, g, (uint32_t[3]){ 1, 0, 0 }, big)); }
     uint64_t store[2]; nvmtl_page_pool p; nvmtl_page_pool_init(&p, store, 70);
     int a = nvmtl_page_alloc(&p), b = nvmtl_page_alloc(&p);
     arm("pages come out in order and are distinct", a == 0 && b == 1 && p.used == 2);
