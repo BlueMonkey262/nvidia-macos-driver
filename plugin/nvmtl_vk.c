@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
+#include <crt_externs.h>
 #include "nvmtl_game_priority.h"
 #include "nvmtl_devtmp.h"
 #include "nvmtl_avail.h"
@@ -5286,6 +5287,34 @@ static int nvmtl_spirv_ssbo_table(const void *spv, size_t n)
 static _Atomic unsigned long long g_g1_refused;
 static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t flags, uint32_t *info);
 static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uint32_t flags, uint32_t *info);
+// Where a finished rewrite (nvmtl_address_shader_g) is kept between starts, beside the translated shaders. The rewrite was done again
+// for every pipeline after every start: opening Apps for the first time spent 495 of 634 ms on it and the checks around it.
+// The name is the digest of everything the result depends on: the module, the flags, this very build of the plugin (its
+// passes run after the translator's), the two modes the device decides, and every NVMTL_ setting of the process, since the
+// passes and the translator read some of them. The translator's build is in the cache tag. nil: not kept.
+static NSString *nvmtl_lowered_file(const void *data, size_t len, uint32_t flags) {
+    static CC_SHA256_CTX base; static int on; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *off = getenv("NVMTL_LOWERED_CACHE"); if ((off && off[0] == '0') || getenv("NVMTL_SPVCACHE_OFF") || !nvmtl_xlate_ready()) return;
+        Dl_info me; const uint8_t *uuid = NULL;
+        if (!dladdr((const void *)&nvmtl_address_shader_g_uncached, &me) || !me.dli_fbase) return;
+        const struct mach_header_64 *mh = me.dli_fbase; const struct load_command *lc = (const void *)(mh + 1);
+        for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const char *)lc + lc->cmdsize))
+            if (lc->cmd == LC_UUID) uuid = ((const struct uuid_command *)lc)->uuid;
+        if (!uuid) return;      // a build that cannot be told from another one keeps nothing
+        NSMutableArray *settings = [NSMutableArray array];
+        for (char **e = *_NSGetEnviron(); e && *e; e++) if (!strncmp(*e, "NVMTL_", 6)) [settings addObject:[NSData dataWithBytes:*e length:strlen(*e) + 1]];
+        [settings sortUsingComparator:^NSComparisonResult(NSData *a, NSData *b) { const int c = strcmp(a.bytes, b.bytes); return c < 0 ? NSOrderedAscending : c > 0 ? NSOrderedDescending : NSOrderedSame; }];
+        const int modes[2] = { nvmtl_table_ubo(), nvmtl_align_guard_on() };
+        CC_SHA256_Init(&base); CC_SHA256_Update(&base, "lowered-1", 9); CC_SHA256_Update(&base, uuid, 16); CC_SHA256_Update(&base, modes, sizeof modes);
+        for (NSData *e in settings) CC_SHA256_Update(&base, e.bytes, (CC_LONG)e.length);
+        on = 1;
+    });
+    if (!on || !len || len > 64u << 20) return nil;
+    CC_SHA256_CTX c = base; unsigned char h[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Update(&c, &flags, sizeof flags); CC_SHA256_Update(&c, data, (CC_LONG)len); CC_SHA256_Final(h, &c);
+    return nvmtl_spvcache_path_digest(h, @"low");
+}
 static NSData *nvmtl_address_shader_g(const void *data, size_t len, uint32_t flags, uint32_t *info) {
     static NSMutableDictionary *cache; static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
     NSMutableData *key = [NSMutableData dataWithBytes:&flags length:sizeof flags];
@@ -5298,7 +5327,15 @@ static NSData *nvmtl_address_shader_g(const void *data, size_t len, uint32_t fla
         return hit[0] == (id)[NSNull null] ? nil : hit[0];
     }
     uint32_t got[4] = {0};
-    NSData *d = nvmtl_address_shader_g_uncached(data, len, flags, got);
+    NSString *file = nvmtl_lowered_file(data, len, flags); NSData *kept = file ? nvmtl_cache_read(file) : nil, *d = nil;
+    if (kept.length > sizeof got && nvmtl_is_spirv(d = [kept subdataWithRange:NSMakeRange(sizeof got, kept.length - sizeof got)])) { memcpy(got, kept.bytes, sizeof got); nvmtl_cache_touch(file); }
+    else {
+        d = nvmtl_address_shader_g_uncached(data, len, flags, got);
+        if (d && file) {
+            NSMutableData *stored = [NSMutableData dataWithBytes:got length:sizeof got]; [stored appendData:d];
+            nvmtl_cache_io(^{ (void)nvmtl_cache_write(file, stored); });
+        }
+    }
     if (info) memcpy(info, got, sizeof got);
     pthread_mutex_lock(&lk);
     if (!cache || cache.count >= 4096) cache = [NSMutableDictionary new];
