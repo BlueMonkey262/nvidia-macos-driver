@@ -2,6 +2,7 @@
 #include "gpucopy.h"
 #include "nv_floor.h"
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurface.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -61,13 +62,38 @@ void gpucopy_target(GpuCopy *g, const void *owner, void *base, size_t size)
     if (!g->rm || !owner || g->refused || ((uintptr_t)base & 0xfff) || !size) return;
     int lru = 0;
     for (int i = 0; i < GPUCOPY_TARGETS; i++) {
-        if (g->t[i].owner == owner && g->t[i].base == base && g->t[i].size == size) { g->t[i].used = ++g->clock; g->cur = i; return; }
+        if (g->t[i].owner == owner && g->t[i].base == base && g->t[i].size == size && !g->t[i].src) { g->t[i].used = ++g->clock; g->cur = i; return; }
         if (!g->t[i].owner ? g->t[lru].owner != NULL : g->t[lru].owner && g->t[i].used < g->t[lru].used) lru = i;
     }
     drop(g, lru);
     if (rm_mem_import(g->rm, &g->t[lru].mem, base, size)) { memset(&g->t[lru], 0, sizeof g->t[lru]); g->refused = true; return; }   // from now on through the stage
     CFRetain(owner);
     g->t[lru].owner = owner; g->t[lru].base = base; g->t[lru].size = size; g->t[lru].used = ++g->clock; g->cur = lru;
+}
+
+bool gpucopy_surface(GpuCopy *g, IOSurfaceRef s)
+{
+    enum { MISSES = 8 };
+    g->cur = -1; g->wrote = false;
+    if (!g->rm || !g->rm->legacy || !s || g->cardMiss >= MISSES) return false;
+    uint8_t *base = IOSurfaceGetBaseAddress(s);
+    if (!base) return false;
+    int at = -1, lru = 0;
+    for (int i = 0; i < GPUCOPY_TARGETS; i++) {
+        if (g->t[i].owner == s && g->t[i].src) { at = i; break; }
+        if (!g->t[i].owner ? g->t[lru].owner != NULL : g->t[lru].owner && g->t[i].used < g->t[lru].used) lru = i;
+    }
+    // Asked for every picture: the kernel may have moved the surface to other memory since.
+    RmMem m; NvU64 src = 0; const NvU64 have = at >= 0 ? g->t[at].src : 0;
+    if (rm_mem_surface(g->rm, &m, IOSurfaceGetID(s), IOSurfaceGetAllocSize(s), have, &src, false)) { g->cardMiss++; return false; }
+    g->cardMiss = 0;
+    if (!have || src != have) {
+        if (at < 0) at = lru;
+        drop(g, at);
+        CFRetain(s); g->t[at].owner = s; g->t[at].src = src; g->t[at].mem = m;
+    }
+    g->t[at].base = base; g->t[at].size = IOSurfaceGetAllocSize(s); g->t[at].used = ++g->clock; g->cur = at;
+    return true;
 }
 
 void gpucopy_close(GpuCopy *g)
@@ -115,10 +141,11 @@ int gpucopy_planes(GpuCopy *g, const GpuPlane *p, int n)
 {
     Chan *c = &g->chan;
     size_t off = 0;
-    const int cur = g->cur; g->cur = -1;
+    const int cur = g->cur; g->cur = -1; g->wrote = false;
     bool direct = cur >= 0;
     for (int i = 0; direct && i < n; i++)
         direct = p[i].dst >= g->t[cur].base && p[i].dst + p[i].stride * (p[i].height - 1) + p[i].width <= g->t[cur].base + g->t[cur].size;
+    if (cur >= 0 && g->t[cur].src && !direct) return -1;         // the pages of such a surface are not locked for the CPU
     chan_rewind(c);
     for (int i = 0; i < n; i++) {
         const size_t row = direct ? p[i].stride : (p[i].width + 63) & ~(size_t)63;
@@ -136,7 +163,7 @@ int gpucopy_planes(GpuCopy *g, const GpuPlane *p, int n)
         off += row * p[i].height;
     }
     if (run(g)) return -1;
-    if (direct) return 0;
+    if (direct) { g->wrote = true; return 0; }
     off = 0;
     for (int i = 0; i < n; i++) {
         const size_t row = (p[i].width + 63) & ~(size_t)63;

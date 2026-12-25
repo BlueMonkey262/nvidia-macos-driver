@@ -574,26 +574,54 @@ static OSStatus output_buffer(DState *s, unsigned w, unsigned h, CVPixelBufferRe
 // asynchronous decompression (kVTDecodeFrame_EnableAsynchronousDecompression: AVFoundation) get that from an output
 // thread while the engine decodes the next picture; synchronous ones (ffmpeg) inside decodeFrame. Every frame of an
 // asynchronous run goes through the queue (errors and dropped frames too), so they come out in decode order.
+static void out_read(DState *s, const OutJob *j, uint8_t *y, size_t ys, uint8_t *uv, size_t uvs);
+// The picture goes into its surface's video memory and is marked newest there, in the kernel and for the Metal plugin
+// (NVMTLDevice.m, nvmtl_vram_tag). In system memory it crossed the bus twice, 7 ms each way for 4K in a 4-lane slot. A program
+// that locks the buffer gets it from there. NVDEC_SURFACE_VRAM=0: system memory as before.
+static bool out_card(DState *s, const OutJob *j, GpuCopy *gc, IOSurfaceRef io)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVDEC_SURFACE_VRAM"); on = !(e && e[0] == '0'); }
+    if (!on || !gc || !io || IOSurfaceGetPlaneCount(io) != 2 || !gpucopy_surface(gc, io)) return false;
+    out_read(s, j, IOSurfaceGetBaseAddressOfPlane(io, 0), IOSurfaceGetBytesPerRowOfPlane(io, 0), IOSurfaceGetBaseAddressOfPlane(io, 1), IOSurfaceGetBytesPerRowOfPlane(io, 1));
+    const uint32_t before = IOSurfaceGetSeed(io);
+    if (!gc->wrote || rm_surface_newest(gc->rm, IOSurfaceGetID(io))) return false;
+    struct { uint32_t magic, seed, gen; } t = { 0, 0, 0 };
+    CFTypeRef v = IOSurfaceCopyValue(io, CFSTR("NVMTLVramAt:p0"));
+    if (v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength(v) == (CFIndex)sizeof t) memcpy(&t, CFDataGetBytePtr(v), sizeof t);
+    if (v) CFRelease(v);
+    t.gen = t.magic == 0x564d5634u ? t.gen + 1 : 1; t.magic = 0x564d5634u; t.seed = IOSurfaceGetSeed(io);
+    CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t);
+    IOSurfaceSetValue(io, CFSTR("NVMTLVramAt:p0"), d); CFRelease(d);
+    static int said; if (said++ < 3) DLOG("  picture in the surface's video memory (seed %u -> %u)", before, t.seed);
+    return true;
+}
 static void out_copy(DState *s, OutJob *j)
 {
     if (!j->pb || j->surf < 0 || j->res) return;
     const double tc = nowms();
     CVPixelBufferRef pb = j->pb;
+    IOSurfaceRef io = CVPixelBufferGetIOSurface(pb);
+    GpuCopy *gc = s->codec == kCMVideoCodecType_HEVC ? &s->hevc->copy : s->codec == kCMVideoCodecType_H264 ? &s->dec.copy : NULL;
+    if (out_card(s, j, gc, io)) goto done;
     CVPixelBufferLockBaseAddress(pb, 0);
     uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
     const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-    IOSurfaceRef io = CVPixelBufferGetIOSurface(pb);
-    GpuCopy *gc = s->codec == kCMVideoCodecType_HEVC ? &s->hevc->copy : s->codec == kCMVideoCodecType_H264 ? &s->dec.copy : NULL;
     if (gc && io) gpucopy_target(gc, io, IOSurfaceGetBaseAddress(io), IOSurfaceGetAllocSize(io));   // Pascal: the GPU writes the picture there
+    out_read(s, j, y, ys, uv, uvs);
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+done:
+    if (s->colour && !getenv("NVDEC_NOCOLOUR")) CVBufferSetAttachments(pb, s->colour, kCVAttachmentMode_ShouldPropagate);
+    j->usCopy = (unsigned)((nowms() - tc) * 1000);
+}
+static void out_read(DState *s, const OutJob *j, uint8_t *y, size_t ys, uint8_t *uv, size_t uvs)
+{
     if (s->codec == CODEC_VP9) vp9dec_read_nv12(s->vp9, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == CODEC_AV1) av1dec_read_nv12(s->av1, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == kCMVideoCodecType_HEVC) hevcdec_read_nv12(s->hevc, j->surf, y, ys, uv, uvs, j->w, j->h, j->cx, j->cy);
     else if (is_mpeg12(s->codec)) mpeg2dec_read_nv12(s->m2, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == kCMVideoCodecType_MPEG4Video) mpeg4dec_read_nv12(s->m4, j->surf, y, ys, uv, uvs, j->w, j->h);
     else h264dec_read_nv12(&s->dec, j->surf, y, ys, uv, uvs, j->w, j->h);
-    CVPixelBufferUnlockBaseAddress(pb, 0);
-    if (s->colour && !getenv("NVDEC_NOCOLOUR")) CVBufferSetAttachments(pb, s->colour, kCVAttachmentMode_ShouldPropagate);
-    j->usCopy = (unsigned)((nowms() - tc) * 1000);
 }
 
 static void out_release(DState *s, const OutJob *j)   // lock held

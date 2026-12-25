@@ -82,7 +82,7 @@ int enc_load_surface(Enc *e, IOSurfaceRef s)
     // Asked for every picture: the kernel may have moved the surface to other memory since.
     RmMem m; NvU64 src = 0;
     const NvU64 have = at >= 0 ? c->s[at].src : 0;
-    const NV_STATUS st = rm_mem_surface(&e->rm, &m, IOSurfaceGetID(s), IOSurfaceGetAllocSize(s), have, &src);
+    const NV_STATUS st = rm_mem_surface(&e->rm, &m, IOSurfaceGetID(s), IOSurfaceGetAllocSize(s), have, &src, true);
     if (st) { static int said; if (said++ < 4) fprintf(stderr, "enc: surface %u stays on the slow path (0x%x)\n", IOSurfaceGetID(s), st); return -1; }
     if (!have || src != have) {
         if (at < 0) at = lru;
