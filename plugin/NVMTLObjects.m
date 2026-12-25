@@ -1631,7 +1631,7 @@ static int nvmtl_surface_planes_in(NVMTLTexture *r) {
     // The card reads the surface's own pages: a 4K 10-bit picture took 7.5 ms with the processor's copy in between.
     if (base && all <= r->_vramBuf.size && nvmtl_surfin_import()) {
         nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
-        const int direct = nvmtl_vk_buffer_write_host(r->_q, &r->_vramBuf, (void *)base, all, &r->_hostPages);
+        const int direct = nvmtl_vk_buffer_write_host(r->_q, &r->_i, &r->_vramBuf, (void *)base, all, &r->_hostPages);
         nvmtl_vk_host_pages_key(0, 0);
         if (!direct) return 0;
     }
@@ -1770,7 +1770,7 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
         nvmtl_vk_host_pages_key(0, 0);
     }
     if (rc && !planar) rc = (base && row) ? nvmtl_vk_image_write(r->_q, &r->_i, base, row) : -1;
-    const uint64_t coming = r->_vramOn && !planar ? nvmtl_vk_surface_upload_token() : 0;
+    const uint64_t coming = r->_vramOn ? nvmtl_vk_surface_upload_token() : 0;
     nvmtl_vk_surface_upload_kind(0);
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);

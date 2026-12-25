@@ -9486,18 +9486,30 @@ int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t o
     return rc;
 }
 
-// The first bytes of a surface into a buffer in video memory, read by the card from the surface's own pages and waited for: no
-// copy by the processor. -1: not possible here, nothing was written.
-int nvmtl_vk_buffer_write_host(nvk_queue *q, nvk_buffer *dst, void *base, size_t bytes, nvk_buffer *cache)
+// The first bytes of a surface into a buffer in video memory that img shows, read by the card from the surface's own pages: no
+// copy by the processor. Waited for or not by the rules of nvmtl_vk_image_write_host; on its way, img holds it like an upload of its
+// own, and nvmtl_vk_surface_upload_token names it. -1: not possible here, nothing was written.
+int nvmtl_vk_buffer_write_host(nvk_queue *q, nvk_image *img, nvk_buffer *dst, void *base, size_t bytes, nvk_buffer *cache)
 {
     const size_t whole = g_host_align ? (bytes + g_host_align - 1) & ~(g_host_align - 1) : bytes;
     if (!base || !dst || bytes > dst->size) return -1;
+    const int async = nvmtl_host_upload_async();
+    if (async) cache = NULL;   // the pages belong to the copy until it has landed
+    nvmtl_vk_image_upload_barrier(img);
     nvk_buffer tmp, *hp = nvmtl_host_pages(cache, base, whole, &tmp);
     if (!hp) return -1;
     nvk_buffer hb = *hp;
-    const int rc = nvmtl_vk_copy_buffer(q, &hb, 0, dst, 0, bytes & ~(size_t)3);
-    nvmtl_host_pages_done(cache, hp);
-    return rc;
+    if (!async) {
+        const int rc = nvmtl_vk_copy_buffer(q, &hb, 0, dst, 0, bytes & ~(size_t)3);
+        nvmtl_host_pages_done(cache, hp);
+        return rc;
+    }
+    nvk_cmdbuf c;
+    if (nvmtl_vk_cmd_begin(q, &c)) { nvmtl_host_pages_done(cache, hp); return -1; }
+    // its barriers put it after the draws that still read the last picture and before those that read this one, through any image of the block
+    if (nvmtl_vk_cmd_copy_buffer(&c, &hb, 0, dst, 0, bytes & ~(size_t)3)) { nvmtl_vk_cmd_abandon(&c); nvmtl_host_pages_done(cache, hp); return -1; }
+    const int leased = t_hp_leased && hb.buf == t_hp_leased; if (leased) t_hp_leased = NULL;
+    return nvmtl_host_upload_send(img, &c, &hb, leased);
 }
 
 // A CPU-written IOSurface is uploaded at bind time (nvmtlSurfaceIn). Waiting for that copy put one GPU round trip
