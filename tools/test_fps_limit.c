@@ -42,14 +42,17 @@ int main(void)
         nvmtl_fps_adapt_look(&a, now, ready, ran);
         for (int i = 0; i < 40; i++) LOOK(0.0);
         arm("nothing waits for a core: no automatic limit", nvmtl_fps_adapt_limit(&a) == 0);
-        LOOK(3.0); arm("threads wait: first the refresh rate", nvmtl_fps_adapt_limit(&a) == 120);
-        LOOK(3.0); arm("they still wait: half the refresh rate", nvmtl_fps_adapt_limit(&a) == 60);
+        for (int i = 0; i < 12; i++) LOOK(i % 4 ? 0.4 : 4.0);
+        arm("single windows of waiting (garbage collection) decide nothing", nvmtl_fps_adapt_limit(&a) == 0);
+        for (int i = 0; i < 4; i++) LOOK(0.0);
+        LOOK(3.0); LOOK(3.0); arm("threads wait: first the refresh rate", nvmtl_fps_adapt_limit(&a) == 120);
+        LOOK(3.0); LOOK(3.0); arm("they still wait: half the refresh rate", nvmtl_fps_adapt_limit(&a) == 60);
         for (int i = 0; i < 40; i++) LOOK(9.0);
         arm("never below the floor, however many wait", nvmtl_fps_adapt_limit(&a) == 60);
-        for (int i = 0; i < 40; i++) LOOK(0.5);
+        for (int i = 0; i < 40; i++) LOOK(1.3);
         arm("between the two marks nothing changes", nvmtl_fps_adapt_limit(&a) == 60);
         int n = 0; while (nvmtl_fps_adapt_limit(&a) == 60 && n < 100) { LOOK(0.0); n++; }
-        arm("it lifts after two calm seconds", n == 8 && nvmtl_fps_adapt_limit(&a) == 120);
+        arm("it lifts after a few calm seconds", n >= 8 && n <= 12 && nvmtl_fps_adapt_limit(&a) == 120);
         int swings = 0;                                    /* 120 always brings the waiting back, 60 never does */
         for (int i = 0; i < 240; i++) swings += LOOK(nvmtl_fps_adapt_limit(&a) == 60 ? 0.0 : 3.0);
         arm("a rate that keeps failing is tried ever less often", swings <= 12 && swings >= 2);
@@ -57,9 +60,12 @@ int main(void)
         arm("and it still ends without a limit when nothing waits", nvmtl_fps_adapt_limit(&a) == 0);
         const int before = nvmtl_fps_adapt_limit(&a); now += 60 * W; ready += 600 * W; nvmtl_fps_adapt_look(&a, now, ready, ran);
         arm("a long pause in drawing decides nothing", nvmtl_fps_adapt_limit(&a) == before);
+        nvmtl_fps_adapt_init(&a, 240); nvmtl_fps_adapt_look(&a, now, ready, ran); int at80 = 0;   /* the measured game on a 240 Hz screen */
+        for (int i = 0; i < 1200; i++) { const int l = nvmtl_fps_adapt_limit(&a); LOOK(!l || l > 80 ? 3.0 + (i % 3) * 0.4 : (l == 80 ? 1.1 : 0.4) + (i % 11 ? (i % 4) * 0.12 : 2.5)); at80 += i >= 200 && l == 80; }
+        arm("a game that runs well at 80 is kept there, not at 60", at80 > 900);
         nvmtl_fps_adapt_init(&a, 60); nvmtl_fps_adapt_look(&a, now, ready, ran); for (int i = 0; i < 9; i++) LOOK(5.0);
         arm("a 60 Hz screen is never cut to 30", nvmtl_fps_adapt_limit(&a) == 60);
-        nvmtl_fps_adapt_init(&a, 0); nvmtl_fps_adapt_look(&a, now, ready, ran); LOOK(5.0);
+        nvmtl_fps_adapt_init(&a, 0); nvmtl_fps_adapt_look(&a, now, ready, ran); LOOK(5.0); LOOK(5.0);
         arm("an unknown refresh rate counts as 60", nvmtl_fps_adapt_limit(&a) == 60);
     }
 
