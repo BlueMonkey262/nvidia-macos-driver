@@ -205,9 +205,14 @@ static NV_STATUS map_gpu(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem,
 static NV_STATUS mem_alloc(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem, bool cpuMap, bool gpuMap, NvU32 attr)
 {
     memset(m, 0, sizeof *m); m->map.fd = -1;
+    // Memory only the engines use: large pages, so that a picture needs a few dozen address lookups and not thousands.
+    const char *const e = getenv("NVENCVT_BIG_PAGES");
+    const bool big = rm->legacy && !sysmem && !cpuMap && size >= 0x10000 && !(e && e[0] == '0');
+    if (big) { size = (size + 0xffff) & ~0xffffull; if (align < 0x10000) align = 0x10000; }
     size = (size + 0xfff) & ~0xfffull; m->size = size; m->sysmem = sysmem;
+    const NvU32 page = big ? DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG) : DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB);
     NV_MEMORY_ALLOCATION_PARAMS p = { .owner = rm->client, .type = NVOS32_TYPE_IMAGE,
-        .flags = align ? NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE : 0, .attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB) | attr,
+        .flags = align ? NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE : 0, .attr = page | attr,
         .size = size, .alignment = align };
     if (sysmem) p.attr |= DRF_DEF(OS32, _ATTR, _LOCATION, _PCI) | DRF_DEF(OS32, _ATTR, _COHERENCY, _CACHED);
     else { p.attr |= DRF_DEF(OS32, _ATTR, _LOCATION, _VIDMEM) | DRF_DEF(OS32, _ATTR, _COHERENCY, _UNCACHED); p.flags |= NVOS32_ALLOC_FLAGS_PERSISTENT_VIDMEM; }
@@ -215,7 +220,7 @@ static NV_STATUS mem_alloc(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysme
     NV_STATUS st = rm_alloc(rm, rm->device, m->hPhys, sysmem ? NV01_MEMORY_SYSTEM : NV01_MEMORY_LOCAL_USER, &p);
     if (st) { m->hPhys = 0; return st; }
     if (cpuMap && (st = rm_map_cpu(rm, rm->device, m->hPhys, size, sysmem, &m->map, &m->cpu))) return st;
-    return gpuMap ? map_gpu(rm, m, size, align, sysmem, attr) : NV_OK;
+    return gpuMap ? map_gpu(rm, m, size, align, sysmem, big ? attr | page : attr) : NV_OK;
 }
 
 NV_STATUS rm_mem_alloc(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem, bool cpuMap, bool gpuMap)

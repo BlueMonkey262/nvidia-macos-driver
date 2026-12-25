@@ -354,6 +354,10 @@ BOOL nvmtl_air_grid_only(NVMTLFunction *fn);
 @interface NVMTLComputePipelineState () { @public int _hzReady; uint32_t _hzBuf; uint64_t _hzTex[2]; int _swReady; uint64_t _swTex[2]; } @end
 @interface NVMTLIndirectCommandBuffer () { @public MTLResourceOptions _opts; } @end
 @interface NVMTLBuffer () { @public uint32_t _purge; } @end
+#include "nvmtl_backdrop_edge.h"
+@interface NVMTLTexture () { @public nvmtl_redrawn *_redrawn; } @end
+@interface NVMTLCommandBuffer () { @public uint64_t _redrawNo; } @end
+@interface NVMTLRenderCommandEncoder () { @public BOOL _keepsTarget; __unsafe_unretained NVMTLTexture *_glassSrc; } @end
 @interface NVMTLRenderCommandEncoder () { @public BOOL _over; } @end    // endEncoding was called
 @interface NVMTLComputeCommandEncoder () { @public BOOL _over; } @end
 @interface NVMTLTexture () { @public uint32_t _purge; } @end
