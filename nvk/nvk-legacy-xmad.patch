@@ -19,7 +19,20 @@
          if prepass {
              pass!(s, opt_instr_sched_prepass);
          }
-@@ -607,11 +610,30 @@
+@@ -592,6 +595,12 @@
+         pass!(s, lower_copy_swap);
+         if nak.sm >= 70 {
+             pass!(s, opt_jump_thread);
++        } else if nak.sm >= 50 {
++            pass!(s, opt_uniform_crs);
++            pass!(s, opt_crs);
++            pass!(s, opt_jump_thread);
++            // Threading may have removed the last jump to a target
++            pass!(s, opt_crs);
+         } else {
+             pass!(s, opt_crs);
+         }
+@@ -607,11 +616,30 @@
      let never = std::env::var("NVMTL_NAK_NO_PREPASS").map_or(false, |v| v == "1");
      let pick = std::env::var("NVMTL_NAK_PREPASS_PICK").map_or(true, |v| v != "0");
      let s = if never {
@@ -433,6 +446,130 @@
      pub fn map_instrs(
          &mut self,
          mut map: impl FnMut(Instr, &mut SSAValueAllocator) -> MappedInstrs,
+--- a/src/nouveau/compiler/nak/opt_crs.rs
++++ b/src/nouveau/compiler/nak/opt_crs.rs
+@@ -5,6 +5,8 @@
+ 
+ use rustc_hash::FxHashSet;
+ 
++type Token = (SyncType, Label);
++
+ fn opt_crs(f: &mut Function) {
+     let mut live_targets: FxHashSet<Label> = Default::default();
+     for b in f.blocks.iter() {
+@@ -36,7 +38,112 @@
+     });
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++enum SyncType {
++    Sync,
++    Brk,
++    Cont,
++}
++
++fn pushed_token(op: &Op) -> Option<Token> {
++    match op {
++        Op::SSy(op) => Some((SyncType::Sync, op.target)),
++        Op::PBk(op) => Some((SyncType::Brk, op.target)),
++        Op::PCnt(op) => Some((SyncType::Cont, op.target)),
++        _ => None,
++    }
++}
++
++fn popped_token(op: &Op) -> Option<Token> {
++    match op {
++        Op::Sync(op) => Some((SyncType::Sync, op.target)),
++        Op::Brk(op) => Some((SyncType::Brk, op.target)),
++        Op::Cont(op) => Some((SyncType::Cont, op.target)),
++        _ => None,
++    }
++}
++
++/// The stack is there for threads that part and meet again.  Where every jump
++/// to a target is in a block that all threads of the warp run together, nobody
++/// has to be waited for: the jumps become plain branches and nothing is pushed.
++fn opt_uniform_crs(f: &mut Function) {
++    let mut plain: FxHashSet<Token> = Default::default();
++    let mut parted: FxHashSet<Token> = Default::default();
++    // What is on the stack where a jump pops it, above and with its own token
++    let mut jumps: Vec<(Token, Vec<Token>)> = Vec::new();
++
++    let mut stacks: Vec<Option<Vec<Token>>> = vec![None; f.blocks.len()];
++    if let Some(first) = stacks.first_mut() {
++        *first = Some(Vec::new());
++    }
++    for bi in 0..f.blocks.len() {
++        // Blocks are in the order of the source, so one way in is known
++        let Some(mut stack) = stacks[bi].clone() else {
++            return;
++        };
++        let b = &f.blocks[bi];
++        for instr in &b.instrs {
++            if let Some(token) = pushed_token(&instr.op) {
++                stack.push(token);
++            } else if let Some(token) = popped_token(&instr.op) {
++                let Some(at) = stack.iter().rposition(|t| *t == token) else {
++                    return;
++                };
++                if b.uniform && instr.pred.is_true() {
++                    plain.insert(token);
++                } else {
++                    parted.insert(token);
++                }
++                jumps.push((token, stack.split_off(at)));
++            }
++        }
++        for si in f.blocks.succ_indices(bi) {
++            if stacks[*si].is_none() {
++                stacks[*si] = Some(stack.clone());
++            }
++        }
++    }
++
++    plain.retain(|t| !parted.contains(t));
++    // A plain branch pops nothing, so nothing that stays may be above
++    loop {
++        let before = plain.len();
++        for (token, above) in &jumps {
++            if above.iter().any(|t| !plain.contains(t)) {
++                plain.remove(token);
++            }
++        }
++        if plain.len() == before {
++            break;
++        }
++    }
++    if plain.is_empty() {
++        return;
++    }
++
++    f.map_instrs(|mut instr, _| {
++        if pushed_token(&instr.op).is_some_and(|t| plain.contains(&t)) {
++            return [].into();
++        }
++        if let Some(token) = popped_token(&instr.op) {
++            if plain.contains(&token) {
++                instr.op = Op::Bra(Box::new(OpBra {
++                    target: token.1,
++                    cond: true.into(),
++                }));
++            }
++        }
++        [instr].into()
++    });
++}
++
+ impl Shader<'_> {
++    pub fn opt_uniform_crs(&mut self) {
++        for f in &mut self.functions {
++            opt_uniform_crs(f);
++        }
++    }
++
+     pub fn opt_crs(&mut self) {
+         for f in &mut self.functions {
+             opt_crs(f);
 --- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs
 +++ b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
 @@ -118,6 +118,7 @@
@@ -443,6 +580,31 @@
          | Op::BMsk(_)
          | Op::IAbs(_)
          | Op::IAdd2(_)
+--- a/src/nouveau/compiler/nak/opt_jump_thread.rs
++++ b/src/nouveau/compiler/nak/opt_jump_thread.rs
+@@ -73,7 +73,9 @@
+         let block_label = func.blocks[i].label;
+         match &func.blocks[i].instrs[..] {
+             [instr] => {
+-                if instr.is_branch_always_taken() {
++                if instr.is_branch_always_taken()
++                    && matches!(&instr.op, Op::Bra(_) | Op::Exit(_))
++                {
+                     // Upholds invariant 2 because we updated the branch above
+                     replacements.insert(block_label, clone_branch(&instr.op));
+                 }
+@@ -127,6 +129,11 @@
+                     builder.add_edge(block.label, bra.target);
+                 }
+                 Op::Exit(_) => (),
++                Op::Sync(OpSync { target })
++                | Op::Brk(OpBrk { target })
++                | Op::Cont(OpCont { target }) => {
++                    builder.add_edge(block.label, *target);
++                }
+                 _ => unreachable!(),
+             };
+         }
 --- a/src/nouveau/compiler/nak/sm50.rs
 +++ b/src/nouveau/compiler/nak/sm50.rs
 @@ -1450,6 +1450,73 @@
