@@ -2,7 +2,10 @@
 /* gpu-status for a card on the closed 580 core (kexts/NVRMVolta): what the card is doing, as JSON, for the control app.
  *   gpu-status             one object
  *   gpu-status --stream    one object a line, once a second, until its input closes
- * The app's docs/STATUS.md describes the keys. It only reads. A value that cannot be read is left out, never guessed.
+ * The app's docs/STATUS.md describes the keys. A value that cannot be read is left out, never guessed.
+ * These two change the card, until it starts again, and need root (volta_settings.sh keeps the choice):
+ *   gpu-status --power-limit WATTS|default
+ *   gpu-status --boost on|off
  * build: against NVK's nvRmApi.c and nvrm_xnu.c and the 580 headers, as tools/nvmtl-smi/build.sh does */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -11,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include "nvRmApi.h"
@@ -88,6 +92,101 @@ static void load(void)
     number("encode", (long)((enc / n + 50) / 100)); number("decode", (long)((dec / n + 50) / 100));
 }
 
+/* The power policies are not in the public headers. The layout is the one that the 580.196.11 libnvidia-ml.so uses for
+ * nvmlDeviceSetPowerManagementLimit. Limits are in mW. The board's policy may have a linked one, which gets the limit at the same
+ * place of its own range. */
+enum { POLICY_INFO = 0x2080a618, POLICY_GET = 0x2080a61a, POLICY_SET = 0x2080e61b, POLICIES = 32, NO_POLICY = 0xff };
+typedef union { NvU32 w[0x21ac / 4]; NvU8 b[0x21ac]; } PolicyInfo;      /* 0x4 mask, 0x28 board, 0x29 the one to set if there are two */
+typedef struct { NvU32 head[4], mask, pad; struct { NvU32 limit, more[30]; } p[POLICIES]; NvU32 others[(0x1150 - 0xf98) / 4]; } PolicyControl;
+_Static_assert(sizeof(PolicyInfo) == 0x21ac && sizeof(PolicyControl) == 0x1150, "power policies");
+typedef struct { unsigned policy, linked; NvU32 min, def, max, now; } PowerLimit;
+static NvU32 range(const PolicyInfo *i, unsigned policy, unsigned which) { return i->w[(0x60 + policy * 0xe4) / 4 + which]; }   /* min, default, max */
+
+static bool power_limit(PowerLimit *l, NvU32 want)
+{
+    static PolicyInfo info; static PolicyControl c;
+    memset(&info, 0, sizeof info); memset(&c, 0, sizeof c);
+    if (!ask(sub, POLICY_INFO, &info, sizeof info)) return false;
+    l->policy = info.b[0x29] != NO_POLICY ? info.b[0x29] : info.b[0x28];
+    l->linked = info.b[0x29] != NO_POLICY ? info.b[0x28] : NO_POLICY;
+    if (l->policy >= POLICIES || !(info.w[1] >> l->policy & 1)) return false;
+    if (l->linked != NO_POLICY && (l->linked >= POLICIES || l->linked == l->policy || !(info.w[1] >> l->linked & 1))) l->linked = NO_POLICY;
+    l->min = range(&info, l->policy, 0); l->def = range(&info, l->policy, 1); l->max = range(&info, l->policy, 2);
+    if (!l->min || l->min > l->def || l->def > l->max || l->max > 2000000) return false;
+    c.mask = info.w[1];
+    if (!ask(sub, POLICY_GET, &c, sizeof c)) return false;
+    if (want) {
+        if (want < l->min || want > l->max) return false;
+        c.mask = 1u << l->policy; c.p[l->policy].limit = want;
+        if (l->linked != NO_POLICY) {
+            const NvU64 lo = range(&info, l->linked, 0), def = range(&info, l->linked, 1), hi = range(&info, l->linked, 2);
+            const NvS64 whole = (NvS64)l->max - l->def, part = (NvS64)want - l->def;
+            NvS64 v = whole ? (NvS64)def + ((NvS64)hi - (NvS64)def) * part / whole : (NvS64)def * want / l->def;
+            c.p[l->linked].limit = (NvU32)(v < (NvS64)lo ? (NvS64)lo : v > (NvS64)hi ? (NvS64)hi : v); c.mask |= 1u << l->linked;
+        }
+        if (!ask(sub, POLICY_SET, &c, sizeof c)) return false;
+        memset(&c, 0, sizeof c); c.mask = info.w[1];
+        if (!ask(sub, POLICY_GET, &c, sizeof c) || c.p[l->policy].limit != want) return false;
+    }
+    l->now = c.p[l->policy].limit;
+    return true;
+}
+
+/* Clocks above the rated one. This core takes the request of the global client (the one for a tool of the user's) and follows it, but
+ * always reads it back as "default", so the state is the one that volta_settings.sh keeps and sets again at every start. */
+#define BOOST_OFF "/Library/NullMoth/volta/boost-off"
+
+static int change(const char *what, const char *value)
+{
+    if (!strcmp(what, "--boost")) {
+        const bool on = !strcmp(value, "on");
+        if (!on && strcmp(value, "off")) { fprintf(stderr, "A setting is either on or off.\n"); return 2; }
+        NV2080_CTRL_PERF_RATED_TDP_SET_CONTROL_PARAMS q = { .client = NV2080_CTRL_PERF_RATED_TDP_CLIENT_GLOBAL,
+            .input = on ? NV2080_CTRL_PERF_RATED_TDP_ACTION_DEFAULT : NV2080_CTRL_PERF_RATED_TDP_ACTION_FORCE_LIMIT };
+        if (ask(sub, NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL, &q, sizeof q)) { printf("boost %s\n", value); return 0; }
+        fprintf(stderr, "The card did not accept the change.\n"); return 1;
+    }
+    PowerLimit l; char *end = NULL;
+    if (!power_limit(&l, 0)) { fprintf(stderr, "The power limit of this card cannot be changed.\n"); return 1; }
+    const unsigned long w = !strcmp(value, "default") ? l.def / 1000 : strtoul(value, &end, 10);
+    if ((end && (*end || end == value)) || *value == '-' || w < (l.min + 999) / 1000 || w > l.max / 1000) {
+        fprintf(stderr, "The power limit must be from %u to %u watts.\n", (l.min + 999) / 1000, l.max / 1000); return 2; }
+    if (!power_limit(&l, (NvU32)w * 1000)) { fprintf(stderr, "The card did not accept a power limit of %lu W.\n", w); return 1; }
+    printf("%lu W%s\n", w, (NvU32)w * 1000 == l.def ? " (default)" : ""); return 0;
+}
+
+/* error correction of the card's memories, and the errors since it started */
+static void ecc(void)
+{
+    static NV2080_CTRL_GPU_QUERY_ECC_STATUS_PARAMS e; memset(&e, 0, sizeof e);
+    if (!ask(sub, NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS, &e, sizeof e)) return;
+    bool any = false, on = false; NvU64 bad = 0, fixed = 0;
+    for (unsigned i = 0; i < NV2080_CTRL_GPU_ECC_UNIT_COUNT; i++) if (e.units[i].supported) {
+        any = true;
+        if (e.units[i].enabled) { on = true; bad += e.units[i].dbe.count; fixed += e.units[i].sbe.count; }
+    }
+    if (!any) return;
+    open_part("ecc"); key("on"); fputs(on ? "true" : "false", stdout);
+    if (on) { number("corrected", (long)fixed); number("uncorrected", (long)bad); }
+    close_part();
+}
+
+/* the switches of volta_settings.sh. The video codecs take the file only from root, so a file they ignore does not count here either */
+static void settings(void)
+{
+    static const char *const names[3][2] = { { "h264_encoder", "NVENCVT_NO_H264=" }, { "hevc_encoder", "NVENCVT_NO_HEVC=" }, { "video_decoder", "NVENCVT_NO_DEC=" } };
+    bool off[3] = { false, false, false };
+    char row[256]; struct stat st;
+    FILE *f = fopen("/usr/local/etc/nvencvt.conf", "r");
+    if (f && fstat(fileno(f), &st) == 0 && st.st_uid == 0 && !(st.st_mode & 022))
+        while (fgets(row, sizeof row, f)) for (int i = 0; i < 3; i++) if (!strncmp(row, names[i][1], strlen(names[i][1]))) off[i] = true;
+    if (f) fclose(f);
+    open_part("settings");
+    for (int i = 0; i < 3; i++) { key(names[i][0]); fputs(off[i] ? "false" : "true", stdout); }
+    key("boost"); fputs(access(BOOST_OFF, F_OK) ? "true" : "false", stdout);
+    close_part();
+}
+
 /* everyone with a connection to the accelerator, once each. macOS writes "pid 201, WindowServer". */
 static void apps(void)
 {
@@ -144,7 +243,11 @@ static bool report(void)
     if (!sysctlbyname("debug.nvaccel_iop_frames", &shown, &n, NULL, 0)) number("frames", shown);
     close_part();
 
-    if (good(s.powerLimitGpu.lastModifiedTimestamp)) { open_part("limits"); number("power_max_w", s.powerLimitGpu.info.enforcedmW / 1000); close_part(); }
+    PowerLimit l;
+    if (power_limit(&l, 0)) {
+        open_part("limits"); number("power_min_w", (l.min + 999) / 1000); number("power_default_w", l.def / 1000); number("power_max_w", l.max / 1000);
+        number("power_limit_w", l.now / 1000); close_part();
+    } else if (good(s.powerLimitGpu.lastModifiedTimestamp)) { open_part("limits"); number("power_max_w", s.powerLimitGpu.info.enforcedmW / 1000); close_part(); }
 
     static NV2080_CTRL_BUS_GET_INFO_V2_PARAMS bus; memset(&bus, 0, sizeof bus);
     bus.busInfoListSize = 2; bus.busInfoList[0].index = NV2080_CTRL_BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS; bus.busInfoList[1].index = NV2080_CTRL_BUS_INFO_INDEX_PCIE_GPU_LINK_CTRL_STATUS;
@@ -152,15 +255,17 @@ static bool report(void)
         const NvU32 cap = bus.busInfoList[0].data, now = bus.busInfoList[1].data >> 16;   /* PCI Express: link capabilities; link status in the upper half */
         open_part("link"); number("generation", now & 0xf); number("lanes", now >> 4 & 0x3f); number("max_generation", cap & 0xf); number("max_lanes", cap >> 4 & 0x3f); close_part();
     }
-    apps(); puts("}");
+    ecc(); settings(); apps(); puts("}");
     return !fflush(stdout) && !ferror(stdout);
 }
 
 int main(int argc, char **argv)
 {
     const bool stream = argc == 2 && !strcmp(argv[1], "--stream");
-    if (argc > 1 && !stream) { fprintf(stderr, "usage: gpu-status [--stream]\n"); return 2; }
+    const bool set = argc == 3 && (!strcmp(argv[1], "--power-limit") || !strcmp(argv[1], "--boost"));
+    if (argc > 1 && !stream && !set) { fprintf(stderr, "usage: gpu-status [--stream | --power-limit WATTS|default | --boost on|off]\n"); return 2; }
     if (!open_card()) { fprintf(stderr, "gpu-status: no running card\n"); return 1; }
+    if (set) return change(argv[1], argv[2]);
     for (;;) {
         if (!report()) return 1;
         if (!stream) return 0;

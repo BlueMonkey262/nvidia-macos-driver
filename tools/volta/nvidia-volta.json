@@ -4,20 +4,63 @@
   "name": "NVIDIA 580 with NVAccel",
   "website": "https://github.com/BlueMonkey262/nvidia-macos-driver/tree/volta",
   "commands": {
-    "status": ["/Library/NullMoth/volta/gpu-status"]
+    "status": [
+      "/Library/NullMoth/volta/gpu-status"
+    ],
+    "power_limit": [
+      "/bin/bash",
+      "/Library/NullMoth/volta/volta_settings.sh",
+      "power-limit"
+    ],
+    "set": [
+      "/bin/bash",
+      "/Library/NullMoth/volta/volta_settings.sh",
+      "set"
+    ]
   },
+  "settings": [
+    {
+      "id": "boost",
+      "name": "Boost clocks",
+      "section": "Performance"
+    },
+    {
+      "id": "h264_encoder",
+      "name": "H.264 encoder",
+      "section": "Video",
+      "takes_effect": "apps"
+    },
+    {
+      "id": "hevc_encoder",
+      "name": "HEVC encoder",
+      "section": "Video",
+      "takes_effect": "apps"
+    },
+    {
+      "id": "video_decoder",
+      "name": "Video decoder",
+      "section": "Video",
+      "takes_effect": "apps"
+    }
+  ],
   "releases": {
     "repository": "BlueMonkey262/nvidia-macos-driver",
     "tag": "volta-"
   },
-  "boot_args": ["nmgophz", "nmgopcur"],
+  "boot_args": [
+    "nmgophz",
+    "nmgopcur"
+  ],
   "files": [
+    "/Library/Application Support/GPU Control/Drivers/nvidia-volta.json",
     "/Library/Extensions/NMGopFB.kext",
     "/Library/Extensions/NVAccel.kext",
     "/Library/Extensions/NVRM.kext",
     "/Library/Extensions/NVRMAGDC.kext",
     "/Library/GPUBundles/NVMTLDriver.bundle",
     "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib",
-    "/Library/NullMoth/volta/gpu-status"
+    "/Library/NullMoth/volta/gpu-status",
+    "/Library/NullMoth/volta/volta_settings.sh",
+    "/usr/local/share/vulkan/icd.d/nullmoth_nvk_icd.json"
   ]
 }
