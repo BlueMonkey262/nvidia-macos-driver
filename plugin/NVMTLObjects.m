@@ -1545,6 +1545,16 @@ extern int nvmtl_depthfmt_public(MTLPixelFormat, uint32_t *, uint32_t *);
 /* MTLTextureDescriptor.swizzle applies when the texture is sampled or read, not to attachments or shader writes, so it
  * gets a view of its own for the sampled binds and the identity view stays for everything else. IconServices hands
  * gray + alpha image layers over as RG8 with swizzle (r, r, r, g); with the swizzle dropped, alpha landed in green. */
+// The Vulkan format and the one aspect a swizzled view of pixel format f samples: colour, depth, or stencil alone. A depth
+// format matters because Apple's GL gives depth textures the swizzle (r, r, r, 1) of GL_LUMINANCE.
+static int nvmtl_swizzle_view_format(MTLPixelFormat f, uint32_t *vk, int *a8, uint32_t *aspect) {
+    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+    extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
+    uint32_t bpp = 0; *a8 = 0;
+    if (nvmtl_depthfmt_public(f, vk, aspect) == 0) { if (*aspect & VK_IMAGE_ASPECT_DEPTH_BIT) *aspect = VK_IMAGE_ASPECT_DEPTH_BIT; return 0; }
+    *aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    return nvmtl_pixfmt_public(f, vk, &bpp, a8);
+}
 void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (!t || !d || ![d respondsToSelector:@selector(swizzle)]) return;
     const MTLTextureSwizzleChannels sw = d.swizzle;
@@ -1553,11 +1563,10 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (d.textureType == MTLTextureTypeTextureBuffer || d.sampleCount > 1 || t->_tbView) {
         nvlog("texture swizzle %u,%u,%u,%u on texture type %lu (samples %lu) is not applied", sw.red, sw.green, sw.blue, sw.alpha,
               (unsigned long)d.textureType, (unsigned long)d.sampleCount); return; }
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
-    uint32_t vkf = 0, bpp = 0; int a8 = 0;
+    uint32_t vkf = 0, aspect = 0; int a8 = 0;
     const uint8_t s4[4] = { (uint8_t)sw.red, (uint8_t)sw.green, (uint8_t)sw.blue, (uint8_t)sw.alpha };
-    if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8) ||
-        nvmtl_vk_image_view_create_range_swz([t nvi], vkf, a8, 0, 0, 0, 0, (uint32_t)d.textureType, s4, &t->_swzView)) {
+    if (nvmtl_swizzle_view_format(d.pixelFormat, &vkf, &a8, &aspect) ||
+        nvmtl_vk_image_view_create_range_swz([t nvi], vkf, a8, aspect, 0, 0, 0, 0, (uint32_t)d.textureType, s4, &t->_swzView)) {
         t->_swzView = NULL;
         nvlog("texture swizzle FAILED: no swizzled view for format %lu - samples keep the identity mapping", (unsigned long)d.pixelFormat); return; }
     { static int said; if (said++ < 8) nvlog("texture swizzle: format %lu samples r,g,b,a <- %u,%u,%u,%u", (unsigned long)d.pixelFormat, s4[0], s4[1], s4[2], s4[3]); }
@@ -2223,15 +2232,15 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
         return nil; }
     NVMTLTexture *v = (NVMTLTexture *)[self newTextureViewWithPixelFormat:f textureType:tt levels:levels slices:slices];
     if (!v || identity) return v;
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
-    uint32_t vkf = 0, bpp = 0; int a8 = 0; void *nv = NULL;
+    uint32_t vkf = 0, aspect = 0; int a8 = 0; void *nv = NULL;
     const uint8_t s4[4] = { (uint8_t)sw.red, (uint8_t)sw.green, (uint8_t)sw.blue, (uint8_t)sw.alpha };
-    if (nvmtl_pixfmt_public(f, &vkf, &bpp, &a8) ||
-        nvmtl_vk_image_view_create_range_swz([v nvi], vkf, a8, v->_baseLevel, v->_mips, v->_baseSlice, v->_viewSlices, v->_viewType, s4, &nv)) {
+    if (nvmtl_swizzle_view_format(f, &vkf, &a8, &aspect) ||
+        nvmtl_vk_image_view_create_range_swz([v nvi], vkf, a8, aspect, v->_baseLevel, v->_mips, v->_baseSlice, v->_viewSlices, v->_viewType, s4, &nv)) {
         nvlog("newTextureView:swizzle: par1 the swizzled view could not be built (format %lu) — the view keeps the identity mapping", (unsigned long)f);
         return v; }
-    if (v->_ownView) nvmtl_vk_image_view_destroy(v->_ownView);
-    v->_ownView = nv; v->_stex = NO;
+    if (aspect != VK_IMAGE_ASPECT_COLOR_BIT) v->_swzView = nv;   // _ownView stays what a depth/stencil attachment uses
+    else { if (v->_ownView) nvmtl_vk_image_view_destroy(v->_ownView); v->_ownView = nv; }
+    v->_stex = NO;
     v->_swz = sw; v->_hasSwz = YES;
     nvlog("newTextureView:swizzle: par1 view %p maps r,g,b,a <- %u,%u,%u,%u", (__bridge void *)v, s4[0], s4[1], s4[2], s4[3]);
     return v;
@@ -5877,6 +5886,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     if (nvmtl_depthfmt_public(d.pixelFormat, &dvk, &dasp) == 0) {
         if (nvmtl_vk_depth_create_ex_placed((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, &_hm, off, &t->_i)) { nvlog("heap depth texture FAILED (format %lu offset %lu)", (unsigned long)d.pixelFormat, (unsigned long)off); return nil; }
         t->_q = nvmtl_device_queue(); t->_heap = self; t->_heapOffset = off;
+        nvmtl_texture_desc_swizzle(t, d);
         nvmtl_heap_register(self, t);
         nvlog("heap newTextureWithDescriptor: %lux%lu DEPTH offset:%lu -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)off, (__bridge void *)t);
         return t;
