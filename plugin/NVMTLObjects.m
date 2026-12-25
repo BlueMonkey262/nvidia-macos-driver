@@ -1618,10 +1618,23 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
 // use the same monitor, including wrappers of shared family VRAM.
 // The plane that marks, tags and locks name: a surface in shared VRAM is one block there, whichever plane this texture shows.
 static inline NSUInteger nvmtl_vram_plane(const NVMTLTexture *r) { return r->_vramOn ? 0 : r->_plane; }
+// NVMTL_SURFIN_UPLOAD=cpu: surface-in copies with the CPU (nvmtl_vk_image_write) instead of importing the pages
+static bool nvmtl_surfin_import(void) {
+    static int on = -1;
+    if (on < 0) { const char *u = getenv("NVMTL_SURFIN_UPLOAD"); on = !(u && !strcmp(u, "cpu")); }
+    return on;
+}
 // The CPU's pixels of a two-plane surface into its shared VRAM, both planes at once: the block has one mark, so after a CPU
 // write neither plane may stay behind. The surface is locked by the caller.
 static int nvmtl_surface_planes_in(NVMTLTexture *r) {
     const size_t all = IOSurfaceGetAllocSize(r->_surf); const void *base = IOSurfaceGetBaseAddress(r->_surf);
+    // The card reads the surface's own pages: a 4K 10-bit picture took 7.5 ms with the processor's copy in between.
+    if (base && all <= r->_vramBuf.size && nvmtl_surfin_import()) {
+        nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
+        const int direct = nvmtl_vk_buffer_write_host(r->_q, &r->_vramBuf, (void *)base, all, &r->_hostPages);
+        nvmtl_vk_host_pages_key(0, 0);
+        if (!direct) return 0;
+    }
     nvk_buffer stage;
     if (!base || all > r->_vramBuf.size || nvmtl_vk_surface_stage_get(all, &stage)) return -1;
     if (!stage.map) { nvmtl_vk_surface_stage_put(&stage); return -1; }
@@ -1647,12 +1660,6 @@ static id nvmtl_surface_sync(NVMTLTexture *t) {
         atomic_store_explicit(&t->_surfMonitor, (__bridge void *)monitor, memory_order_release);
         return monitor;
     }
-}
-// NVMTL_SURFIN_UPLOAD=cpu: surface-in copies with the CPU (nvmtl_vk_image_write) instead of importing the pages
-static bool nvmtl_surfin_import(void) {
-    static int on = -1;
-    if (on < 0) { const char *u = getenv("NVMTL_SURFIN_UPLOAD"); on = !(u && !strcmp(u, "cpu")); }
-    return on;
 }
 // NVMTL_SURFOUT_READBACK=cpu: surface-out reads back through the staging buffer and a CPU copy (nvmtl_vk_image_read)
 // instead of the GPU writing the surface's own pages

@@ -9486,6 +9486,20 @@ int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t o
     return rc;
 }
 
+// The first bytes of a surface into a buffer in video memory, read by the card from the surface's own pages and waited for: no
+// copy by the processor. -1: not possible here, nothing was written.
+int nvmtl_vk_buffer_write_host(nvk_queue *q, nvk_buffer *dst, void *base, size_t bytes, nvk_buffer *cache)
+{
+    const size_t whole = g_host_align ? (bytes + g_host_align - 1) & ~(g_host_align - 1) : bytes;
+    if (!base || !dst || bytes > dst->size) return -1;
+    nvk_buffer tmp, *hp = nvmtl_host_pages(cache, base, whole, &tmp);
+    if (!hp) return -1;
+    nvk_buffer hb = *hp;
+    const int rc = nvmtl_vk_copy_buffer(q, &hb, 0, dst, 0, bytes & ~(size_t)3);
+    nvmtl_host_pages_done(cache, hp);
+    return rc;
+}
+
 // A CPU-written IOSurface is uploaded at bind time (nvmtlSurfaceIn). Waiting for that copy put one GPU round trip
 // into every bind of a changed surface: Chromium with CPU raster binds a fresh tile surface per draw and its GPU
 // process spent its scroll frames in these waits. The copy now takes the async region
