@@ -94,7 +94,8 @@ static inline uint64_t nvmtl_fps_pace(nvmtl_fps_pacer *p, uint64_t now_ns)
    above the refresh rate are never seen, so those go first. Steps are the refresh rate divided by 1, 2, 3 ... (every picture
    is then shown for the same number of refreshes), never below NVMTL_FPS_ADAPT_FLOOR. Nothing waits for a core: no limit.
    The signal is macOS's own count of the time the process's threads were ready to run, minus the time they ran, which is the
-   average number of threads that stood waiting. NVMTL_FPS_ADAPT=0 leaves it out; a limit the user set replaces it. */
+   average number of threads that stood waiting. Only with NVMTL_FPS_ADAPT=1, which the user chooses: it hides pictures the
+   game could draw, and the world can still be late with it. A limit the user set replaces it. */
 #define NVMTL_FPS_ADAPT_FLOOR 50
 #define NVMTL_FPS_ADAPT_WINDOW_NS 250000000ull
 /* Threads waiting, by measurement (Minecraft, 3 cores, streamed, P100): 60 pictures a second 0.5 with half the

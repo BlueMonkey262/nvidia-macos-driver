@@ -7952,7 +7952,8 @@ static void nvmtl_draw_prio(NVMTLCommandBuffer *cb) {
     const kern_return_t l = k ? k : thread_policy_set(me, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&level, THREAD_PRECEDENCE_POLICY_COUNT);
     nvlog("drawing thread: held at priority %d, macOS had lowered it to %d (%d, %d)", now.pth_priority, now.pth_curpri, (int)k, (int)l);
 }
-// The automatic limit (nvmtl_fps_limit.h): slows an application's drawing only while its own threads wait for a core.
+// The automatic limit (nvmtl_fps_limit.h), a switch of the control app's and off without it: slows an application's drawing
+// only while its own threads wait for a core.
 // Called after a commit that drew into a surface, on the thread that draws: this picture is on its way, the next one starts later.
 // It also applies the user's own limit for applications that show their pictures without the command buffer.
 static void nvmtl_fps_after_commit(uint32_t surface) {
@@ -7962,7 +7963,7 @@ static void nvmtl_fps_after_commit(uint32_t surface) {
     os_unfair_lock_lock(&lk);
     if (on < 0) {
         userFps = nvmtl_fps_limit_for(getenv("NVMTL_FPS_LIMIT"), getprogname()); nvmtl_fps_pacer_init(&user, userFps);
-        const char *e = getenv("NVMTL_FPS_ADAPT"); const int want = userFps > 0 || !(e && e[0] == '0') && !nvmtl_fps_system_process(getprogname());
+        const char *e = getenv("NVMTL_FPS_ADAPT"); const int want = userFps > 0 || (e && e[0] == '1' && !nvmtl_fps_system_process(getprogname()));
         if (want) {
             double hz = 0;
             __typeof__(&CGMainDisplayID) mainID = dlsym(RTLD_DEFAULT, "CGMainDisplayID"); __typeof__(&CGDisplayCopyDisplayMode) copy = dlsym(RTLD_DEFAULT, "CGDisplayCopyDisplayMode");

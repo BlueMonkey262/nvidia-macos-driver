@@ -58,9 +58,28 @@ set_boost() {
 
 # the switches of the control app. The video codecs read VIDEO in every program that starts; a line there leaves one out
 VIDEO=$R/usr/local/etc/nvencvt.conf
+KNOBS=$R/Library/GPUBundles/nvmtl/nvrm610.conf
+KNOBS_START='# --- my settings, kept on update ---'; KNOBS_END='# --- end my settings ---'
+
+# the automatic frame rate limit: one line in the user's own block of the graphics driver's settings, off without it
+set_frame_limit() {
+  local from=$KNOBS
+  case $1 in on|off) ;; *) echo "A setting is either on or off." >&2; return 1;; esac
+  [ -e "$KNOBS" ] || from=/dev/null
+  awk -v on="$1" -v a="$KNOBS_START" -v z="$KNOBS_END" '
+    /^[ \t]*NVMTL_FPS_ADAPT[ \t]*=/ { next }
+    $0 == z && on == "on" && !done { print "NVMTL_FPS_ADAPT=1"; done = 1 }
+    { print }
+    END { if (on == "on" && !done) { print a; print "NVMTL_FPS_ADAPT=1"; print z } }' "$from" > "$KNOBS.new" && chmod 644 "$KNOBS.new" && mv -f "$KNOBS.new" "$KNOBS" ||
+    { echo "The setting could not be saved in $KNOBS." >&2; return 1; }
+  [ -n "$R" ] || chown root:wheel "$KNOBS"
+  echo "frame_limit $1"
+}
+
 set_switch() {
   local name on=$2
   [ "$1" = boost ] && { set_boost "$on"; return; }
+  [ "$1" = frame_limit ] && { set_frame_limit "$on"; return; }
   case $1 in h264_encoder) name=NVENCVT_NO_H264;; hevc_encoder) name=NVENCVT_NO_HEVC;; video_decoder) name=NVENCVT_NO_DEC;; *) echo "There is no setting called $1." >&2; return 1;; esac
   case $on in on|off) ;; *) echo "A setting is either on or off." >&2; return 1;; esac
   mkdir -p "$(dirname "$VIDEO")" && { [ ! -e "$VIDEO" ] || grep -v "^$name=" "$VIDEO"; [ "$on" = on ] || echo "$name=1"; } > "$VIDEO.new" && chmod 644 "$VIDEO.new" && mv -f "$VIDEO.new" "$VIDEO" ||
