@@ -5,6 +5,9 @@
  */
 
 #include <mach/mach.h>
+#include <mach/thread_policy.h>
+#include <pthread/qos.h>
+#include <mach/mach.h>
 #include <mach/vm_map.h>
 #import <QuartzCore/QuartzCore.h>
 #include "nvmtl_format_twin.h"
@@ -1165,7 +1168,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
                     [h nvmtlReleaseSubAllocation:c]; }
-    nvmtl_host_alias_drop(&_hostKeep);
+    nvmtl_host_alias_drop(&_hostKeep); nvmtl_host_diff_drop(&_hostDiff);
     if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
                         d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
 - (MTLStorageMode)storageMode { return _storage; }
@@ -2246,7 +2249,7 @@ extern NSData *nvmtl_translate_samplers(NVMTLFunction *, NSDictionary *, uint32_
 extern NSData *nvmtl_translate_samplers_amp(NVMTLFunction *, NSDictionary *, uint32_t, uint32_t, NSString **);
 extern NSData *nvmtl_translate_variant(NVMTLFunction *, NSDictionary *, NSDictionary *, NSString **);
 // facts about a module's text that newFunctionWithName asks for on every call; kept on the text (NVMTLLibraryLoad.m)
-enum { NVMTL_AIRF_KNOWN = 1, NVMTL_AIRF_DYLD_TABLE = 2, NVMTL_AIRF_ISECT_TABLE = 4 };
+enum { NVMTL_AIRF_KNOWN = 1, NVMTL_AIRF_DYLD_TABLE = 2, NVMTL_AIRF_ISECT_TABLE = 4, NVMTL_AIRF_GL_UNIFORMS = 8 };   // the last: OpenGL's vs_/fs_uniform_buffer is named
 uint32_t nvmtl_air_text_flags(NSString *ll);
 static char gNVMTLEntrySpvAssoc;
 @interface NVMTLCIBinding : NSObject { @public NSString *_name; NVMTLType *_t; } @end
@@ -7889,7 +7892,33 @@ static void nvmtl_late_present(void) {
     if (ws && !nvmtl_ws_kernel_waits()) [self waitUntilCompleted]; else [self waitUntilScheduled];
     return self.status != MTLCommandBufferStatusError;
 }
+// The thread that draws an app's picture keeps its priority. macOS lowers a thread's priority the more processor time it
+// uses, and that thread uses the most, so with few cores it fell below the app's own background threads and stood ready
+// without a core for 40-280 ms at a time (Minecraft building its world on 3 cores: 14 of 60 seconds; with this 0.4).
+// Held at its normal level, not raised above it. Only a thread seen lowered in 30 looks (one look every 8 commits that
+// drew into a surface): the policy also takes the thread's QoS class away, so a thread that keeps its level on its own
+// is left alone. NVMTL_DRAW_PRIO=0 leaves it out.
+static void nvmtl_draw_prio(NVMTLCommandBuffer *cb) {
+    static __thread int seen, lowered;
+    if (seen < 0 || !cb->_surfDirty.count || (++seen & 7)) return;
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_DRAW_PRIO");
+        on = !(e && e[0] == '0') && !(getprogname() && !strcmp(getprogname(), "WindowServer")); }
+    if (!on) { seen = -1; return; }
+    const thread_t me = pthread_mach_thread_np(pthread_self());
+    thread_extended_info_data_t now; mach_msg_type_number_t n = THREAD_EXTENDED_INFO_COUNT;
+    if (thread_info(me, THREAD_EXTENDED_INFO, (thread_info_t)&now, &n)) { seen = -1; return; }
+    if (now.pth_policy != POLICY_TIMESHARE) { seen = -1; return; }   // fixed or real-time already, by the app's own choice
+    if (now.pth_curpri > now.pth_priority - 3 || ++lowered < 30) return;
+    seen = -1;
+    // without a class a thread starts from 31; the importance puts it back on the level it had
+    thread_extended_policy_data_t fixed = { .timeshare = 0 }; thread_precedence_policy_data_t level = { .importance = now.pth_priority - 31 };
+    const kern_return_t k = thread_policy_set(me, THREAD_EXTENDED_POLICY, (thread_policy_t)&fixed, THREAD_EXTENDED_POLICY_COUNT);
+    const kern_return_t l = k ? k : thread_policy_set(me, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&level, THREAD_PRECEDENCE_POLICY_COUNT);
+    nvlog("drawing thread: held at priority %d, macOS had lowered it to %d (%d, %d)", now.pth_priority, now.pth_curpri, (int)k, (int)l);
+}
 - (void)commit {
+    nvmtl_draw_prio(self);
     if (nvmtl_cbt_on() && !_cbtCommit) _cbtCommit = nvmtl_cbt_now();
     [self nvmtlSubmitWithEvents];
     // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to
@@ -9038,7 +9067,7 @@ static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
     if (b && b->_swc && b->_shadow.map) { nvmtl_swc_sync_in(b); return; }
     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
     const uint64_t t0 = nvmtl_perf_now();
-    memcpy(b->_b.map, nvmtl_host_alias_src(&b->_hostKeep, b->_hostPtr), b->_hostLen);
+    nvmtl_host_diff_in(&b->_hostDiff, b->_b.map, nvmtl_host_alias_src(&b->_hostKeep, b->_hostPtr), b->_hostLen);
     nvmtl_perf_note(NVP_SYNCIN, t0, b->_hostLen);
 }
 
@@ -9054,6 +9083,6 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     uint8_t *back = nvmtl_host_alias_dst(&b->_hostKeep, b->_hostPtr);
     if (!back) return;
     const uint64_t t0 = nvmtl_perf_now();
-    memcpy(back, b->_b.map, b->_hostLen);
+    nvmtl_host_diff_out(&b->_hostDiff, b->_b.map, back, b->_hostLen);
     nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
 }
