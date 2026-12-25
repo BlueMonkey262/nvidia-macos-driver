@@ -2,6 +2,7 @@
 //   vt_decode movie [pictures] [libnvencvt.dylib]
 // With a library its decoders are registered directly; without one the installed Metal driver registers them.
 // VT_SERVICE=1 decodes in macOS's separate decode service (VTDecoderXPCService), as the video wallpaper does.
+// VT_METAL=1/2 reads the hardware's pictures through Metal textures instead of the CPU; 2 uses the textures of a surface again.
 // VT_LIST=1 prints both checksums of every picture.
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -28,10 +29,40 @@ static NSString *sum(CVPixelBufferRef pb)
     return [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x", d[0], d[1], d[2], d[3], d[4], d[5]];
 }
 
+static id<MTLDevice> gDev; static id<MTLCommandQueue> gQ; static NSMutableDictionary *gKept; static int gMetal, gReused;
+// VT_METAL=1/2: the checksum is made of what the card reads through Metal textures; 2 = one set of textures per surface, used again
+static NSString *msum(CVPixelBufferRef pb)
+{
+    if (!gDev) { gDev = MTLCreateSystemDefaultDevice(); gQ = [gDev newCommandQueue]; gKept = [[NSMutableDictionary alloc] init]; }
+    IOSurfaceRef s = CVPixelBufferGetIOSurface(pb); const OSType f = CVPixelBufferGetPixelFormatType(pb);
+    const size_t bytes = f == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || f == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ? 2 : 1;
+    NSArray *t = gMetal == 2 ? gKept[@(IOSurfaceGetID(s))] : nil; if (t) gReused++;
+    if (!t) {
+        NSMutableArray *m = [NSMutableArray array];
+        for (int p = 0; p < 2; p++) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:bytes == 2 ? (p ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm) : (p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm)
+                                                     width:CVPixelBufferGetWidthOfPlane(pb, p) height:CVPixelBufferGetHeightOfPlane(pb, p) mipmapped:NO];
+            d.usage = MTLTextureUsageShaderRead; [m addObject:[[gDev newTextureWithDescriptor:d iosurface:s plane:p] autorelease]];
+        }
+        t = m; if (gMetal == 2) gKept[@(IOSurfaceGetID(s))] = m;
+    }
+    CC_SHA256_CTX c; CC_SHA256_Init(&c); id<MTLBuffer> b[2]; id<MTLCommandBuffer> cb = [gQ commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+    for (int p = 0; p < 2; p++) {
+        const size_t w = CVPixelBufferGetWidthOfPlane(pb, p), h = CVPixelBufferGetHeightOfPlane(pb, p), row = w * bytes * (p + 1);
+        b[p] = [[gDev newBufferWithLength:row * h options:MTLResourceStorageModeShared] autorelease];
+        [e copyFromTexture:t[p] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:b[p] destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * h];
+    }
+    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return @"failed";
+    for (int p = 0; p < 2; p++) CC_SHA256_Update(&c, b[p].contents, (CC_LONG)b[p].length);
+    uint8_t d[32]; CC_SHA256_Final(d, &c);
+    return [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x", d[0], d[1], d[2], d[3], d[4], d[5]];
+}
+
 static void out(void *ref, void *frame, OSStatus st, VTDecodeInfoFlags fl, CVImageBufferRef pb, CMTime pts, CMTime dur)
 {
     Run *r = ref;
-    @autoreleasepool { @synchronized (r->sums) { if (st || !pb) r->errors++; else r->sums[@(CMTimeGetSeconds(pts))] = frame ? sum(pb) : @""; } }
+    @autoreleasepool { @synchronized (r->sums) { if (st || !pb) r->errors++; else r->sums[@(CMTimeGetSeconds(pts))] = !frame ? @"" : (uintptr_t)frame == 2 && gMetal ? msum(pb) : sum(pb); } }
 }
 
 static NSMutableDictionary *run(NSArray *samples, CMVideoFormatDescriptionRef fmt, bool hw, bool sums)
@@ -56,7 +87,7 @@ static NSMutableDictionary *run(NSArray *samples, CMVideoFormatDescriptionRef fm
     const CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); double worst = 0;
     for (id x in samples) {
         const CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
-        st = VTDecompressionSessionDecodeFrame(s, (__bridge CMSampleBufferRef)x, sums ? 0 : kVTDecodeFrame_EnableAsynchronousDecompression, sums ? (void *)1 : NULL, NULL);
+        st = VTDecompressionSessionDecodeFrame(s, (__bridge CMSampleBufferRef)x, sums ? 0 : kVTDecodeFrame_EnableAsynchronousDecompression, sums ? (void *)(uintptr_t)(hw ? 2 : 1) : NULL, NULL);
         if (st) r.errors++;
         const double d = (CFAbsoluteTimeGetCurrent() - t) * 1000; if (d > worst) worst = d;
     }
@@ -80,6 +111,7 @@ int main(int argc, char **argv)
             void *h = dlopen(argv[3], RTLD_NOW); int (*reg)(int) = h ? dlsym(h, "NVEncVT_RegisterDecoders") : NULL;
             printf("registered: %d\n", reg ? reg(1100) : -1);
         } else MTLCreateSystemDefaultDevice();
+        gMetal = getenv("VT_METAL") ? atoi(getenv("VT_METAL")) : 0;
         AVURLAsset *a = [AVURLAsset assetWithURL:[NSURL fileURLWithPath:@(argv[1])]];
         AVAssetTrack *t = [a tracksWithMediaType:AVMediaTypeVideo].firstObject;
         CMVideoFormatDescriptionRef fmt = (__bridge CMVideoFormatDescriptionRef)t.formatDescriptions[0];
@@ -94,6 +126,7 @@ int main(int argc, char **argv)
         int same = 0; for (id k in s) same += [h[k] isEqual:s[k]];
         if (getenv("VT_LIST"))   // one line a picture: time, hardware's checksum, software's
             for (id k in [s.allKeys sortedArrayUsingSelector:@selector(compare:)]) printf("%.4f %s %s\n", [k doubleValue], [h[k] UTF8String] ?: "-", [s[k] UTF8String]);
+        if (gMetal) printf("read through Metal, textures used again for %d pictures\n", gReused);
         printf("%d of %lu pictures identical to Apple's software decoder\n", same, (unsigned long)s.count);
         return same != (int)s.count;
     }

@@ -242,11 +242,11 @@ NV_STATUS rm_mem_import(Rm *rm, RmMem *m, void *cpu, NvU64 size)
     return st;
 }
 
-NV_STATUS rm_mem_surface(Rm *rm, RmMem *m, NvU32 surfaceID, NvU64 size, NvU64 have, NvU64 *src)
+NV_STATUS rm_mem_surface(Rm *rm, RmMem *m, NvU32 surfaceID, NvU64 size, NvU64 have, NvU64 *src, bool encoder)
 {
     // kexts/NVRM/nvrm_surfshare_abi.h: NVRM_ESC_SURF_VRAM, struct NVRMSurfShareEsc
     struct { NvU32 version, surfaceID, plane, hClient, hSrcClient, hSrcMemory, status, pad; NvU64 size; } q =
-        { .version = 2, .surfaceID = surfaceID, .plane = 0, .hClient = rm->client, .pad = 1, .size = size };   // pad 1: read by an encoder (NVRM_SS_PAD_ENCODER)
+        { .version = 2, .surfaceID = surfaceID, .plane = 0, .hClient = rm->client, .pad = encoder, .size = size };   // pad 1: read by an encoder (NVRM_SS_PAD_ENCODER)
     if (rm_esc(rm, rm->ctl, 0xE2, &q, sizeof q)) return NV_ERR_GENERIC;
     if (q.status || !q.hSrcClient || !q.hSrcMemory || q.size < size || (q.size & 0xfff)) return q.status ? q.status : NV_ERR_GENERIC;
     *src = (NvU64)q.hSrcClient << 32 | q.hSrcMemory;
@@ -258,6 +258,14 @@ NV_STATUS rm_mem_surface(Rm *rm, RmMem *m, NvU32 surfaceID, NvU64 size, NvU64 ha
     const NV_STATUS st = map_gpu(rm, m, m->size, 0x1000, false, 0);
     if (st) rm_mem_free(rm, m);
     return st;
+}
+
+NV_STATUS rm_surface_newest(Rm *rm, NvU32 surfaceID)
+{
+    // NVRM_ESC_SURF_DIRTY, the same structure
+    struct { NvU32 version, surfaceID, plane, hClient, hSrcClient, hSrcMemory, status, pad; NvU64 size; } q =
+        { .version = 2, .surfaceID = surfaceID, .hClient = rm->client };
+    return rm_esc(rm, rm->ctl, 0xE3, &q, sizeof q) ? NV_ERR_GENERIC : q.status;
 }
 
 void rm_mem_free(Rm *rm, RmMem *m)
