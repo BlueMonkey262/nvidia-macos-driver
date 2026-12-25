@@ -118,6 +118,10 @@ extern uint64_t (*nvmtl_res2_evict_hook)(uint64_t want);
 #include "nvmtl_repeat_bind.h"
 #include "nvmtl_late_frames.h"
 #include <IOKit/IOKitLib.h>
+#include <libproc.h>
+#include <sys/resource.h>
+#include <mach/mach_time.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include "nvmtl_fps_limit.h"
 #include "nvmtl_shared_wc.h"
 // The keys the user's own block of nvrm610.conf set ("my settings, kept on update"): an application profile never
@@ -7762,9 +7766,10 @@ static void nvmtl_late_present(void) {
     if (cn) CFRelease(cn);
     if (kr != KERN_SUCCESS) { state = 0; nvlog("late-frame report refused (0x%x): reporting is off for this process", kr); }
 }
+static int nvmtl_fps_by_drawable;   // pictures of this process come through nvmtlRecordDrawable
 - (void)nvmtlRecordDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_block_t)action {
     if (!drawable || _committed) return;
-    nvmtl_late_present();
+    nvmtl_late_present(); nvmtl_fps_by_drawable = 1;
     {
         // Frame-rate limiter (NVMTL_FPS_LIMIT in the user's conf block; see nvmtl_fps_limit.h). The wait happens on the
         // application's own thread, as the Windows driver's maximum frame rate does, so its render loop slows down and
@@ -7913,10 +7918,46 @@ static void nvmtl_draw_prio(NVMTLCommandBuffer *cb) {
     const kern_return_t l = k ? k : thread_policy_set(me, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&level, THREAD_PRECEDENCE_POLICY_COUNT);
     nvlog("drawing thread: held at priority %d, macOS had lowered it to %d (%d, %d)", now.pth_priority, now.pth_curpri, (int)k, (int)l);
 }
+// The automatic limit (nvmtl_fps_limit.h): slows an application's drawing only while its own threads wait for a core.
+// Called after a commit that drew into a surface, on the thread that draws: this picture is on its way, the next one starts later.
+// It also applies the user's own limit for applications that show their pictures without the command buffer.
+static void nvmtl_fps_after_commit(uint32_t surface) {
+    static int on = -1; static nvmtl_fps_adapt a; static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT; static mach_timebase_info_data_t tb;
+    static nvmtl_fps_pictures pics; static nvmtl_fps_pacer user; static int userFps;
+    if (!on) return;
+    os_unfair_lock_lock(&lk);
+    if (on < 0) {
+        userFps = nvmtl_fps_limit_for(getenv("NVMTL_FPS_LIMIT"), getprogname()); nvmtl_fps_pacer_init(&user, userFps);
+        const char *e = getenv("NVMTL_FPS_ADAPT"); const int want = userFps > 0 || !(e && e[0] == '0') && !nvmtl_fps_system_process(getprogname());
+        if (want) {
+            double hz = 0;
+            __typeof__(&CGMainDisplayID) mainID = dlsym(RTLD_DEFAULT, "CGMainDisplayID"); __typeof__(&CGDisplayCopyDisplayMode) copy = dlsym(RTLD_DEFAULT, "CGDisplayCopyDisplayMode");
+            __typeof__(&CGDisplayModeGetRefreshRate) rate = dlsym(RTLD_DEFAULT, "CGDisplayModeGetRefreshRate"); __typeof__(&CGDisplayModeRelease) rel = dlsym(RTLD_DEFAULT, "CGDisplayModeRelease");
+            CGDisplayModeRef m = mainID && copy && rate && rel ? copy(mainID()) : NULL;
+            if (m) { hz = rate(m); rel(m); }
+            mach_timebase_info(&tb); nvmtl_fps_adapt_init(&a, hz);
+        }
+        on = want;
+        if (!on) { os_unfair_lock_unlock(&lk); return; }
+    }
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); struct rusage_info_v4 r; uint64_t wait = 0;
+    const int picture = nvmtl_fps_picture(&pics, surface, now);
+    if (userFps) { if (picture && !nvmtl_fps_by_drawable) wait = nvmtl_fps_pace(&user, now); }
+    else if (nvmtl_fps_adapt_due(&a, now) && !proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&r)) {
+        const double k = (double)tb.numer / tb.denom;
+        if (nvmtl_fps_adapt_look(&a, now, (uint64_t)(r.ri_runnable_time * k), (uint64_t)((r.ri_user_time + r.ri_system_time) * k)))
+            nvlog("automatic frame-rate limit: %d (0 = none), threads of this process %s for a core", nvmtl_fps_adapt_limit(&a), a.since_up ? "wait" : "no longer wait");
+    }
+    if (!userFps && a.step && picture) wait = nvmtl_fps_pace(&a.pacer, now);
+    os_unfair_lock_unlock(&lk);
+    if (wait) { struct timespec ts = { (time_t)(wait / 1000000000ull), (long)(wait % 1000000000ull) }; nanosleep(&ts, NULL); }
+}
 - (void)commit {
     nvmtl_draw_prio(self);
+    IOSurfaceRef target = _surfDirty.count ? ((id<MTLTexture>)_surfDirty.anyObject).iosurface : NULL; const uint32_t targetID = target ? IOSurfaceGetID(target) : 0;
     if (nvmtl_cbt_on() && !_cbtCommit) _cbtCommit = nvmtl_cbt_now();
     [self nvmtlSubmitWithEvents];
+    if (targetID) nvmtl_fps_after_commit(targetID);
     // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to
     // the command buffer (and the debug groups traced before it) that never finished. A diagnostic: it serialises the app.
     static int each = -1; if (each < 0) { const char *e = getenv("NVMTL_DEBUG_WAIT_EACH"); each = e && e[0] == '1'; }
