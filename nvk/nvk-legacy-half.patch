@@ -1,0 +1,263 @@
+diff -urN a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/from_nir.rs
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -1431,13 +1431,36 @@
+                 let dst_bits = alu.def.bit_size();
+                 let dst_type = FloatType::from_bits(dst_bits.into());
+                 let dst = b.alloc_ssa_vec(RegFile::GPR, dst_bits.div_ceil(32));
+-                b.push_op(OpI2F {
+-                    dst: dst.clone().into(),
+-                    src: srcs(0),
+-                    dst_type: dst_type,
+-                    src_type: IntType::from_bits(src_bits.into(), true),
+-                    rnd_mode: self.float_ctl[dst_type].rnd_mode,
+-                });
++                if b.sm() < 70 && src_bits == 32 && dst_bits == 16 {
++                    // Maxwell and Pascal stop with an error at I2F from 32
++                    // bits to f16.  Through f32 the result is the same: all
++                    // integers that f16 can tell apart are exact there.
++                    let tmp = b.alloc_ssa(RegFile::GPR);
++                    b.push_op(OpI2F {
++                        dst: tmp.into(),
++                        src: srcs(0),
++                        dst_type: FloatType::F32,
++                        src_type: IntType::from_bits(32, true),
++                        rnd_mode: self.float_ctl[dst_type].rnd_mode,
++                    });
++                    b.push_op(OpF2F {
++                        dst: dst.clone().into(),
++                        src: tmp.into(),
++                        src_type: FloatType::F32,
++                        dst_type: dst_type,
++                        rnd_mode: self.float_ctl[dst_type].rnd_mode,
++                        ftz: false,
++                        integer_rnd: false,
++                    });
++                } else {
++                    b.push_op(OpI2F {
++                        dst: dst.clone().into(),
++                        src: srcs(0),
++                        dst_type: dst_type,
++                        src_type: IntType::from_bits(src_bits.into(), true),
++                        rnd_mode: self.float_ctl[dst_type].rnd_mode,
++                    });
++                }
+                 dst
+             }
+             nir_op_i2i8 | nir_op_i2i16 | nir_op_i2i32 | nir_op_i2i64
+@@ -1778,13 +1801,36 @@
+                 let dst_bits = alu.def.bit_size();
+                 let dst_type = FloatType::from_bits(dst_bits.into());
+                 let dst = b.alloc_ssa_vec(RegFile::GPR, dst_bits.div_ceil(32));
+-                b.push_op(OpI2F {
+-                    dst: dst.clone().into(),
+-                    src: srcs(0),
+-                    dst_type: dst_type,
+-                    src_type: IntType::from_bits(src_bits.into(), false),
+-                    rnd_mode: self.float_ctl[dst_type].rnd_mode,
+-                });
++                if b.sm() < 70 && src_bits == 32 && dst_bits == 16 {
++                    // Maxwell and Pascal stop with an error at I2F from 32
++                    // bits to f16.  Through f32 the result is the same: all
++                    // integers that f16 can tell apart are exact there.
++                    let tmp = b.alloc_ssa(RegFile::GPR);
++                    b.push_op(OpI2F {
++                        dst: tmp.into(),
++                        src: srcs(0),
++                        dst_type: FloatType::F32,
++                        src_type: IntType::from_bits(32, false),
++                        rnd_mode: self.float_ctl[dst_type].rnd_mode,
++                    });
++                    b.push_op(OpF2F {
++                        dst: dst.clone().into(),
++                        src: tmp.into(),
++                        src_type: FloatType::F32,
++                        dst_type: dst_type,
++                        rnd_mode: self.float_ctl[dst_type].rnd_mode,
++                        ftz: false,
++                        integer_rnd: false,
++                    });
++                } else {
++                    b.push_op(OpI2F {
++                        dst: dst.clone().into(),
++                        src: srcs(0),
++                        dst_type: dst_type,
++                        src_type: IntType::from_bits(src_bits.into(), false),
++                        rnd_mode: self.float_ctl[dst_type].rnd_mode,
++                    });
++                }
+                 dst
+             }
+             nir_op_uadd_sat => {
+diff -urN a/src/nouveau/compiler/nak/sm50.rs b/src/nouveau/compiler/nak/sm50.rs
+--- a/src/nouveau/compiler/nak/sm50.rs
++++ b/src/nouveau/compiler/nak/sm50.rs
+@@ -25,9 +25,6 @@
+             | Op::DMul(_)
+             | Op::DSetP(_)
+             // Half-precision float ALU
+-            | Op::HAdd2(_)
+-            | Op::HFma2(_)
+-            | Op::HMul2(_)
+             | Op::HSet2(_)
+             | Op::HSetP2(_)
+             | Op::HMnMx2(_) => {
+@@ -602,6 +599,113 @@
+     }
+ }
+ 
++/// How HADD2 and HFMA2 pick the two halves of a source
++fn sm60_f16v2_swizzle(src: &Src) -> u8 {
++    match src.src_swizzle {
++        SrcSwizzle::None => 0, // .h1_h0
++        SrcSwizzle::Xx => 2,   // .h0_h0
++        SrcSwizzle::Yy => 3,   // .h1_h1
++    }
++}
++
++// Pascal has the operations on pairs of 16-bit floats.  Only GP100 (SM60) runs
++// them as fast as the 32-bit ones; nak_nir.c lowers them everywhere else.
++
++impl SM50Op for OpHAdd2 {
++    fn legalize(&mut self, b: &mut LegalizeBuilder) {
++        use RegFile::GPR;
++        let [src0, src1] = &mut self.srcs;
++        b.copy_alu_src_if_not_reg(src0, GPR, SrcType::F16v2);
++        b.copy_alu_src_if_not_reg(src1, GPR, SrcType::F16v2);
++    }
++
++    fn encode(&self, e: &mut SM50Encoder<'_>) {
++        assert!(e.sm.sm() >= 60);
++        let [src0, src1] = &self.srcs;
++        e.set_opcode(0x5d10);
++        e.set_dst(&self.dst);
++        e.set_reg_src_ref(8..16, &src0.src_ref);
++        e.set_reg_src_ref(20..28, &src1.src_ref);
++        e.set_field(28..30, sm60_f16v2_swizzle(src1));
++        e.set_bit(30, src1.src_mod.has_fabs());
++        e.set_bit(31, src1.src_mod.has_fneg());
++        e.set_bit(32, self.saturate);
++        e.set_bit(39, self.ftz);
++        e.set_bit(43, src0.src_mod.has_fneg());
++        e.set_bit(44, src0.src_mod.has_fabs());
++        e.set_field(47..49, sm60_f16v2_swizzle(src0));
++        e.set_field(49..51, if self.f32 { 1_u8 } else { 0_u8 });
++    }
++}
++
++fn encode_sm60_hfma2(
++    e: &mut SM50Encoder<'_>,
++    dst: &Dst,
++    src0: &Src,
++    src1: &Src,
++    src2: &Src,
++    saturate: bool,
++    ftz: bool,
++    dnz: bool,
++) {
++    assert!(e.sm.sm() >= 60);
++    for src in [src0, src1, src2] {
++        assert!(!src.src_mod.has_fabs());
++    }
++    e.set_opcode(0x5d00);
++    e.set_dst(dst);
++    e.set_reg_src_ref(8..16, &src0.src_ref);
++    e.set_reg_src_ref(20..28, &src1.src_ref);
++    e.set_field(28..30, sm60_f16v2_swizzle(src1));
++    e.set_bit(30, src2.src_mod.has_fneg());
++    // There is one fneg bit shared by the two factors
++    e.set_bit(31, src0.src_mod.has_fneg() ^ src1.src_mod.has_fneg());
++    e.set_bit(32, saturate);
++    e.set_field(35..37, sm60_f16v2_swizzle(src2));
++    e.set_field(37..39, if dnz { 2_u8 } else { ftz.into() });
++    e.set_reg_src_ref(39..47, &src2.src_ref);
++    e.set_field(47..49, sm60_f16v2_swizzle(src0));
++    e.set_field(49..51, 0_u8); // both halves of the result
++}
++
++impl SM50Op for OpHFma2 {
++    fn legalize(&mut self, b: &mut LegalizeBuilder) {
++        use RegFile::GPR;
++        for src in &mut self.srcs {
++            b.copy_alu_src_if_fabs(src, GPR, SrcType::F16v2);
++            b.copy_alu_src_if_not_reg(src, GPR, SrcType::F16v2);
++        }
++    }
++
++    fn encode(&self, e: &mut SM50Encoder<'_>) {
++        // An f32 result would be rounded to 16 bits first.
++        assert!(!self.f32);
++        let [src0, src1, src2] = &self.srcs;
++        encode_sm60_hfma2(
++            e, &self.dst, src0, src1, src2, self.saturate, self.ftz, self.dnz,
++        );
++    }
++}
++
++impl SM50Op for OpHMul2 {
++    fn legalize(&mut self, b: &mut LegalizeBuilder) {
++        use RegFile::GPR;
++        for src in &mut self.srcs {
++            b.copy_alu_src_if_fabs(src, GPR, SrcType::F16v2);
++            b.copy_alu_src_if_not_reg(src, GPR, SrcType::F16v2);
++        }
++    }
++
++    fn encode(&self, e: &mut SM50Encoder<'_>) {
++        // a * b + -0 is a * b, for every a and b
++        let [src0, src1] = &self.srcs;
++        let zero = Src::ZERO.fneg();
++        encode_sm60_hfma2(
++            e, &self.dst, src0, src1, &zero, self.saturate, self.ftz, self.dnz,
++        );
++    }
++}
++
+ impl SM50Op for OpFMnMx {
+     fn legalize(&mut self, b: &mut LegalizeBuilder) {
+         use RegFile::GPR;
+@@ -3413,6 +3517,9 @@
+             Op::FMnMx($x) => $y,
+             Op::FMul($x) => $y,
+             Op::FFma($x) => $y,
++            Op::HAdd2($x) => $y,
++            Op::HFma2($x) => $y,
++            Op::HMul2($x) => $y,
+             Op::FSet($x) => $y,
+             Op::FSetP($x) => $y,
+             Op::FSwzAdd($x) => $y,
+diff -urN a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -134,6 +134,7 @@
+    case nir_op_fmul:
+    case nir_op_fmul_rtz:
+    case nir_op_ffma:
++   case nir_op_ffma_weak:
+    case nir_op_fsign:
+    case nir_op_fsat:
+    case nir_op_fmax:
+@@ -510,6 +511,7 @@
+       case nir_op_fmul:
+       case nir_op_fmul_rtz:
+       case nir_op_ffma:
++      case nir_op_ffma_weak:
+       case nir_op_ffmaz:
+       case nir_op_fsign:
+       case nir_op_fsat:
+@@ -519,6 +521,15 @@
+       case nir_op_ftrunc:
+          if (bit_size == 16  && nak->sm >= 70)
+             return 0;
++         /* GP100 calculates with pairs of 16-bit floats at the rate of
++          * 32-bit ones.  The other Pascals are far slower at it.
++          */
++         if (bit_size == 16 && nak->sm == 60 &&
++             (alu->op == nir_op_fadd || alu->op == nir_op_fmul ||
++              alu->op == nir_op_ffma || alu->op == nir_op_ffma_weak ||
++              alu->op == nir_op_fneg ||
++              alu->op == nir_op_fabs))
++            return 0;
+          break;
+ 
+       case nir_op_fcos:
