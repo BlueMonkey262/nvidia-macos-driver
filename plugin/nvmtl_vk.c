@@ -5287,6 +5287,17 @@ static int nvmtl_spirv_ssbo_table(const void *spv, size_t n)
 static _Atomic unsigned long long g_g1_refused;
 static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t flags, uint32_t *info);
 static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uint32_t flags, uint32_t *info);
+// The 16 bytes that name this build of the plugin (LC_UUID), or NULL.
+static const uint8_t *nvmtl_plugin_build(void) {
+    static const uint8_t *uuid; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Dl_info me; if (!dladdr((const void *)&nvmtl_address_shader_g_uncached, &me) || !me.dli_fbase) return;
+        const struct mach_header_64 *mh = me.dli_fbase; const struct load_command *lc = (const void *)(mh + 1);
+        for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const char *)lc + lc->cmdsize))
+            if (lc->cmd == LC_UUID) uuid = ((const struct uuid_command *)lc)->uuid;
+    });
+    return uuid;
+}
 // Where a finished rewrite (nvmtl_address_shader_g) is kept between starts, beside the translated shaders. The rewrite was done again
 // for every pipeline after every start: opening Apps for the first time spent 495 of 634 ms on it and the checks around it.
 // The name is the digest of everything the result depends on: the module, the flags, this very build of the plugin (its
@@ -5296,11 +5307,7 @@ static NSString *nvmtl_lowered_file(const void *data, size_t len, uint32_t flags
     static CC_SHA256_CTX base; static int on; static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *off = getenv("NVMTL_LOWERED_CACHE"); if ((off && off[0] == '0') || getenv("NVMTL_SPVCACHE_OFF") || !nvmtl_xlate_ready()) return;
-        Dl_info me; const uint8_t *uuid = NULL;
-        if (!dladdr((const void *)&nvmtl_address_shader_g_uncached, &me) || !me.dli_fbase) return;
-        const struct mach_header_64 *mh = me.dli_fbase; const struct load_command *lc = (const void *)(mh + 1);
-        for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const char *)lc + lc->cmdsize))
-            if (lc->cmd == LC_UUID) uuid = ((const struct uuid_command *)lc)->uuid;
+        const uint8_t *uuid = nvmtl_plugin_build();
         if (!uuid) return;      // a build that cannot be told from another one keeps nothing
         NSMutableArray *settings = [NSMutableArray array];
         for (char **e = *_NSGetEnviron(); e && *e; e++) if (!strncmp(*e, "NVMTL_", 6)) [settings addObject:[NSData dataWithBytes:*e length:strlen(*e) + 1]];
@@ -5963,7 +5970,7 @@ int nvmtl_vk_pipeline_create_tess(const void *vs, size_t vn, const void *fs, siz
     if (!td) { nvlog("tess pipeline REFUSED: no tessellation description"); return -1; }
     return nvmtl_vk_pipeline_create_impl(vs, vn, fs, fn, vkfmt, depthfmt, blend, vin, samples, td, NULL, out);
 }
-int nvmtl_vk_pipeline_create_rt(const void *vs, size_t vn, const void *fs, size_t fn, const nvk_rt *rt, const void *vin, uint32_t samples,
+static int nvmtl_vk_pipeline_create_rt_now(const void *vs, size_t vn, const void *fs, size_t fn, const nvk_rt *rt, const void *vin, uint32_t samples,
                                 const nvk_tess_desc *td, void *out)
 {
     if (!rt || rt->ncol > NVMTL_NCOL) { nvlog("pipeline REFUSED: %u colour attachments (this driver carries %u)", rt ? rt->ncol : 0u, NVMTL_NCOL); return -1; }
@@ -5974,6 +5981,7 @@ int nvmtl_vk_pipeline_create_rt(const void *vs, size_t vn, const void *fs, size_
             nvlog("pipeline REFUSED: colour attachments %u and %u blend differently and this device has no independentBlend", f0, i); return -1; }
     return nvmtl_vk_pipeline_create_impl(vs, vn, fs, fn, rt->ncol ? rt->cfmt[0] : 0u, rt->dfmt, NULL, vin, samples, td, rt, out);
 }
+#include "nvmtl_ready_setups.h"
 static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend_,
                                          const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_, int uniform_layout);
 static int nvmtl_vk_pipeline_create_impl(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend_,
