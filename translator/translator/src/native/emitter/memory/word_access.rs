@@ -5,7 +5,12 @@ impl Emitter {
         if (0..=u32::MAX as i64).contains(&off) {
             return Ok(off as u32);
         }
-        if off < 0 && !raw.dyn_terms.is_empty() && off >= i32::MIN as i64 {
+        // Before an address that is itself known only at run time (a pointer walked through a loop) lies more of the
+        // buffer; the index wraps like the one of a dynamic term does.
+        if off < 0
+            && (!raw.dyn_terms.is_empty() || raw.device_addr_base.is_some())
+            && off >= i32::MIN as i64
+        {
             return Ok(off as u32);
         }
         Err(format!(

@@ -330,7 +330,13 @@ fn translate_with_pointer_retry(
                 })
                 .map_err(|e2| format!("{e}; retry {how}: {e2}"))
         }
-        Err(e) => Err(e),
+        // Whatever else was refused gets the inlined text once too: a pointer that meets two types across a call often
+        // meets one inside it (MPSGraph's top-k), and a shader that is refused either way is no worse off.
+        Err(e) => {
+            let Some(inlined) = metal2vulkan::inline_and_forward_object_fields(ll) else { return Err(e) };
+            dump_retry_ll(&inlined);
+            translate(&inlined).map_err(|_| e)
+        }
     }
 }
 

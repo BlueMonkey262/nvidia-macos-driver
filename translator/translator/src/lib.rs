@@ -16,6 +16,7 @@ pub(crate) mod float16;
 pub mod fxhash;
 pub mod ift_runtime;
 mod layout;
+mod live_code;
 pub mod linked_functions;
 pub mod mesh_lower;
 pub mod meta;

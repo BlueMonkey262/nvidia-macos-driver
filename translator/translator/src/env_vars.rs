@@ -149,6 +149,11 @@ pub const REGISTRY: &[EnvVar] = &[
                  (skip the b57 fold that branches it straight to the loop merge)",
     },
     EnvVar {
+        name: "METAL2VULKAN_NO_LIVE_CODE",
+        default: "off",
+        effect: "measurement override: keep the code that a shader's function constants switch off until after translation",
+    },
+    EnvVar {
         name: "METAL2VULKAN_NO_WIDEN_SHL",
         default: "off",
         effect: "measurement override: keep each zero-extended masked 16-bit shift as emitted \
@@ -318,6 +323,9 @@ pub fn converge_inloop() -> bool {
 }
 pub fn no_latch_trampoline_fold() -> bool {
     present("METAL2VULKAN_NO_LATCH_TRAMPOLINE_FOLD")
+}
+pub fn no_live_code() -> bool {
+    present("METAL2VULKAN_NO_LIVE_CODE")
 }
 pub fn no_widen_shl() -> bool {
     present("METAL2VULKAN_NO_WIDEN_SHL")

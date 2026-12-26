@@ -635,6 +635,42 @@ impl Emitter {
         Ok(true)
     }
 
+    /// `v[i].x = f`: a scalar stored through a pointer to the vector it is the first lane of.
+    fn emit_first_lane_store(
+        &mut self,
+        object: &TypedValue,
+        ptr: &TypedValue,
+        object_ty: &LlType,
+        pointee: &LlType,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let (LlType::Vector(lane, _), LlType::Ptr(addrspace)) = (pointee, self.resolve_type(&ptr.ty)?) else {
+            return Ok(false);
+        };
+        if self.resolve_type(lane)? != *object_ty {
+            return Ok(false);
+        }
+        let storage = self.pointer_storage_for(&ptr.value, addrspace)?;
+        let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
+        let ptr_id = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
+        let lane_ptr_ty = self.ptr_type_id(storage, object_ty)?;
+        let lane_ptr = self.fresh();
+        let first = self.const_uint(0)?;
+        instructions.push(Self::inst(
+            Op::InBoundsAccessChain,
+            Some(lane_ptr_ty),
+            Some(lane_ptr),
+            vec![Operand::IdRef(ptr_id), Operand::IdRef(first)],
+        ));
+        instructions.push(Self::inst(
+            Op::Store,
+            None,
+            None,
+            vec![Operand::IdRef(lane_ptr), Operand::IdRef(object_id)],
+        ));
+        Ok(true)
+    }
+
     pub(in crate::native::emitter) fn emit_mismatched_store(
         &mut self,
         object: &TypedValue,
@@ -677,6 +713,7 @@ impl Emitter {
                     pointee,
                     instructions,
                 )?
+                || self.emit_first_lane_store(object, ptr, object_ty, pointee, instructions)?
                 || self.emit_vector_as_scalar_array_store(object, ptr, pointee, instructions)?
                 || self.emit_vector_to_scalar_stores(object, ptr, pointee, instructions)?
                 || self.emit_workgroup_vector_chunk_stores(

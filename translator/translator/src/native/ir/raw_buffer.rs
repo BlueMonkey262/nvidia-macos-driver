@@ -670,23 +670,33 @@ impl LlModule {
                 .iter()
                 .map(|(param, _)| param.as_str())
                 .collect::<HashSet<_>>();
+            // A threadgroup argument is often cast on its way into the helper that knows what it holds.
+            let mut casts: HashMap<&str, &str> = HashMap::default();
             for inst in f.carrier_insts() {
+                if let Some((result, base)) = inst.identity_ptr_bitcast() {
+                    casts.insert(result, casts.get(base).copied().unwrap_or(base));
+                    continue;
+                }
                 let Some(call) = inst.alias_call() else {
                     continue;
                 };
                 let Some(callee) = funcs.get(&call.callee) else {
                     continue;
                 };
-                for (arg, (callee_param, _)) in call.args.iter().zip(&callee.params) {
+                for (arg, (callee_param, callee_ty)) in call.args.iter().zip(&callee.params) {
                     let LlValue::Local(caller_param) = &arg.value else {
                         continue;
                     };
-                    if !caller_params.contains(caller_param.as_str()) {
+                    let mut caller_param = caller_param.as_str();
+                    if matches!(callee_ty, LlType::Ptr(3)) {
+                        caller_param = casts.get(caller_param).copied().unwrap_or(caller_param);
+                    }
+                    if !caller_params.contains(caller_param) {
                         continue;
                     }
                     let edge = ParamCallEdge {
                         caller_func: f.name.clone(),
-                        caller_param: caller_param.clone(),
+                        caller_param: caller_param.to_string(),
                         callee_func: callee.name.clone(),
                         callee_param: callee_param.clone(),
                     };

@@ -290,6 +290,21 @@ impl Emitter {
                     addrspace,
                 )
             };
+        // Threadgroup memory that holds floats and whole numbers of one size has one type (`one_pointee`): a step of either
+        // is a step of that type, and the load or store behind it reinterprets the bits.
+        let source_ty = match base_pointee.as_ref().map(|ty| self.resolve_type(ty)).transpose()? {
+            Some(held @ LlType::Int(bits))
+                if base_storage == StorageClass::Workgroup
+                    && indices.len() == 1
+                    && matches!(
+                        (self.resolve_type(&source_ty)?, bits),
+                        (LlType::Float, 32) | (LlType::Half, 16)
+                    ) =>
+            {
+                held
+            }
+            _ => source_ty,
+        };
         if base_is_param && indices.len() == 1 && const_index(indices.first()) == Some(0) {
             if let Some(base_pointee) = base_pointee.as_ref() {
                 if self.entry_gep_preserves_base_pointee(base_pointee, &source_ty)? {

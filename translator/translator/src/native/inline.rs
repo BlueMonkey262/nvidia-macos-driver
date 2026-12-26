@@ -1868,6 +1868,16 @@ out:
     }
 
     #[test]
+    fn a_chain_of_single_value_phis_folds_to_its_first_value() {
+        let mut f = FuncBlock {
+            header: "define void @f(i32 %0) {".into(),
+            body: ["  %1 = add i32 %0, 1", "  br label %a", "a:", "  %2 = phi i32 [ %1, %entry ]", "  br label %b", "b:",
+                "  %3 = phi i32 [ %2, %a ]", "  br label %c", "c:", "  %4 = phi i32 [ %3, %b ]", "  %5 = add i32 %4, %3", "  ret void"].map(String::from).to_vec(),
+        };
+        assert!(fold_single_value_phis_in(&mut f));
+        assert!(f.body.iter().any(|l| l == "  %5 = add i32 %1, %1"), "{:?}", f.body);
+    }
+    #[test]
     fn a_phi_of_one_value_from_every_edge_becomes_that_value_and_a_real_merge_stays() {
         let mut f = FuncBlock {
             header: "define void @k(ptr addrspace(2) %buf, i32 %n) {".to_string(),
@@ -2329,6 +2339,15 @@ fn fold_single_value_phis_in(f: &mut FuncBlock) -> bool {
         }
         if map.is_empty() {
             break;
+        }
+        // one that names another of them stands for what that one stands for; a ring of them stands for nothing
+        let step = map.clone();
+        for value in map.values_mut() {
+            let mut left = step.len();
+            while let Some(next) = step.get(value.as_str()).filter(|_| left > 0) {
+                *value = next.clone();
+                left -= 1;
+            }
         }
         let empty = HashMap::default();
         let body = std::mem::take(&mut f.body);
