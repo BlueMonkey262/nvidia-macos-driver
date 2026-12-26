@@ -219,11 +219,13 @@ impl LlModule {
                 let mut seen = seen.into_iter().collect::<Vec<_>>();
                 seen.sort_by_key(|ty| format!("{ty:?}"));
                 seen.dedup();
-                let [pointee] = seen.as_slice() else {
+                let key = (f.name.clone(), param);
+                let Some(pointee) = &self.one_pointee(&key, &seen) else {
                     continue;
                 };
-                let key = (f.name.clone(), param);
-                if self.gep_source_should_override(&key, pointee) {
+                if self.gep_source_should_override(&key, pointee)
+                    || self.is_threadgroup_bytes_used_as(&key, pointee)
+                {
                     self.metadata_pointee_params.remove(&key);
                     self.ptr_pointees.insert(key, pointee.clone());
                 } else {
@@ -252,13 +254,14 @@ impl LlModule {
             }
             for (key, pointees) in candidates {
                 let pointees = pointees.into_iter().collect::<Vec<_>>();
-                let [pointee] = pointees.as_slice() else {
+                let Some(pointee) = &self.one_pointee(&key, &pointees) else {
                     continue;
                 };
                 match self.ptr_pointees.get(&key).cloned() {
                     Some(existing)
                         if self.metadata_pointee_params.contains(&key)
-                            && self.metadata_pointee_can_yield_to_call(&existing, pointee) =>
+                            && (self.metadata_pointee_can_yield_to_call(&existing, pointee)
+                                || self.is_threadgroup_bytes_used_as(&key, pointee)) =>
                     {
                         self.ptr_pointees.insert(key.clone(), pointee.clone());
                         self.metadata_pointee_params.remove(&key);
@@ -272,6 +275,37 @@ impl LlModule {
                 }
             }
         }
+    }
+
+    /// The type a parameter's uses agree on. Threadgroup memory often holds floats in one part and whole numbers in the
+    /// other: when all are scalars of one size it holds whole numbers of that size, which a float's bits fit in.
+    fn one_pointee(&self, key: &(String, String), seen: &[LlType]) -> Option<LlType> {
+        if let [pointee] = seen {
+            return Some(pointee.clone());
+        }
+        let size = |ty: &LlType| match self.resolve_known_type(ty) {
+            LlType::Int(bits @ (16 | 32)) => Some(bits),
+            LlType::Half => Some(16),
+            LlType::Float => Some(32),
+            _ => None,
+        };
+        let bits = size(seen.first()?)?;
+        (self.functions.iter().any(|f| {
+            f.name == key.0 && f.params.contains(&(key.1.clone(), LlType::Ptr(3)))
+        }) && seen.iter().all(|ty| size(ty) == Some(bits)))
+        .then_some(LlType::Int(bits))
+    }
+
+    /// `threadgroup uchar *` says only that it is memory. When everything that steps through it steps by one wider type,
+    /// it holds that type: steps of floats over an array of bytes would lay neighbours one byte apart over each other.
+    fn is_threadgroup_bytes_used_as(&self, key: &(String, String), used: &LlType) -> bool {
+        self.metadata_pointee_params.contains(key)
+            && self.ptr_pointees.get(key) == Some(&LlType::Int(8))
+            && !self.type_contains_pointer(used)
+            && self.type_storage_size_align(used).is_some_and(|(size, _)| size > 1)
+            && self.functions.iter().any(|f| {
+                f.name == key.0 && f.params.contains(&(key.1.clone(), LlType::Ptr(3)))
+            })
     }
 
     pub(in crate::native) fn gep_source_should_override(
@@ -500,6 +534,45 @@ entry:
                 .get(&("k".to_string(), "%second".to_string())),
             None
         );
+    }
+
+    /// `threadgroup void *` cast and handed to a helper over floats: steps of floats need an array of floats.
+    #[test]
+    fn threadgroup_memory_has_the_type_its_helper_steps_by() {
+        let ll = r#"
+define void @k(ptr addrspace(3) %0, i64 %1) {
+  %3 = bitcast ptr addrspace(3) %0 to ptr addrspace(3)
+  call void @f(ptr addrspace(3) %3, i64 %1)
+  ret void
+}
+define internal void @f(ptr addrspace(3) %0, i64 %1) {
+  %3 = getelementptr inbounds float, ptr addrspace(3) %0, i64 %1
+  store float 1.0, ptr addrspace(3) %3, align 4
+  ret void
+}
+"#;
+        let mut module = LlModule::parse(ll).expect("parse");
+        module.infer_pointer_pointees();
+        let key = ("k".to_string(), "%0".to_string());
+        assert_eq!(module.ptr_pointees.get(&key), Some(&LlType::Float));
+    }
+
+    /// Floats in the first half and their positions in the second, as Apple's arg max keeps them.
+    #[test]
+    fn threadgroup_memory_of_floats_and_whole_numbers_holds_whole_numbers() {
+        let ll = r#"
+define void @k(ptr addrspace(3) %0, i64 %1) {
+  %3 = getelementptr inbounds float, ptr addrspace(3) %0, i64 %1
+  store float 1.0, ptr addrspace(3) %0, align 4
+  store i32 7, ptr addrspace(3) %3, align 4
+  ret void
+}
+"#;
+        let mut module = LlModule::parse(ll).expect("parse");
+        module.infer_pointer_pointees();
+        let key = ("k".to_string(), "%0".to_string());
+        assert_eq!(module.one_pointee(&key, &[LlType::Float, LlType::Int(32)]), Some(LlType::Int(32)));
+        assert_eq!(module.one_pointee(&key, &[LlType::Float, LlType::Half]), None);
     }
 
     #[test]

@@ -1012,8 +1012,12 @@ pub(super) fn build_stage_input(
         } else if is_threadgroup_buffer {
             let pointee = ptr_pointee(&defs, *pty)
                 .ok_or_else(|| format!("threadgroup param {pid} type {pty} is not a pointer"))?;
+            // `threadgroup uchar *` and `void *` say only that it is memory. The body's steps count what it is used as
+            // (floats, say), so an array of bytes under them would lay neighbours one byte apart over each other.
+            let used_wider = layout_ty_size_align(ctx, pointee, &defs).0 > 1;
             let layout_ty = kern
                 .and_then(|m| m.layout_of(idx))
+                .filter(|layout| !(used_wider && matches!(layout, AirType::Scalar(AirScalar::UChar) | AirType::Opaque { size: 1 })))
                 .map(|layout| build_workgroup_air_type(ctx, layout));
             let metal_index = kern.and_then(|m| match m.role_of(idx) {
                 Some(KernRole::Buffer(index)) => Some(*index),
