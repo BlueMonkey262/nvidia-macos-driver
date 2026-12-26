@@ -428,6 +428,7 @@ static uint32_t g_max_divisor;
 static PFN_vkCmdSetProvokingVertexModeEXT pvkCmdSetProvokingVertexModeEXT;
 static int g_tess;
 static int g_indep;
+static int g_multi_viewport;
 static int g_a2one;
 static int g_depth_bounds;   /* the depthBounds feature: Metal's setDepthTestMinBound:maxBound: */
 static int g_dual;
@@ -1474,6 +1475,7 @@ static int nvmtl_vk_initialize(void)
           (double)g_lim.maxSamplerAnisotropy, g_sampler_mirror_clamp);
     enabled.tessellationShader = supported.tessellationShader; g_tess = supported.tessellationShader == VK_TRUE;
     enabled.vertexPipelineStoresAndAtomics = supported.vertexPipelineStoresAndAtomics;
+    enabled.multiViewport = supported.multiViewport; g_multi_viewport = supported.multiViewport == VK_TRUE;
     enabled.independentBlend = supported.independentBlend; g_indep = supported.independentBlend == VK_TRUE;
     enabled.alphaToOne = supported.alphaToOne; g_a2one = supported.alphaToOne == VK_TRUE;
     enabled.depthBounds = supported.depthBounds; g_depth_bounds = supported.depthBounds == VK_TRUE;
@@ -3057,6 +3059,19 @@ _Static_assert(NVMTL_STEX_BINDING_NUMBER == 480 && NVMTL_NSTEX == 128, "nvmtl_sp
 
 #define NVMTL_MAX_SETS 4096
 int nvmtl_vk_dual_src(void) { return g_dual; }
+// OpDecorate x BuiltIn ViewportIndex: the pipeline then needs all of Metal's viewports, not one.
+static int nvmtl_spirv_writes_viewport_index(const void *p, size_t n)
+{
+    const uint32_t *w = (const uint32_t *)p; const size_t nw = n / 4;
+    if (!p || nw < 5 || w[0] != 0x07230203u) return 0;
+    for (size_t i = 5; i < nw; ) {
+        const uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw || op == 54) return 0;   // the decorations come before the first function
+        if (op == 71 && wc == 4 && w[i + 2] == 11 && w[i + 3] == 10) return 1;
+        i += wc;
+    }
+    return 0;
+}
 int nvmtl_spirv_has_index1(const void *p, size_t n)
 {
     const uint32_t *w = (const uint32_t *)p; size_t nw = n / 4;
@@ -5026,7 +5041,7 @@ int nvmtl_vk_fetch_copy(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask)
             c->fcopyview[i] = e->img.view;
             continue;
         }
-        VkImageSubresourceRange sr = { VK_IMAGE_ASPECT_COLOR_BIT, ps->col_level[i], 1, ps->col_layer[i], 1 };
+        VkImageSubresourceRange sr = { VK_IMAGE_ASPECT_COLOR_BIT, ps->col_level[i], 1, src->mtl_type == 7 ? 0 : ps->col_layer[i], 1 };
         VkImageMemoryBarrier pre[2] = {
             { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)src->img, sr },
@@ -5034,7 +5049,7 @@ int nvmtl_vk_fetch_copy(nvk_cmdbuf *c, const nvk_pass *ps, uint32_t mask)
               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)e->img.img, dr } };
         pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, pre);
-        VkImageCopy rg = { { VK_IMAGE_ASPECT_COLOR_BIT, ps->col_level[i], ps->col_layer[i], 1 }, { 0, 0, 0 },
+        VkImageCopy rg = { { VK_IMAGE_ASPECT_COLOR_BIT, ps->col_level[i], src->mtl_type == 7 ? 0 : ps->col_layer[i], 1 }, { 0, 0, src->mtl_type == 7 ? (int32_t)ps->col_layer[i] : 0 },
                            { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { ps->colw[i], ps->colh[i], 1 } };
         pvkCmdCopyImage(c->cb, (VkImage)src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (VkImage)e->img.img,
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
@@ -6175,6 +6190,7 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
         td ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE };
     VkPipelineTessellationStateCreateInfo tss = { VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, NULL, 0, 1 };
     VkPipelineViewportStateCreateInfo vps = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL };
+    if (g_multi_viewport && nvmtl_spirv_writes_viewport_index(vs, vn)) vps.viewportCount = vps.scissorCount = NVMTL_MAX_VIEWPORTS;
     // At most 25 states with stencil, depth bounds, dynamic vertex stride, line width, sample locations and dynamic-state3.
     VkDynamicState dyn[26] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
         VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS,
@@ -7866,13 +7882,19 @@ int nvmtl_vk_cmd_retire_view(nvk_cmdbuf *c, void *view)
     pvkDestroyImageView(g_dev, (VkImageView)view, NULL);
     return -1;
 }
+// Slices an attachment can name at one level: array slices or cube faces, or the planes a 3D texture has left there.
+static uint32_t nvmtl_level_slices(const nvk_image *img, uint32_t level)
+{
+    const uint32_t n = img->layers ? img->layers : 1;
+    return img->mtl_type != 7 ? n : level < 32 && n >> level ? n >> level : 1;
+}
 int nvmtl_vk_cmd_attachment_view(nvk_cmdbuf *c, nvk_image *img, int depth, uint32_t level, uint32_t slice, void **out, uint32_t *w, uint32_t *h)
 {
-    const uint32_t mips = img->mips ? img->mips : 1, layers = img->layers ? img->layers : 1;
+    const uint32_t mips = img->mips ? img->mips : 1, layers = nvmtl_level_slices(img, level);
     *out = NULL;
     if (level >= mips || slice >= layers) { nvlog("encoder: apps2 attachment level %u slice %u is outside the image (%u level(s), %u slice(s)) — pass REFUSED", level, slice, mips, layers); return -1; }
     *w = img->w >> level ? img->w >> level : 1u; *h = img->h >> level ? img->h >> level : 1u;
-    if ((mips <= 1 && layers <= 1) || ((depth || img->mtl_type == 7) && !level && !slice)) {
+    if ((mips <= 1 && layers <= 1 && img->mtl_type != 7) || ((depth || (img->mtl_type == 7 && !(img->vkflags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT))) && !level && !slice)) {
         if (!img->view) { nvlog("encoder: apps2 attachment image has no view — pass REFUSED"); return -1; }
         if (mips > 1 || layers > 1 || img->mtl_type == 7) { static int said; if (said++ < 4) nvlog("encoder: apps2 a %s attachment at level 0 slice 0 of a %u-level %u-slice image uses the image's own view (as before)", depth ? "depth/stencil" : "3D", mips, layers); }
         *out = img->view; return 0;
@@ -7880,9 +7902,6 @@ int nvmtl_vk_cmd_attachment_view(nvk_cmdbuf *c, nvk_image *img, int depth, uint3
     if (depth) { nvlog("encoder: apps2 a depth/stencil attachment at level %u slice %u is not carried — pass REFUSED", level, slice); return -1; }
     if (img->mtl_type == 7 && !(img->vkflags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT)) {
         nvlog("encoder: apps2 a 3D attachment at level %u slice %u needs 2D_ARRAY_COMPATIBLE, which this image did not get — pass REFUSED", level, slice);
-        return -1; }
-    if (img->mtl_type == 7 && mips > 1) {
-        nvlog("encoder: apps2 a 3D attachment at level %u slice %u of a %u-level volume is not carried (a mip's depth is not `layers`) — pass REFUSED", level, slice, mips);
         return -1; }
     uint32_t vt = img->mtl_type <= 1 ? 0u : img->mtl_type == 4 ? 4u : 2u;
     void *v = NULL;
@@ -7894,10 +7913,10 @@ int nvmtl_vk_cmd_attachment_view_fmt(nvk_cmdbuf *c, nvk_image *img, int depth, u
                                      void **out, uint32_t *w, uint32_t *h)
 {
     if (depth || !vkfmt || vkfmt == img->fmt) return nvmtl_vk_cmd_attachment_view(c, img, depth, level, slice, out, w, h);
-    const uint32_t mips = img->mips ? img->mips : 1, layers = img->layers ? img->layers : 1;
+    const uint32_t mips = img->mips ? img->mips : 1, layers = nvmtl_level_slices(img, level);
     *out = NULL;
     if (level >= mips || slice >= layers) { nvlog("encoder: gl3 format-view attachment level %u slice %u is outside the image (%u level(s), %u slice(s)) — pass REFUSED", level, slice, mips, layers); return -1; }
-    if (img->mtl_type == 7) { nvlog("encoder: gl3 a format view of a 3D attachment is not carried — pass REFUSED"); return -1; }
+    if (img->mtl_type == 7 && !(img->vkflags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT)) { nvlog("encoder: gl3 a format view of a 3D attachment is not carried — pass REFUSED"); return -1; }
     *w = img->w >> level ? img->w >> level : 1u; *h = img->h >> level ? img->h >> level : 1u;
     uint32_t vt = img->mtl_type <= 1 ? 0u : img->mtl_type == 4 ? 4u : 2u;
     void *v = NULL;
@@ -7923,16 +7942,16 @@ int nvmtl_vk_cmd_attachment_view_n(nvk_cmdbuf *c, nvk_image *img, int depth, uin
     if (nlayers <= 1 && !(depth && (level || slice || img->layers > 1 || img->mips > 1)))
         return nvmtl_vk_cmd_attachment_view_fmt(c, img, depth, level, slice, vkfmt, a8, out, w, h);
     if (!nlayers) nlayers = 1;
-    const uint32_t mips = img->mips ? img->mips : 1, layers = img->layers ? img->layers : 1;
+    const uint32_t mips = img->mips ? img->mips : 1, layers = nvmtl_level_slices(img, level);
     *out = NULL;
     if (level >= mips || slice + nlayers > layers) {
         nvlog("encoder: par1 attachment level %u slices [%u,%u) is outside the image (%u level(s), %u slice(s)) — pass REFUSED", level, slice, slice + nlayers, mips, layers);
         return -1; }
     // A layered colour attachment over a 3D texture's depth planes (Metal renderTargetArrayLength > 1 on a 3D texture; Blender
-    // Eevee's volume passes) is a 2D-array view of the 3D image's level 0, which Vulkan allows for an image created
-    // 2D_ARRAY_COMPATIBLE (all our 3D colour images, nvmtl_vk_image_create). Other levels have fewer planes than `layers`.
-    const int vol_layers = img->mtl_type == 7 && !depth && !level && (img->vkflags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT);
-    if (img->mtl_type == 7 && !vol_layers) { nvlog("encoder: par1 a %s 3D attachment is not carried — pass REFUSED", depth ? "depth" : level ? "non-zero-level layered" : "layered (not 2D_ARRAY_COMPATIBLE)"); return -1; }
+    // Eevee's volume passes) is a 2D-array view of one level of the 3D image, which Vulkan allows for an image created
+    // 2D_ARRAY_COMPATIBLE (all our 3D colour images, nvmtl_vk_image_create).
+    const int vol_layers = img->mtl_type == 7 && !depth && (img->vkflags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT);
+    if (img->mtl_type == 7 && !vol_layers) { nvlog("encoder: par1 a %s 3D attachment is not carried — pass REFUSED", depth ? "depth" : "layered (not 2D_ARRAY_COMPATIBLE)"); return -1; }
     *w = img->w >> level ? img->w >> level : 1u; *h = img->h >> level ? img->h >> level : 1u;
     void *v = NULL;
     if (depth) {
@@ -8164,13 +8183,15 @@ int nvmtl_vk_cmd_empty_pass(nvk_cmdbuf *c, const nvk_pass *ps)
 int nvmtl_vk_cmd_begin_render(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4])
 { return nvmtl_vk_cmd_begin_render_ex(c, img, p, clear, 0); }
 void nvmtl_vk_cmd_set_viewport(nvk_cmdbuf *c, float x, float y, float w, float h, float zn, float zf)
+{ nvmtl_vk_cmd_set_viewport_at(c, 0, x, y, w, h, zn, zf); }
+void nvmtl_vk_cmd_set_viewport_at(nvk_cmdbuf *c, uint32_t at, float x, float y, float w, float h, float zn, float zf)
 {
     /* Vulkan requires minDepth/maxDepth in [0,1] and NVK asserts it (nvk_emit_viewport "0.0 <= zmin && zmin <= 1.0");
        Apple GPUs take any value. 1.10 crash reports (10-11, RTX 4060): mediaanalysisd's Live Text draw aborted there on
        every run. The !(>=) form also sends NaN to Metal's defaults, 0 and 1. */
     if (!(zn >= 0.0f)) zn = 0.0f; else if (zn > 1.0f) zn = 1.0f;
     if (!(zf >= 0.0f)) zf = isnan(zf) ? 1.0f : 0.0f; else if (zf > 1.0f) zf = 1.0f;
-    VkViewport vp = { x, y + h, w, -h, zn, zf }; pvkCmdSetViewport(c->cb, 0, 1, &vp);
+    VkViewport vp = { x, y + h, w, -h, zn, zf }; pvkCmdSetViewport(c->cb, at, 1, &vp);
 }
 static void nvmtl_vk_zero_dummies(void)
 {
@@ -8311,7 +8332,9 @@ void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t i
     NVMTL_SEMU_DRAW(c, pvkCmdDraw(c->cb, count, n, first, baseInstance));
 }
 void nvmtl_vk_cmd_set_scissor(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, uint32_t h)
-{ VkRect2D r = { { x, y }, { w, h } }; pvkCmdSetScissor(c->cb, 0, 1, &r); }
+{ nvmtl_vk_cmd_set_scissor_at(c, 0, x, y, w, h); }
+void nvmtl_vk_cmd_set_scissor_at(nvk_cmdbuf *c, uint32_t at, int32_t x, int32_t y, uint32_t w, uint32_t h)
+{ VkRect2D r = { { x, y }, { w, h } }; pvkCmdSetScissor(c->cb, at, 1, &r); }
 void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {
     p = nvmtl_uniform_cbuf_pick(c, p);
     if (p->pipe && c->graphics_pipeline == p->pipe) return;
@@ -11202,10 +11225,26 @@ uint64_t nvmtl_vk_buffer_address(nvk_buffer *b)
 int nvmtl_vk_cmd_fill_buffer(nvk_cmdbuf *c, nvk_buffer *b, size_t offset, size_t size, uint8_t value)
 {
     if (!size) return 0;
-    if ((offset | size) & 3 || offset > b->size || size > b->size - offset) return -1;
+    if (offset > b->size || size > b->size - offset) return -1;
+    // Vulkan fills whole words. The odd bytes at either end are copied from a small table that holds every value.
+    size_t head = (4 - (offset & 3)) & 3; if (head > size) head = size;
+    const size_t body = (size - head) & ~(size_t)3, tail = size - head - body;
+    static nvk_buffer bytes; static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    if (head || tail) {
+        pthread_mutex_lock(&lock);
+        if (!bytes.map && nvmtl_vk_buffer_create(1024, 1, &bytes) == 0 && bytes.map)
+            for (uint32_t i = 0; i < 1024; i++) ((uint8_t *)bytes.map)[i] = (uint8_t)(i / 4);
+        const int ok = bytes.map != NULL;
+        pthread_mutex_unlock(&lock);
+        if (!ok) return -1;
+    }
     nvmtl_vk_cmd_barrier(c);
     uint32_t word = value; word |= word << 8; word |= word << 16;
-    pvkCmdFillBuffer(c->cb, (VkBuffer)b->buf, offset, size, word);
+    if (body) pvkCmdFillBuffer(c->cb, (VkBuffer)b->buf, offset + head, body, word);
+    VkBufferCopy odd[2]; uint32_t nodd = 0;
+    if (head) odd[nodd++] = (VkBufferCopy){ (VkDeviceSize)value * 4, offset, head };
+    if (tail) odd[nodd++] = (VkBufferCopy){ (VkDeviceSize)value * 4, offset + head + body, tail };
+    if (nodd) pvkCmdCopyBuffer(c->cb, (VkBuffer)bytes.buf, (VkBuffer)b->buf, nodd, odd);
     nvmtl_vk_cmd_barrier(c);
     return 0;
 }
