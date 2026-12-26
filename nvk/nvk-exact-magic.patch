@@ -1,0 +1,36 @@
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -171,6 +171,18 @@
+    return enabled;
+ }
+ 
++/* bits - 2^23 is exact, but only as it stands: moved into the next constant, (bits - 2^23) - 0.25 becomes bits - 2^23,
++ * because at that size a float has no quarters.  So no later pass may rearrange it. */
++static nir_def *
++nak_cg_magic_sub(nir_builder *b, nir_def *bits, double sub)
++{
++   const unsigned old = b->fp_math_ctrl;
++   b->fp_math_ctrl = old | nir_fp_exact;
++   nir_def *f = nir_fadd_imm(b, bits, sub);
++   b->fp_math_ctrl = old;
++   return f;
++}
++
+ /* NVMTL speed267 (patch_u2fmagic.py): u2f32 of an 8- or 16-bit value as fadd(as_float(0x4B000000 | x), -2^23).
+  * 0x4B000000 is 2^23, whose mantissa holds any integer below 2^23 exactly, so the subtraction is exact; it replaces an
+  * I2F (a fraction of FFMA rate) with two full-rate ALU ops. Image kernels convert every byte of every pixel this way.
+@@ -197,12 +209,12 @@
+       for (unsigned i = 0; i < alu->def.num_components; i++) {
+          nir_def *bits = nir_prmt_nv(b, nir_imm_int(b, 0x7650 | alu->src[0].swizzle[i]), word,
+                                      nir_imm_int(b, 0x4B000000));
+-         comps[i] = nir_fadd_imm(b, bits, -8388608.0);
++         comps[i] = nak_cg_magic_sub(b, bits, -8388608.0);
+       }
+       f = nir_vec(b, comps, alu->def.num_components);
+    } else {
+       nir_def *x = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 0));
+-      f = nir_fadd_imm(b, nir_ior_imm(b, x, 0x4B000000), -8388608.0);
++      f = nak_cg_magic_sub(b, nir_ior_imm(b, x, 0x4B000000), -8388608.0);
+    }
+    nir_def_replace(&alu->def, f);
+    return true;
