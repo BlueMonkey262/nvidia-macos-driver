@@ -2824,7 +2824,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     struct nvmtl_caps c = { nvmtl_vk_barycentrics_available(), nvmtl_vk_rt_available() };
     return nvmtl_claim_barycentrics(&c) ? YES : NO;
 }
-- (BOOL)areBarycentricCoordsSupported { return YES; }
+- (BOOL)areBarycentricCoordsSupported { return [self supportsShaderBarycentricCoordinates]; }
 - (BOOL)supportsPrimitiveMotionBlur { return NO; }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"

@@ -878,7 +878,7 @@ static int nvmtl_spirv_ok(const void *p, size_t n, const char *what)
                 uint32_t cap = w[i + 1];
                 int supported = cap == 9 ? g_float16 : cap == 4433 ? g_storage16 : cap == 4434 ? g_uniform_storage16 :
                                 cap == 5345 ? g_vulkan_memory_model : cap == 5346 ? g_vulkan_memory_device_scope :
-                                cap == 6022 ? g_coop_matrix : 1;
+                                cap == 6022 ? g_coop_matrix : cap == 5284 ? g_bary : 1;
                 if (!supported) { nvlog("vk: %s requires unavailable enabled capability %u", what, cap); return 0; }
             }
             i += count;
