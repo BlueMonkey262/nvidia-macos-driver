@@ -1693,9 +1693,22 @@ IOReturn NVRMLegacyClient::clientClose(void)
         for (NvU32 &h : fClients) {
             if (!h) continue;
             // A decoder channel still here belongs to a program that was killed or crashed, perhaps in the middle of a picture.
-            // Freed like that, H.264 left the engine and then the encoder unusable until a restart.
+            // Freed like that, H.264 left the engine and then the encoder unusable until a restart. The picture is given the
+            // time to finish (2 s beside a program that keeps the bus busy) and the engine reset only when it does not: a reset
+            // cuts short what others decode, and on a busy bus the RM may never come back from it.
             NvU32 ch;
+            uint32_t at = 0;
+            const NvrmlObj *dev = fObjs.next(at, h, NV01_DEVICE_0, 0xffff);
+            const NvU32 hDev = dev ? dev->h : 0;
             for (NvU32 n = 0; (ch = fObjs.above(h, 0xb0, n)); n++) {
+                NvU32 was = ~0u;
+                bool busy = false;
+                int naps = 0;
+                while (hDev && (busy = fOwner->channelBusy(h, hDev, ch, &was)) && naps < 300) { naps++; IOSleep(10); }
+                if (!busy && was != ~0u) {
+                    LOG("pid %d went away with a decoder: idle after %d ms", fPid, naps * 10);
+                    continue;
+                }
                 struct { NvU32 engine, subdevice; } r = { fOwner->decoder(), 0 };
                 OSIncrementAtomic(&fOwner->fDecoderResets[0]);
                 const NV_STATUS st = r.engine ? NvRmControl(h, ch, NV906F_CTRL_CMD_RESET_CHANNEL, &r, sizeof r) : NV_ERR_NOT_SUPPORTED;
