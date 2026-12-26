@@ -1505,6 +1505,11 @@ unsigned long long nvmtl_tex_objs_live(void) {
     return made > gone ? made - gone : 0;
 }
 unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
+// A 1D texture has one row, and Metal lets the app give 0 for its length.
+static NSUInteger nvmtl_1d_row(NVMTLTexture *t, MTLRegion region, NSUInteger row) {
+    nvk_image *im = row ? NULL : [t nvi];
+    return im && im->mtl_type <= 1 ? region.size.width * im->bpp : row;
+}
 @implementation NVMTLTexture
 // sparse textures (NVMTL_SPARSE_TEXTURES=1): where the mip tail starts, how big it is, and whether unmapped tiles read as zero
 - (NSUInteger)firstMipmapInTail { const nvmtl_vk_sparse_info *si = _i.sparse; return si ? si->first_tail : 0; }
@@ -2014,6 +2019,7 @@ int nvmtl_y422_blit_refused(id tex, const char *what) {
         memcpy((uint8_t *)bytes + y * row, (const uint8_t *)_y422Raw.bytes + (size_t)(r.origin.y + y) * rb + (size_t)r.origin.x * 2u, span);
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level {
+    row = nvmtl_1d_row(self, region, row);
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("getBytes: the region does not fit the copy path — REFUSED"); return; }
     if (_y422) { if ([self nvmtlY422Region:region level:level slice:0 what:"getBytes"]) [self nvmtlY422Get:region into:bytes bytesPerRow:row]; return; }
     if (level >= [self mipmapLevelCount]) { nvlog("getBytes: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
@@ -2025,6 +2031,7 @@ int nvmtl_y422_blit_refused(id tex, const char *what) {
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)img
       fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
+    row = nvmtl_1d_row(self, region, row);
     if (!nvmtl_region_fits(region, level, slice)) { nvlog("getBytes:slice: the region does not fit the copy path — REFUSED"); return; }
     if (_y422) { if ([self nvmtlY422Region:region level:level slice:slice what:"getBytes"]) [self nvmtlY422Get:region into:bytes bytesPerRow:row]; return; }
     if (_tbView) {
@@ -2075,6 +2082,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
     free(cur); free(nxt);
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
+    row = nvmtl_1d_row(self, region, row);
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("replaceRegion: the region does not fit the copy path — REFUSED"); return; }
     if (_y422) { if ([self nvmtlY422Region:region level:level slice:0 what:"replaceRegion"]) [self nvmtlY422Replace:region withBytes:bytes bytesPerRow:row]; return; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
@@ -2094,6 +2102,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
             withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)img {
+    row = nvmtl_1d_row(self, region, row);
     if (!nvmtl_region_fits(region, level, slice)) { nvlog("replaceRegion:slice: the region does not fit the copy path — REFUSED"); return; }
     if (_y422) { if ([self nvmtlY422Region:region level:level slice:slice what:"replaceRegion"]) [self nvmtlY422Replace:region withBytes:bytes bytesPerRow:row]; return; }
     if (_tbView) {
@@ -4593,6 +4602,7 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
         nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
         if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
         if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
+        [self nvmtlMoreViewports];
         [self nvmtlApplyDepthStencil];
     } else if (!nvmtl_vk_pipeline_compatible(&_passSig, &p->_p)) {
         static int said; if (said++ < 8) nvlog("G12 setRenderPipelineState: pipeline (fmt %u depth %d) does NOT match the pass in progress "
@@ -4927,13 +4937,36 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvlog("encoder: clear-only pass (%.2f %.2f %.2f %.2f)", _clear[0], _clear[1], _clear[2], _clear[3]);
 }
 - (void)setViewport:(MTLViewport)v {
+    _moreVP = nil;
     nvtrace("VP %.4g %.4g %.4g %.4g z %.3g %.3g", v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
     _vp[0] = (float)v.originX; _vp[1] = (float)v.originY; _vp[2] = (float)v.width; _vp[3] = (float)v.height; _vp[4] = (float)v.znear; _vp[5] = (float)v.zfar; _hasVP = YES;
     if (_begun) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
 }
-- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n { if (v && n) [self setViewport:v[0]]; }
-- (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n { if (r && n) [self setScissorRect:r[0]]; }
+- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n {
+    if (!v || !n) return;
+    [self setViewport:v[0]];
+    if (n > 1) _moreVP = [NSData dataWithBytes:v + 1 length:(MIN(n, NVMTL_MAX_VIEWPORTS) - 1) * sizeof *v];
+    if (_begun) [self nvmtlMoreViewports];
+}
+- (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n {
+    if (!r || !n) return;
+    [self setScissorRect:r[0]];
+    if (n > 1) _moreSC = [NSData dataWithBytes:r + 1 length:(MIN(n, NVMTL_MAX_VIEWPORTS) - 1) * sizeof *r];
+    if (_begun) [self nvmtlMoreViewports];
+}
+// Viewport 0 is set by its own calls. A viewport without a scissor of its own is not cut.
+- (void)nvmtlMoreViewports {
+    const MTLViewport *v = _moreVP.bytes; const NSUInteger nv = _moreVP.length / sizeof *v;
+    const MTLScissorRect *r = _moreSC.bytes; const NSUInteger nr = _moreSC.length / sizeof *r;
+    for (NSUInteger i = 0; i < nv; i++)
+        nvmtl_vk_cmd_set_viewport_at(&_cb->_c, (uint32_t)i + 1, (float)v[i].originX, (float)v[i].originY, (float)v[i].width, (float)v[i].height, (float)v[i].znear, (float)v[i].zfar);
+    for (NSUInteger i = 0; i < MAX(nv, nr); i++) {
+        if (i < nr) nvmtl_vk_cmd_set_scissor_at(&_cb->_c, (uint32_t)i + 1, (int32_t)r[i].x, (int32_t)r[i].y, (uint32_t)r[i].width, (uint32_t)r[i].height);
+        else nvmtl_vk_cmd_set_scissor_at(&_cb->_c, (uint32_t)i + 1, 0, 0, 16384, 16384);
+    }
+}
 - (void)setScissorRect:(MTLScissorRect)r {
+    _moreSC = nil;
     nvtrace("SC %lu %lu %lu %lu", (unsigned long)r.x, (unsigned long)r.y, (unsigned long)r.width, (unsigned long)r.height);
     _sc[0] = (uint32_t)r.x; _sc[1] = (uint32_t)r.y; _sc[2] = (uint32_t)r.width; _sc[3] = (uint32_t)r.height; _hasSC = YES;
     if (!_begun) return;
@@ -5493,6 +5526,7 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
     nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
     if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
     if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
+    [self nvmtlMoreViewports];
     [self nvmtlApplyDepthStencil];
     return YES;
 }
@@ -5555,6 +5589,7 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
     nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
     if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
     if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
+    [self nvmtlMoreViewports];
     [self nvmtlApplyDepthStencil];
     MTLPrimitiveType pt = mi->_lay[2] == 3 ? MTLPrimitiveTypeTriangle : mi->_lay[2] == 2 ? MTLPrimitiveTypeLine : MTLPrimitiveTypePoint;
     static int told; if (told++ < 4) nvlog("mesh: \"%s\" %llu threadgroup(s) x %ux%ux%u -> %llu B scratch, %llu vertices", mi->_name.UTF8String,
@@ -8458,6 +8493,18 @@ static int nvp_fast_off(void) {
     @synchronized (self) { nvp_cmd *c = [self nvpPush:NVP_SCISSOR]; if (!c) return;
         c->u0 = r.x; c->u1 = r.y; c->u2 = r.width; c->u3 = r.height; }
 }
+// The app's array need not live until the replay, so the recorded call points at a copy.
+- (void)nvpArray:(SEL)sel of:(const void *)p count:(NSUInteger)n size:(size_t)size {
+    if (!p || !n) return;
+    n = MIN(n, NVMTL_MAX_VIEWPORTS);
+    NSData *copy = [NSData dataWithBytes:p length:n * size]; const void *kept = copy.bytes;
+    @synchronized (self) { [self nvpKeep:copy]; }
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:[NVMTLRenderCommandEncoder instanceMethodSignatureForSelector:sel]];
+    inv.selector = sel; [inv setArgument:&kept atIndex:2]; [inv setArgument:&n atIndex:3];
+    [self forwardInvocation:inv];
+}
+- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n { [self nvpArray:@selector(setViewports:count:) of:v count:n size:sizeof *v]; }
+- (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n { [self nvpArray:@selector(setScissorRects:count:) of:r count:n size:sizeof *r]; }
 - (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)cl {
     @synchronized (self) { nvp_cmd *c = [self nvpPush:NVP_DEPTHBIAS]; if (!c) return; c->f0 = b; c->f1 = s; c->f2 = cl; }
 }
