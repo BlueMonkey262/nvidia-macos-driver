@@ -1704,7 +1704,12 @@ IOReturn NVRMLegacyClient::clientClose(void)
                 NvU32 was = ~0u;
                 bool busy = false;
                 int naps = 0;
-                while (hDev && (busy = fOwner->channelBusy(h, hDev, ch, &was)) && naps < 300) { naps++; IOSleep(10); }
+                while (hDev && (busy = fOwner->channelBusy(h, hDev, ch, &was)) && naps < 300) {
+                    naps++;
+                    IOLockUnlock(fOwner->fLock);       // nobody else waits for this picture; fClosed keeps this client ours
+                    IOSleep(10);
+                    IOLockLock(fOwner->fLock);
+                }
                 if (!busy && was != ~0u) {
                     LOG("pid %d went away with a decoder: idle after %d ms", fPid, naps * 10);
                     continue;
