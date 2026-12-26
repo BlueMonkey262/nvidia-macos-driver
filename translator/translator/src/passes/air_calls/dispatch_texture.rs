@@ -1618,7 +1618,7 @@ pub(in crate::passes) fn lower_raster_sample_count(
     Ok(vec![copy_or_bitcast_result(rty, res, uint, value)])
 }
 
-pub(in crate::passes) fn lower_calculate_lod_texture_2d(
+pub(in crate::passes) fn lower_calculate_lod_texture(
     ctx: &mut Ctx,
     name: &str,
     res: Option<Word>,
@@ -1650,10 +1650,8 @@ pub(in crate::passes) fn lower_calculate_lod_texture_2d(
     let mut out = Vec::new();
     img = load_image_if_pointer(ctx, img, &mut out);
     let (dim, arrayed, comp) = image_shape_or_recorded(ctx, img);
-    if dim != Dim::Dim2D || arrayed {
-        return Err(format!("{name} requires a non-array 2D texture"));
-    }
-    let (img_ty, _, _, _) = sampled_operand_image_info(ctx, img, dim, false, comp);
+    // the coordinate never carries a layer: the level does not depend on it
+    let (img_ty, _, _, _) = sampled_operand_image_info(ctx, img, dim, arrayed, comp);
     let si_ty = ctx.ty_sampled_image(img_ty);
     validate_runtime_sampler_specialization(ctx, args[1])?;
     if ctx
@@ -1665,20 +1663,7 @@ pub(in crate::passes) fn lower_calculate_lod_texture_2d(
             "{name} with a pixel-coordinate sampler is unsupported because Vulkan LOD queries require normalized sampling coordinates"
         ));
     }
-    let samp = if comp == crate::passes::ImageComp::Float {
-        valid_sampler_value(ctx, args[1], &mut out)?
-    } else {
-        let var = ctx.default_read_sampler()?;
-        let sty = ctx.ty_sampler();
-        let id = ctx.module.fresh_id();
-        out.push(Instruction::new(
-            Op::Load,
-            Some(sty),
-            Some(id),
-            vec![Operand::IdRef(var)],
-        ));
-        id
-    };
+    let samp = valid_sampler_value(ctx, args[1], &mut out)?;
     let si = ctx.module.fresh_id();
     out.push(Instruction::new(
         Op::SampledImage,

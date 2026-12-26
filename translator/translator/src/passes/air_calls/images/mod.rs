@@ -270,7 +270,7 @@ mod coord_tests {
     }
 
     #[test]
-    fn build_gather_coord_2d_matches_sample_coord_shape() {
+    fn build_gather_coord_matches_sample_coord_shape() {
         let (mut ctx_s, coord_s, layer_s, mut out_s) = ctx_with_coord(2);
         let args = [0u32, 0, 0, layer_s];
         let sample =
@@ -279,7 +279,7 @@ mod coord_tests {
 
         let (mut ctx_g, coord_g, layer_g, mut out_g) = ctx_with_coord(2);
         let gather =
-            build_gather_coord_2d(&mut ctx_g, true, coord_g, Some(layer_g), &mut out_g).unwrap();
+            build_gather_coord(&mut ctx_g, 2, true, coord_g, Some(layer_g), &mut out_g).unwrap();
         let gather_last = out_g.last().unwrap();
 
         assert_eq!(sample_last.class.opcode, gather_last.class.opcode);
