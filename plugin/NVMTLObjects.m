@@ -2740,8 +2740,11 @@ static NVMTLArgument *nvmtl_build_buffer_argument(NVMTLFunction *fn, NSUInteger 
         kindAt[src[@"field_offset"]] = [b[@"kind"] isEqualToString:@"EmbeddedArgBufferSampler"] ? @"sampler" : @"texture";
     }
     NSUInteger end = 0;
+    // Only this buffer's own fields make it an argument buffer. RealityKit refuses a plain struct member in one.
+    BOOL ownFields = NO;
     for (NSDictionary *f0 in refl[@"argument_buffer_fields"]) {
         if ([f0[@"buffer_index"] unsignedLongValue] != index) continue;
+        ownFields = YES;
         NVMTLStructMember *m = [NVMTLStructMember new];
         m->_offset = [f0[@"field_offset"] unsignedLongValue]; m->_argIndex = [f0[@"argument_index"] unsignedLongValue];
         NSString *mk = [bufKeyPrefix stringByAppendingFormat:@"%lu", (unsigned long)m->_argIndex];
@@ -2802,7 +2805,7 @@ static NVMTLArgument *nvmtl_build_buffer_argument(NVMTLFunction *fn, NSUInteger 
         if (a->_bufDataType == MTLDataTypeTexture || a->_bufDataType == MTLDataTypeSampler) a->_bufDataType = MTLDataTypeStruct;
     }
     a->_bufPtr = [NVMTLPointerType new]; a->_bufPtr->_dataType = MTLDataTypePointer; a->_bufPtr->_elem = a->_bufDataType; a->_bufPtr->_access = a->_access;
-    a->_bufPtr->_align = 16; a->_bufPtr->_size = a->_bufSize; a->_bufPtr->_isArgBuf = kindAt.count > 0 || [refl[@"argument_buffer_fields"] count] > 0; a->_bufPtr->_elemStruct = a->_bufStruct;
+    a->_bufPtr->_align = 16; a->_bufPtr->_size = a->_bufSize; a->_bufPtr->_isArgBuf = kindAt.count > 0 || ownFields; a->_bufPtr->_elemStruct = a->_bufStruct;
     return a;
 }
 NSArray<NVMTLArgument *> *nvmtl_arguments_for_function(NVMTLFunction *fn)
@@ -2841,6 +2844,13 @@ NSArray<NVMTLArgument *> *nvmtl_arguments_for_function(NVMTLFunction *fn)
                 a->_name = names[@"args"][[NSString stringWithFormat:@"sampler:%lu", (unsigned long)idx]] ?: [NSString stringWithFormat:@"sampler%lu", (unsigned long)idx];
                 [out addObject:a];
             }
+        }
+        // One light copy of the function for all its buffer arguments: the function itself keeps this list, so a pointer
+        // back to it would keep both alive for good.
+        NVMTLFunction *owner = nil;
+        for (NVMTLArgument *a in out) if (a->_type == MTLBindingTypeBuffer) {
+            if (!owner) { owner = [NVMTLFunction new]; owner->_fname = fn->_fname; owner->_stage = fn->_stage; owner->_air = fn->_air; owner->_fc = fn->_fc; owner->_refl = fn->_refl; }
+            a->_owner = owner;
         }
         [out sortUsingComparator:^NSComparisonResult(NVMTLArgument *x, NVMTLArgument *y) {
             if (x->_type != y->_type) return x->_type < y->_type ? NSOrderedAscending : NSOrderedDescending;

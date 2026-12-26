@@ -494,6 +494,15 @@ static NSArray *nvmtl_gl_cl_bindings(NSString *ll) {
     // since library entries translate when they are made - or had no air.constant argument, so OpenCL saw 0 arguments:
     // every clSetKernelArg returned -49 and Geekbench's OpenCL run stopped at its first workload.
     if (getenv("NVMTL_CL_REFL_TRACE")) nvlog("GL: reflectionWithOptions: %s options 0x%lx spirv %lu B air %lu B kernel-list %d", _fname.UTF8String, (unsigned long)o, (unsigned long)_spirv.length, (unsigned long)_air.length, [_air containsString:@"!air.kernel"]);
+    // A function written in the Metal language could answer with its real argument list. RealityKit reads it before it makes a
+    // pipeline, and with nil it draws no object. NVMTL_FN_REFL=1 gives the list, for tests only: RealityKit then makes its
+    // pipelines and its first draw writes through an argument encoder it never made, so the app stops instead of drawing black.
+    static int full = -1; if (full < 0) full = getenv("NVMTL_FN_REFL") != NULL;
+    if (full && [_air containsString:@"!\"Metal\""]) {
+        NVMTLGLFunctionReflection *m = [NVMTLGLFunctionReflection new];
+        m->_args = nvmtl_arguments_for_function(self) ?: @[];
+        return m;
+    }
     // A kernel is translated when its library entry is made, so _spirv is always set by now; only the AIR decides.
     if (!_air.length || ![_air containsString:@"!air.kernel"]) return nil;
     NSArray *args = nvmtl_gl_cl_bindings(_air);

@@ -3267,6 +3267,12 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
 - (id<MTLFence>)newFence {
     NVMTLFence *f = [NVMTLFence new]; f->_dev = self; return f;
 }
+// Without this Metal's own version answers, which reads its private layout out of the binding and crashes on ours.
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)binding {
+    NVMTLArgument *a = [(id)binding isKindOfClass:[NVMTLArgument class]] ? (NVMTLArgument *)(id)binding : nil;
+    if (!a || a->_type != MTLBindingTypeBuffer || !a->_owner) { nvlog("newArgumentEncoderWithBufferBinding: %s is not a buffer of one of our functions - nil", binding ? object_getClassName((id)binding) : "nil"); return nil; }
+    return [(id<MTLFunction>)a->_owner newArgumentEncoderWithBufferIndex:a->_index];
+}
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)args {
     if (!args.count) { nvlog("newArgumentEncoderWithArguments: 0 argument(s) -> nil"); return nil; }
     NSMutableArray *fields = [NSMutableArray new]; NSUInteger off = 0;

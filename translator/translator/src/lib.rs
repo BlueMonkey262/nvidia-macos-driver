@@ -608,11 +608,8 @@ pub fn specialize_runtime_table_module(
             },
         )
         .collect();
-    if entries.is_empty() && (!indices.is_empty() || from_body) {
-        return Err(
-            "the kernel reads a visible function table but the pipeline links no functions".into(),
-        );
-    }
+    // No linked function is allowed: Metal makes such a pipeline, and every entry of its table is null. RealityKit does so for
+    // each of its vertex shaders and only calls the table for vertex formats that need it. Handle 0 is the null entry.
     let linkage = linked_functions::LinkedFunctionLinkage {
         visible_references: references,
         visible_tables: indices
