@@ -3049,7 +3049,8 @@ int nvmtl_vk_image_create(uint32_t w, uint32_t h, nvk_image *out) { return nvmtl
 #define NVMTL_GL_UNIFORM_BINDING 641
 #define NVMTL_BINDING_NUMBER(i) ((i) == NVMTL_ADDRESS_BINDING ? NVMTL_ADDRESS_BINDING_NUMBER : \
                                  (i) >= NVMTL_STEX_BASE ? NVMTL_STEX_BINDING_NUMBER + ((i) - NVMTL_STEX_BASE) : (i))
-#define NVMTL_SSBO_ALIGN 16
+#define NVMTL_SSBO_ALIGN 16   // what a kernel that reads a buffer through its descriptor is compiled for
+#define NVMTL_SLOT_ALIGN 4    // what a descriptor holds, and a draw is compiled for (nvk-metal-offsets.patch)
 #define NVMTL_NSTEX 128
 #define NVMTL_STEX_BASE (NVMTL_ADDRESS_BINDING + 1)
 #define NVMTL_STEX_BINDING_NUMBER 480
@@ -4540,10 +4541,10 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
         const VkDescriptorBufferInfo *pb = NULL; const VkDescriptorImageInfo *pi = NULL;
         if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
             if (i == NVMTL_ADDRESS_BINDING) pb = &addressInfo;
-            else if (sl && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SSBO_ALIGN) == 0) {
+            else if (sl && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SLOT_ALIGN) == 0) {
                 bi[i] = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, sl->off, VK_WHOLE_SIZE }; pb = &bi[i];
             } else {
-                if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d — reachable only through the address table", i, sl->off, NVMTL_SSBO_ALIGN); }
+                if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d — reachable only through the address table", i, sl->off, NVMTL_SLOT_ALIGN); }
                 pb = &dummyB;
             }
         } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
@@ -5159,11 +5160,14 @@ static void nvmtl_bind_graphics_sets(nvk_cmdbuf *c, VkPipelineLayout layout, uin
     for (uint32_t i = 0; i < offset_count; i++) c->graphics_offsets[i] = offsets[i];
 }
 
+static nvk_pipeline *nvmtl_draw_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p);
+static void nvmtl_vk_cmd_bind_pipeline_exact(nvk_cmdbuf *c, nvk_pipeline *p);
 void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p)
 {
     nvk_pipeline *selected = nvmtl_uniform_cbuf_pick(c, p);
+    if (selected == p && !(selected = nvmtl_draw_guard_pick(c, p))) { c->nobind = 1; c->skipped++; return; }
     c->gl_uniform_result = g_cbuf_stats ? nvmtl_uniform_cbuf_result(c, p, selected) : CBUF_NONE;
-    if (p->gl_uniform_alt) nvmtl_vk_cmd_bind_pipeline(c, selected);
+    if (p->gl_uniform_alt || p->ag_src) nvmtl_vk_cmd_bind_pipeline_exact(c, selected);
     p = selected;
     VkDescriptorSet s[3] = { nvmtl_snapshot_set_c(c, 0, p), nvmtl_snapshot_set_c(c, 1, p), g_heapSet };
     if (!s[0] || !s[1]) { c->nobind = 1; return; }
@@ -5300,6 +5304,8 @@ static int nvmtl_spirv_ssbo_table(const void *spv, size_t n)
     return 0;
 }
 static _Atomic unsigned long long g_g1_refused;
+#define NVMTL_LOWER_EVERY 8u   // no buffer keeps its descriptor
+#define NVMTL_LOWER_DRAW 16u   // promises about buffers that keep their descriptor count too
 static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t flags, uint32_t *info);
 static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uint32_t flags, uint32_t *info);
 // The 16 bytes that name this build of the plugin (LC_UUID), or NULL.
@@ -5408,14 +5414,17 @@ static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t fl
     if (info && !nvmtl_align_guard_on()) memset(info, 0, 4 * sizeof *info);
     NSData *result = nvmtl_safe_physical_shader(out, n); xlate_free(out, n); return result;
 }
-static NSData *nvmtl_address_shader(const void *data, size_t len) {
+// mask, req: the buffers that have to start at a multiple of req for this module; NULL builds for any address at once.
+static NSData *nvmtl_address_shader(const void *data, size_t len, uint32_t *mask, uint32_t *req) {
     uint32_t info[4];
-    NSData *d = nvmtl_address_shader_g(data, len, 0, info);
+    NSData *d = nvmtl_address_shader_g(data, len, NVMTL_LOWER_DRAW, info);
+    if (mask) { *mask = 0; *req = 0; }
+    if (d && mask && info[0] && !info[2]) { *mask = info[0]; *req = info[1] >= 8 ? info[1] : 8; return d; }
     if (d && (info[0] || info[2])) {
         const unsigned long long k = atomic_fetch_add(&g_ag_render_safe, 1) + 1;
         if (!(k & (k - 1))) nvlog("align guard: %llu render module(s) built SAFE - %u access(es) rested on a promised %u-byte alignment (bindings %#x%s)",
                                   k, info[3], info[1], info[0], info[2] ? ", untraceable" : "");
-        d = nvmtl_address_shader_g(data, len, 1, NULL);
+        d = nvmtl_address_shader_g(data, len, NVMTL_LOWER_DRAW | 1, NULL);
     }
     return d;
 }
@@ -5998,12 +6007,25 @@ static int nvmtl_vk_pipeline_create_rt_now(const void *vs, size_t vn, const void
 }
 #include "nvmtl_ready_setups.h"
 static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend_,
-                                         const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_, int uniform_layout);
+                                         const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_, int uniform_layout, int safe);
+typedef struct { size_t vn, fn; nvk_rt rt; nvk_vertex_input vin; uint32_t samples; int has_vin; _Alignas(8) uint8_t code[]; } nvmtl_draw_src;
 static int nvmtl_vk_pipeline_create_impl(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend_,
                                          const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_)
 {
     nvk_pipeline pending = {0};
-    int result = nvmtl_vk_pipeline_create_impl_lifetime_body(vs, vn, fs, fn, vkfmt, depthfmt, blend_, vin_, samples, td, rt, &pending, 0);
+    // A draw whose shaders promise aligned buffers is built twice, the second time when a buffer breaks the promise.
+    const int safe = !rt || rt->safe || td || !nvmtl_align_guard_on();
+    int result = nvmtl_vk_pipeline_create_impl_lifetime_body(vs, vn, fs, fn, vkfmt, depthfmt, blend_, vin_, samples, td, rt, &pending, 0, safe);
+    if (!result && (pending.ag_draw[0] || pending.ag_draw[1])) {
+        nvmtl_draw_src *k = malloc(sizeof *k + vn + fn);
+        if (!k) { nvlog("align guard: out of memory keeping a draw's modules - pipeline REFUSED"); result = -1; }
+        else {
+            k->vn = vn; k->fn = fn; k->rt = *rt; k->samples = samples; k->has_vin = vin_ != NULL;
+            if (vin_) k->vin = *(const nvk_vertex_input *)vin_;
+            memcpy(k->code, vs, vn); memcpy(k->code + vn, fs, fn);
+            pending.ag_src = k; pending.ag_srcn = sizeof *k + vn + fn;
+        }
+    }
     if (result) { nvmtl_failed_pipeline(&pending); memset(out_, 0, sizeof pending); }
     else *(nvk_pipeline *)out_ = pending;
     return result;
@@ -6038,7 +6060,7 @@ void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs,
     if (!candidate) return;
     if (nvmtl_vk_pipeline_create_impl_lifetime_body(modules[0].bytes, modules[0].length,
             modules[1].bytes, modules[1].length, rt->ncol ? rt->cfmt[0] : 0, rt->dfmt,
-            NULL, vin, samples, NULL, rt, candidate, 1)) {
+            NULL, vin, samples, NULL, rt, candidate, 1, 1)) {
         nvmtl_failed_pipeline(candidate); free(candidate);
         if (g_cbuf_stats) syslog(LOG_NOTICE, "NullMoth: uniform-cbuf: optimized pipeline compilation refused; original kept");
         nvlog("uniform-cbuf: optimized GL pipeline refused; original kept"); return;
@@ -6053,7 +6075,7 @@ void nvmtl_vk_pipeline_try_gl_uniform(const void *vs, size_t vn, const void *fs,
                vi, extents[0], fi, extents[1]);
 }
 static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend_,
-                                         const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_, int uniform_layout)
+                                         const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_, int uniform_layout, int safe)
 {
     if (nvmtl_heap_binding_refused(vs, vn, "vertex") || nvmtl_heap_binding_refused(fs, fn, "fragment")) return -1;
     const nvk_blend_state *blend = (const nvk_blend_state *)blend_; const nvk_vertex_input *vin = (const nvk_vertex_input *)vin_; nvk_pipeline *out = (nvk_pipeline *)out_;
@@ -6065,12 +6087,14 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
         rt = &lrt;
     }
     if (samples != 1 && samples != 2 && samples != 4 && samples != 8) { nvlog("pipeline: rasterSampleCount %u is not carried (1, 2, 4, 8)", samples); return -1; }
-    NSData *vdata = nvmtl_address_shader(vs, vn), *fdata = nvmtl_address_shader(fs, fn);
+    uint32_t promised[2] = {0}, req[2] = {0};
+    NSData *vdata = nvmtl_address_shader(vs, vn, safe ? NULL : &promised[0], &req[0]), *fdata = nvmtl_address_shader(fs, fn, safe ? NULL : &promised[1], &req[1]);
     if (!vdata || !fdata) return -1;
     vs = vdata.bytes; vn = vdata.length; fs = fdata.bytes; fn = fdata.length;
     if (nvmtl_vk_init()) return -1;
     memset(out, 0, sizeof *out);
     out->gl_uniform_layout = (uint32_t)uniform_layout;
+    memcpy(out->ag_draw, promised, sizeof promised); memcpy(out->ag_drawreq, req, sizeof req);
     NSData *tvsd = nil, *ttcd = nil;
     if (td) {
         if (!g_tess) { nvlog("tess pipeline REFUSED: this device reports no tessellationShader"); return -1; }
@@ -6355,18 +6379,20 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     if (!(flags & 1) && ag[2]) {
         const unsigned long long k = atomic_fetch_add(&g_ag_untraceable, 1) + 1;
         if (!(k & (k - 1))) nvlog("align guard: %llu compute module(s) built SAFE - a promised access could not be traced to a binding", k);
-        data = nvmtl_address_shader_g(cs, n, 1, NULL); if (!data) return -1;
+        data = nvmtl_address_shader_g(cs, n, flags | 1, NULL); if (!data) return -1;
         ag[0] = 0;
     }
     cs = data.bytes; n = data.length;
+    // Buffers this module still reads through descriptors: those start at a multiple of 16 bytes, Metal offsets need not.
+    uint64_t bound[4]; const uint32_t slots = nvmtl_spirv_bmask(cs, n, bound) ? (uint32_t)bound[0] : 0;
     if (nvmtl_vk_init()) return -1;
     if (ensure_descriptors()) return -1;
     if (!g_heapSet && nvmtl_spirv_uses_set(cs, n / 4, 2)) {
         nvlog("vk: compute pipeline REFUSED - the kernel indexes the bindless heap (set 2) and this device has none"); return -1; }
     memset(out, 0, sizeof *out);
-    if (!(flags & 1) && ag[0]) {
+    if (!(flags & 1) && (ag[0] || slots)) {
         if (!(out->ag_src = malloc(ag_srcn))) { nvlog("align guard: out of memory keeping a module's source - pipeline REFUSED"); return -1; }
-        memcpy(out->ag_src, ag_src, ag_srcn); out->ag_srcn = ag_srcn; out->ag_mask = ag[0]; out->ag_req = ag[1] >= 8 ? ag[1] : 8;
+        memcpy(out->ag_src, ag_src, ag_srcn); out->ag_srcn = ag_srcn; out->ag_mask = ag[0]; out->ag_req = ag[1] >= 8 ? ag[1] : 8; out->ag_slot = slots;
         atomic_fetch_add(&g_ag_guarded, 1);
     }
     if (!nvmtl_spirv_ok(cs, n, "compute module")) return -1;
@@ -6420,28 +6446,57 @@ static pthread_mutex_t g_var_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_ag_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvk_pipeline *nvmtl_align_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p)
 {
-    if (!p->ag_mask) return p;
+    if (!p->ag_mask && !p->ag_slot) return p;
     const nvmtl_bindtable *t = (const nvmtl_bindtable *)c->table;
     const uint64_t m = (uint64_t)p->ag_req - 1;
     int bad = -1; uint64_t at = 0;
-    for (uint32_t b = 0; b < 32 && b < NVMTL_NBUF; b++) {
-        if (!(p->ag_mask & (1u << b))) continue;
-        const nvmtl_slot *s = t ? &t->s[0][b] : NULL;
-        if (s && s->kind == NVMTL_SLOT_BUF && ((s->address + s->off) & m)) { bad = (int)b; at = s->address + s->off; break; }
+    for (uint32_t left = t ? p->ag_mask | p->ag_slot : 0; left; left &= left - 1) {
+        const uint32_t b = (uint32_t)__builtin_ctz(left); if (b >= NVMTL_NBUF) break;
+        const nvmtl_slot *s = &t->s[0][b];
+        if (s->kind == NVMTL_SLOT_BUF && (((p->ag_mask >> b) & 1 && ((s->address + s->off) & m)) || ((p->ag_slot >> b) & 1 && s->off % NVMTL_SSBO_ALIGN))) { bad = (int)b; at = s->address + s->off; break; }
     }
     if (bad < 0) return p;
     pthread_mutex_lock(&g_ag_lock);
     nvk_pipeline *sp = (nvk_pipeline *)p->ag_safe;
     if (!sp && p->ag_src) {
         sp = calloc(1, sizeof *sp);
-        if (sp && nvmtl_vk_compute_pipeline_create_g(p->ag_src, p->ag_srcn, 1, sp)) { free(sp); sp = NULL; }
+        if (sp && nvmtl_vk_compute_pipeline_create_g(p->ag_src, p->ag_srcn, 1 | NVMTL_LOWER_EVERY, sp)) { free(sp); sp = NULL; }
         p->ag_safe = sp;
-        nvlog("align guard: buffer %d bound at GPU address %#llx is not %u-aligned - %s", bad, (unsigned long long)at, p->ag_req,
+        nvlog("align guard: buffer %d bound at GPU address %#llx is not aligned for this kernel (%u by its accesses, %d by its descriptors) - %s", bad, (unsigned long long)at, p->ag_req, NVMTL_SSBO_ALIGN,
               sp ? "this kernel now runs its SAFE module on such bindings (Apple runs a broken alignment promise exactly)" : "SAFE module FAILED - such dispatches are SKIPPED");
     }
     pthread_mutex_unlock(&g_ag_lock);
     const unsigned long long k = atomic_fetch_add(&g_ag_switched, 1) + 1;
     if (!(k & (k - 1))) nvlog("align guard: %llu dispatch(es) ran a SAFE module (%llu modules guarded)", k, (unsigned long long)atomic_load(&g_ag_guarded));
+    return sp;
+}
+// The same for a draw: its own pipeline, or the one built for buffers at any address when a promised one is not aligned.
+static nvk_pipeline *nvmtl_draw_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p)
+{
+    if (!p->ag_src || !(p->ag_draw[0] | p->ag_draw[1]) || !c->table) return p;
+    const nvmtl_bindtable *t = (const nvmtl_bindtable *)c->table;
+    int stage = 0, bad = -1;
+    for (; stage < 2 && bad < 0; stage++)
+        for (uint32_t left = p->ag_draw[stage]; left; left &= left - 1) {
+            const uint32_t b = (uint32_t)__builtin_ctz(left); if (b >= NVMTL_NBUF) break;
+            const nvmtl_slot *s = &t->s[stage][b];
+            if (s->kind == NVMTL_SLOT_BUF && ((s->address + s->off) & (p->ag_drawreq[stage] - 1))) { bad = (int)b; break; }
+        }
+    if (bad < 0) return p;
+    pthread_mutex_lock(&g_ag_lock);
+    nvk_pipeline *sp = (nvk_pipeline *)p->ag_safe;
+    if (!sp) {
+        const nvmtl_draw_src *k = p->ag_src; const nvk_rt *rt = &k->rt;
+        sp = calloc(1, sizeof *sp);
+        if (sp && nvmtl_vk_pipeline_create_impl_lifetime_body(k->code, k->vn, k->code + k->vn, k->fn, rt->ncol ? rt->cfmt[0] : 0u, rt->dfmt,
+                                                              NULL, k->has_vin ? &k->vin : NULL, k->samples, NULL, rt, sp, 0, 1)) {
+            nvmtl_failed_pipeline(sp); free(sp); sp = NULL; }
+        p->ag_safe = sp;
+        static _Atomic unsigned long long n; const unsigned long long i = atomic_fetch_add(&n, 1) + 1;
+        if (i <= 16 || !(i & (i - 1))) nvlog("align guard: %s buffer %d of a draw is not at a multiple of %u - %s (%llu draw pipeline(s) so far)", stage == 1 ? "vertex" : "fragment", bad,
+              p->ag_drawreq[stage - 1], sp ? "it now runs its SAFE pipeline on such bindings" : "SAFE pipeline FAILED - such draws are SKIPPED", i);
+    }
+    pthread_mutex_unlock(&g_ag_lock);
     return sp;
 }
 static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
@@ -8336,7 +8391,10 @@ void nvmtl_vk_cmd_set_scissor(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, u
 void nvmtl_vk_cmd_set_scissor_at(nvk_cmdbuf *c, uint32_t at, int32_t x, int32_t y, uint32_t w, uint32_t h)
 { VkRect2D r = { { x, y }, { w, h } }; pvkCmdSetScissor(c->cb, at, 1, &r); }
 void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {
-    p = nvmtl_uniform_cbuf_pick(c, p);
+    nvk_pipeline *u = nvmtl_uniform_cbuf_pick(c, p), *g = u == p ? nvmtl_draw_guard_pick(c, p) : u;
+    nvmtl_vk_cmd_bind_pipeline_exact(c, g ? g : p);   // without its safe build the draw itself is skipped (cmd_bind_set)
+}
+static void nvmtl_vk_cmd_bind_pipeline_exact(nvk_cmdbuf *c, nvk_pipeline *p) {
     if (p->pipe && c->graphics_pipeline == p->pipe) return;
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p->pipe);
     c->graphics_pipeline = p->pipe; c->draw_topo = 0;

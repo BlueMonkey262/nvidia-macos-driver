@@ -2,10 +2,10 @@ use crate::buffer_addresses::TABLE_BINDING;
 use rspirv::{binary::Assemble, dr::{Instruction, Operand}, spirv::*};
 use std::collections::HashMap;
 
-fn id(o: &Operand) -> Option<u32> { if let Operand::IdRef(v) = o { Some(*v) } else { None } }
-fn lit(o: &Operand) -> Option<u32> { if let Operand::LiteralBit32(v) = o { Some(*v) } else { None } }
+pub(crate) fn id(o: &Operand) -> Option<u32> { if let Operand::IdRef(v) = o { Some(*v) } else { None } }
+pub(crate) fn lit(o: &Operand) -> Option<u32> { if let Operand::LiteralBit32(v) = o { Some(*v) } else { None } }
 
-fn scalar_align(ty: u32, defs: &HashMap<u32, Instruction>, depth: usize) -> Option<u32> {
+pub(crate) fn scalar_align(ty: u32, defs: &HashMap<u32, Instruction>, depth: usize) -> Option<u32> {
     if depth > 32 { return None; }
     let t = defs.get(&ty)?;
     match t.class.opcode {
@@ -53,7 +53,22 @@ fn root_binding(mut p: u32, local: &HashMap<u32, Instruction>, table: u32, const
     None
 }
 
-pub fn guard(bytes: &[u8], safe: bool) -> Result<(Vec<u8>, Report), String> {
+/// The variable that an address of a descriptor's buffer starts from.
+fn root_variable(mut p: u32, local: &HashMap<u32, Instruction>) -> Option<u32> {
+    for _ in 0..64 {
+        let Some(d) = local.get(&p) else { return Some(p) };
+        match d.class.opcode {
+            Op::AccessChain | Op::InBoundsAccessChain | Op::PtrAccessChain | Op::CopyObject => p = d.operands.iter().find_map(id)?,
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub fn guard(bytes: &[u8], safe: bool) -> Result<(Vec<u8>, Report), String> { guard_with(bytes, safe, false) }
+
+/// `descriptors`: also the buffers that keep their descriptor. A draw's descriptors hold any multiple of 4.
+pub fn guard_with(bytes: &[u8], safe: bool, descriptors: bool) -> Result<(Vec<u8>, Report), String> {
     let mut m = rspirv::dr::load_bytes(bytes).map_err(|e| e.to_string())?;
     let defs: HashMap<u32, Instruction> = m.types_global_values.iter().filter_map(|i| Some((i.result_id?, i.clone()))).collect();
     let consts: HashMap<u32, u32> = m.types_global_values.iter().filter(|i| i.class.opcode == Op::Constant)
@@ -62,12 +77,25 @@ pub fn guard(bytes: &[u8], safe: bool) -> Result<(Vec<u8>, Report), String> {
         [Operand::IdRef(n), Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(b)] if *b == TABLE_BINDING => Some(*n),
         _ => None,
     }).unwrap_or(u32::MAX);
+    let placed = |n: u32, what: Decoration| m.annotations.iter().find_map(|a| match a.operands.as_slice() {
+        [Operand::IdRef(v), Operand::Decoration(d), Operand::LiteralBit32(b)] if *v == n && *d == what => Some(*b),
+        _ => None,
+    });
+    let buffers: HashMap<u32, u32> = m.types_global_values.iter().filter(|i| i.class.opcode == Op::Variable).filter_map(|i| {
+        let n = i.result_id?;
+        Some((n, placed(n, Decoration::Binding).filter(|b| *b < 32 && placed(n, Decoration::DescriptorSet) == Some(0))?))
+    }).collect();
     let mut value_types = HashMap::new();
     for i in m.all_inst_iter() { if let (Some(n), Some(t)) = (i.result_id, i.result_type) { value_types.insert(n, t); } }
-    let psb_pointee = |ptr: u32| -> Option<u32> {
+    let buffer_pointee = |ptr: u32| -> Option<(u32, bool)> {
         let t = defs.get(value_types.get(&ptr)?)?;
-        (t.class.opcode == Op::TypePointer && t.operands.first() == Some(&Operand::StorageClass(StorageClass::PhysicalStorageBuffer)))
-            .then(|| id(t.operands.get(1)?)).flatten()
+        if t.class.opcode != Op::TypePointer { return None; }
+        let by_descriptor = match t.operands.first()? {
+            Operand::StorageClass(StorageClass::PhysicalStorageBuffer) => false,
+            Operand::StorageClass(StorageClass::StorageBuffer) if descriptors => true,
+            _ => return None,
+        };
+        Some((id(t.operands.get(1)?)?, by_descriptor))
     };
     let mut r = Report::default();
     for f in &mut m.functions {
@@ -76,14 +104,20 @@ pub fn guard(bytes: &[u8], safe: bool) -> Result<(Vec<u8>, Report), String> {
             for i in &mut b.instructions {
                 let at = match i.class.opcode { Op::Load => 1, Op::Store => 2, _ => continue };
                 let Some(ptr) = i.operands.first().and_then(id) else { continue };
-                let Some(pointee) = psb_pointee(ptr) else { continue };
+                let Some((pointee, by_descriptor)) = buffer_pointee(ptr) else { continue };
                 let (Some(Operand::MemoryAccess(flags)), Some(a)) = (i.operands.get(at), i.operands.get(at + 1).and_then(lit)) else { continue };
                 if !flags.contains(MemoryAccess::ALIGNED) { continue; }
                 let scalar = scalar_align(pointee, &defs, 0);
                 if scalar.is_some_and(|s| a <= s) { continue; }
+                let root = if by_descriptor {
+                    match root_variable(ptr, &local) {
+                        Some(v) => match buffers.get(&v) { Some(b) => Some(*b), None => continue },   // the address table, the bindless heap
+                        None => None,
+                    }
+                } else { root_binding(ptr, &local, table, &consts) };
                 r.accesses += 1;
                 r.req = r.req.max(a);
-                match root_binding(ptr, &local, table, &consts) {
+                match root {
                     Some(bnd) => r.mask |= 1 << bnd,
                     None => r.untraceable = true,
                 }

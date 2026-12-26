@@ -1,0 +1,65 @@
+--- a/src/nouveau/vulkan/nvk_instance.h
++++ b/src/nouveau/vulkan/nvk_instance.h
+@@ -31,4 +31,16 @@
+    return instance->drirc.misc.ssbo_align_4b ? 4 : 16;
+ }
+ 
++/* Metal binds a buffer at any multiple of its element size and the plugin
++ * (engine NVMTL) passes such offsets on: their addresses are kept to 4 bytes,
++ * and its graphics shaders are compiled for that.  Its compute shaders keep
++ * 16: a dispatch with a finer offset runs a module without descriptors.
++ */
++static inline bool
++nvk_instance_is_metal(const struct nvk_instance *instance)
++{
++   const char *engine = instance->vk.app_info.engine_name;
++   return engine != NULL && strcmp(engine, "NVMTL") == 0;
++}
++
+ #endif
+--- a/src/nouveau/vulkan/nvk_descriptor_types.h
++++ b/src/nouveau/vulkan/nvk_descriptor_types.h
+@@ -206,7 +206,8 @@
+                     VkDeviceAddressRangeEXT addr_range)
+ {
+    const struct nvk_instance *instance = nvk_physical_device_instance(pdev);
+-   const uint32_t min_ssbo_alignment = nvk_min_ssbo_alignment(instance);
++   const uint32_t min_ssbo_alignment =
++      nvk_instance_is_metal(instance) ? 4 : nvk_min_ssbo_alignment(instance);
+    assert(addr_range.address % min_ssbo_alignment == 0);
+    assert(addr_range.size <= UINT32_MAX);
+ 
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -91,6 +91,7 @@
+       | (use_edb_buffer_views ? 1 << 13 : 0)
+       | (instance->drirc.misc.ssbo_align_4b ? 1 << 14 : 0)
+       | (as_off << 15)
++      | (nvk_instance_is_metal(instance) ? 1 << 16 : 0)
+       | (nak_flags << 48);
+ }
+ 
+@@ -148,19 +149,21 @@
+ 
+ static struct spirv_to_nir_options
+ nvk_get_spirv_options(struct vk_physical_device *vk_pdev,
+-                      UNUSED mesa_shader_stage stage,
++                      mesa_shader_stage stage,
+                       const struct vk_pipeline_robustness_state *rs)
+ {
+    const struct nvk_physical_device *pdev =
+       container_of(vk_pdev, struct nvk_physical_device, vk);
+    const struct nvk_instance *instance = nvk_physical_device_instance(pdev);
++   const bool metal_draw = stage != MESA_SHADER_COMPUTE &&
++                           nvk_instance_is_metal(instance);
+ 
+    return (struct spirv_to_nir_options) {
+       .ssbo_addr_format = nvk_ssbo_addr_format(pdev, rs),
+       .phys_ssbo_addr_format = nir_address_format_64bit_global,
+       .ubo_addr_format = nvk_ubo_addr_format(pdev, rs),
+       .shared_addr_format = nir_address_format_32bit_offset,
+-      .min_ssbo_alignment = nvk_min_ssbo_alignment(instance),
++      .min_ssbo_alignment = metal_draw ? 4 : nvk_min_ssbo_alignment(instance),
+       .min_ubo_alignment = nvk_min_cbuf_alignment(&pdev->info),
+    };
+ }
