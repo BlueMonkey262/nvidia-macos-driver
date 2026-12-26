@@ -1,3 +1,4 @@
+pub(crate) mod air_fill;
 mod air_text;
 mod async_copy;
 mod cfg;
@@ -58,6 +59,14 @@ use crate::spirv_module::Instruction;
 use crate::spirv_module::Module;
 use crate::spirv_module::Operand;
 pub(crate) fn lower_air_text(san_ll: &str) -> std::borrow::Cow<'_, str> {
+    let filled = air_fill::fill_missing_functions(san_ll);
+    if let std::borrow::Cow::Owned(filled) = filled {
+        return std::borrow::Cow::Owned(lower_air_text_filled(&filled).into_owned());
+    }
+    lower_air_text_filled(san_ll)
+}
+
+fn lower_air_text_filled(san_ll: &str) -> std::borrow::Cow<'_, str> {
     // first: older toolchains write a constexpr sampler as an integer in the call, which reflection and the sampler pass
     // only know in the metadata form
     let san_ll = sampler_table::lower_global_sampler_tables(san_ll);
@@ -126,6 +135,10 @@ fn lower_air_text_rest_inner(san_ll: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(crate) fn lower_air_text_owned(san_ll: String) -> String {
+    let san_ll = match air_fill::fill_missing_functions(&san_ll) {
+        std::borrow::Cow::Borrowed(_) => san_ll,
+        std::borrow::Cow::Owned(filled) => filled,
+    };
     let san_ll = match sampler_table::lower_global_sampler_tables(&san_ll) {
         std::borrow::Cow::Borrowed(_) => san_ll,
         std::borrow::Cow::Owned(lowered) => lowered,

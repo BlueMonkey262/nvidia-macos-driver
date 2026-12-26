@@ -729,6 +729,8 @@ pub(in crate::passes) fn cube_fetch_as_center_sample(
     img: Word,
     coord: Word,
     face: Word,
+    slice: Option<Word>,
+    lod: Option<Word>,
     fetch_v4: Word,
     color: Word,
     sampler_arg: Option<Word>,
@@ -760,8 +762,11 @@ pub(in crate::passes) fn cube_fetch_as_center_sample(
     };
     let x = extract(coord32, 0, ctx, out);
     let y = extract(coord32, 1, ctx, out);
-    let lod_zero = ctx.const_uint(0);
-    let size = query_image_size(ctx, img, 2, false, lod_zero, out);
+    let lod32 = match lod {
+        Some(lod) => coerce_image_coord32(ctx, lod, out, "air.read_texture cube lod")?,
+        None => ctx.const_uint(0),
+    };
+    let size = query_image_size(ctx, img, 2, slice.is_some(), lod32, out);
     let w = extract(size, 0, ctx, out);
     let h = extract(size, 1, ctx, out);
     let to_float = |v: Word, ctx: &mut Ctx, out: &mut Vec<Instruction>| {
@@ -907,7 +912,22 @@ pub(in crate::passes) fn cube_fetch_as_center_sample(
         Some(si),
         vec![Operand::IdRef(img), Operand::IdRef(sampler)],
     ));
-    let lod0 = ctx.const_float(0.0);
+    if let Some(slice) = slice {
+        let slice32 = coerce_image_coord32(ctx, slice, out, "air.read_texture cube slice")?;
+        let slice_f = to_float(slice32, ctx, out);
+        let whole = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::CompositeConstruct,
+            Some(ctx.ty_vecf(4)),
+            Some(whole),
+            vec![Operand::IdRef(dir), Operand::IdRef(slice_f)],
+        ));
+        dir = whole;
+    }
+    let lod_f = match lod {
+        Some(_) => to_float(lod32, ctx, out),
+        None => ctx.const_float(0.0),
+    };
     out.push(Instruction::new(
         Op::ImageSampleExplicitLod,
         Some(fetch_v4),
@@ -916,7 +936,7 @@ pub(in crate::passes) fn cube_fetch_as_center_sample(
             Operand::IdRef(si),
             Operand::IdRef(dir),
             Operand::ImageOperands(spirv::ImageOperands::LOD),
-            Operand::IdRef(lod0),
+            Operand::IdRef(lod_f),
         ],
     ));
     Ok(())

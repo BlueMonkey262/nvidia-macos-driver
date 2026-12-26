@@ -2045,6 +2045,13 @@ int nvmtl_y422_blit_refused(id tex, const char *what) {
 }
 // CoreAnimation uploads only level 0 of the mipmapped texture it draws a Dock badge digit into and samples it trilinear,
 // so the levels nobody wrote need filling; a write to a higher level or generateMipmaps sets _mipsWritten and ends that.
+static unsigned nvmtl_autofill_bpp(MTLPixelFormat f) {
+    switch (f) {
+        case MTLPixelFormatA8Unorm: case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Unorm_sRGB: return 1;
+        case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG8Unorm_sRGB: return 2;
+        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB: return 4;
+        default: return 0; }
+}
 static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, MTLRegion region, NSUInteger level) {
     NVMTLTexture *r = t->_parent ?: t;
     if (level + t->_baseLevel > 0) { r->_mipsWritten = YES; return; }
@@ -2052,12 +2059,8 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
     nvk_image *im = [t nvi]; if (!im) return; uint32_t w = im->w, h = im->h;
     if (im->mtl_type != 2 || im->bw > 1 || (im->layers ? im->layers : 1) > 1 || w > 2048 || h > 2048) return;
     if (region.origin.x || region.origin.y || region.size.width != w || region.size.height != h) return;
-    unsigned bpp; switch (t.pixelFormat) {
-        case MTLPixelFormatA8Unorm: case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Unorm_sRGB: bpp = 1; break;
-        case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG8Unorm_sRGB: bpp = 2; break;
-        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB: bpp = 4; break;
-        default: return; }
-    if (bpp != im->bpp) return;
+    const unsigned bpp = nvmtl_autofill_bpp(t.pixelFormat);
+    if (!bpp || bpp != im->bpp) return;
     size_t cap = (size_t)((w + 1) / 2) * ((h + 1) / 2) * bpp; uint8_t *cur = malloc(cap), *nxt = malloc(cap);
     if (!cur || !nxt) { free(cur); free(nxt); return; }
     const uint8_t *src = bytes; size_t srow = row; uint32_t sw = w, sh = h;
@@ -7515,7 +7518,8 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
     { int was = nvtrace_scope([t nvi]->w, [t nvi]->h); nvtrace("MIPS tex %ux%u surf %u", [t nvi]->w, [t nvi]->h, nvmtl_surf_id(t)); g_trace_mute = was; }
     (t->_parent ?: t)->_mipsWritten = YES;
     nvmtl_surface_in_for_cb(_cb, t); nvmtl_surf_dirty(_cb, t);
-    if (nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("generateMipmapsForTexture: FAILED");
+    if (nvmtl_vk_cmd_image_gen_mipmaps_range(&_cb->_c, [t nvi], (uint32_t)t->_baseLevel, (uint32_t)t.mipmapLevelCount, (uint32_t)t->_baseSlice,
+                                             (uint32_t)nvmtl_texture_slice_count(t))) nvlog("generateMipmapsForTexture: FAILED");
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)dst
        destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)nslices levelCount:(NSUInteger)nlevels {
@@ -7625,6 +7629,8 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
       { NVMTLTexture *r = t->_parent ?: t;
         if (dl + t->_baseLevel > 0) r->_mipsWritten = YES;
         else if (!rc && !vol && !t->_parent && !r->_mipsWritten && t.mipmapLevelCount > 1 && !dof.x && !dof.y && size.width == [t nvi]->w && size.height == [t nvi]->h && [t nvi]->bw <= 1
+                 // only the pictures this is for: a depth texture here faulted the card, whole numbers cannot be averaged
+                 && [t nvi]->mtl_type == 2 && [t nvi]->layers <= 1 && nvmtl_autofill_bpp(t.pixelFormat)
                  && nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("blit copyFromBuffer:toTexture: mip generation FAILED"); } }
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row

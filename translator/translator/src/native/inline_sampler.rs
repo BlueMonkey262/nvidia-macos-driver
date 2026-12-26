@@ -132,7 +132,7 @@ fn rewrite_call_line(line: &str, words: &mut Vec<i64>) -> Option<String> {
 }
 
 /// Byte offset of the first top-level `define`/`declare`: module-level constants are written before the functions.
-fn first_function_line_offset(ll: &str) -> Option<usize> {
+pub(super) fn first_function_line_offset(ll: &str) -> Option<usize> {
     let mut offset = 0;
     for line in ll.split_inclusive('\n') {
         if line.starts_with("define ") || line.starts_with("declare ") {
@@ -144,7 +144,7 @@ fn first_function_line_offset(ll: &str) -> Option<usize> {
 }
 
 /// One past the highest numbered metadata node; None when that would not fit (the module is left as it was).
-fn next_metadata_id(ll: &str) -> Option<u64> {
+pub(super) fn next_metadata_id(ll: &str) -> Option<u64> {
     ll.lines()
         .filter_map(|line| {
             let node = line.trim_start().strip_prefix('!')?;

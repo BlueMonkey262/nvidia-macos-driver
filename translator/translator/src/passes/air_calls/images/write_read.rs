@@ -293,9 +293,6 @@ pub(in crate::passes) fn lower_read(
         .unwrap_or((Dim::Dim2D, false));
     let cube = dim == Dim::DimCube && !arrayed;
     let cube_array = dim == Dim::DimCube && arrayed;
-    if cube_array && !image_is_storage(ctx, img) {
-        return Err("air.read_texture on a sampled cube array texture is unsupported".into());
-    }
     let (coord, layer, lod, slice) = if cube_array {
         let base = if value_is_int_or_intvec(ctx, args[1]) {
             1
@@ -322,8 +319,10 @@ pub(in crate::passes) fn lower_read(
         (coord, layer, lod, None)
     };
     let mut out = vec![];
+    let sampled_cube = dim == Dim::DimCube && !image_is_storage(ctx, img);
+    let face = layer;
     let layer = match (layer, slice) {
-        (Some(face), Some(slice)) => Some(combine_cube_array_layer(
+        (Some(face), Some(slice)) if !sampled_cube => Some(combine_cube_array_layer(
             ctx,
             face,
             slice,
@@ -334,8 +333,8 @@ pub(in crate::passes) fn lower_read(
     };
     let fetch_v4 = image_fetch_v4(ctx, img, v4);
     let color = ctx.module.fresh_id();
-    if cube && !image_is_storage(ctx, img) {
-        let face = layer.ok_or("air.read_texture cube read missing face")?;
+    if sampled_cube {
+        let face = face.ok_or("air.read_texture cube read missing face")?;
         let sampler_arg = (!value_is_int_or_intvec(ctx, args[1])).then_some(args[1]);
         cube_fetch_as_center_sample(
             ctx,
@@ -343,6 +342,8 @@ pub(in crate::passes) fn lower_read(
             img,
             coord,
             face,
+            slice,
+            lod,
             fetch_v4,
             color,
             sampler_arg,
@@ -543,6 +544,20 @@ pub(in crate::passes) fn lower_read_depth(
     if comp != crate::passes::ImageComp::Float {
         return Err("air.read_depth on non-float texture".into());
     }
+    if dim == Dim::DimCube {
+        // [sampler,] coordinate-space flag, coord, face, [slice,] lod
+        let at = (1..args.len())
+            .find(|&i| vector_shape(ctx, args[i]).is_some())
+            .ok_or("air.read_depth cube read missing coord")?;
+        let face = *args.get(at + 1).ok_or("air.read_depth cube read missing face")?;
+        let slice = if arrayed { args.get(at + 2).copied() } else { None };
+        let lod = args.get(at + if arrayed { 3 } else { 2 }).copied();
+        let sampler_arg = (!value_is_int_or_intvec(ctx, args[1])).then_some(args[1]);
+        let mut out = vec![];
+        let color = ctx.module.fresh_id();
+        cube_fetch_as_center_sample(ctx, &mut out, img, args[at], face, slice, lod, v4, color, sampler_arg)?;
+        return finish_depth_read(ctx, out, res, rty, color);
+    }
 
     let (coord, layer, lod) = if value_is_int_or_intvec(ctx, args[1]) {
         let coord_idx = if vector_shape(ctx, args[1]).is_none()
@@ -603,6 +618,16 @@ pub(in crate::passes) fn lower_read_depth(
         ops.push(Operand::IdRef(lod));
     }
     out.push(Instruction::new(Op::ImageFetch, Some(v4), Some(color), ops));
+    finish_depth_read(ctx, out, res, rty, color)
+}
+
+fn finish_depth_read(
+    ctx: &mut Ctx,
+    mut out: Vec<Instruction>,
+    res: Word,
+    rty: Word,
+    color: Word,
+) -> Result<Vec<Instruction>, String> {
     let depth = ctx.module.fresh_id();
     out.push(Instruction::new(
         Op::CompositeExtract,

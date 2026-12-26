@@ -127,7 +127,21 @@ pub(in crate::passes) fn lower_sample_depth(
         } else {
             coord
         };
-        let level = find_sample_level(ctx, arrayed, &sample_args, &mut out);
+        // A gradient sample carries its two derivatives where the others carry a level; the scalar after them is the
+        // minimum level, which used to be taken for the level itself.
+        let lanes = match dim {
+            Dim::DimCube => 3,
+            _ => sample_spatial_dims(dim).unwrap_or(0),
+        };
+        let gradient = sample_gradient_pair(ctx, name, arrayed, &sample_args, lanes)?;
+        let (grad, min_lod) = match gradient {
+            Some((dx, dy, min_lod)) => (Some((dx, dy)), min_lod),
+            None => (None, None),
+        };
+        let level = match grad {
+            Some(_) => None,
+            None => find_sample_level(ctx, arrayed, &sample_args, &mut out),
+        };
         let spatial = sample_spatial_dims(dim);
         let (const_offset, dynamic_offset) = match spatial {
             Some(spatial) => {
@@ -155,7 +169,7 @@ pub(in crate::passes) fn lower_sample_depth(
                 &mut out,
             )?;
         }
-        push_image_sample(
+        push_image_sample_min_lod(
             ctx,
             &mut out,
             v4,
@@ -165,7 +179,8 @@ pub(in crate::passes) fn lower_sample_depth(
             level,
             false,
             const_offset,
-            None,
+            grad,
+            min_lod,
         );
         color
     };
@@ -346,7 +361,21 @@ pub(in crate::passes) fn lower_sample_compare_depth(
             Some(si),
             vec![Operand::IdRef(img), Operand::IdRef(valid_sampler)],
         ));
-        let level = find_sample_level(ctx, arrayed, &sample_args, &mut out);
+        // A gradient sample carries its two derivatives where the others carry a level; the scalar after them is the
+        // minimum level, which used to be taken for the level itself.
+        let lanes = match dim {
+            Dim::DimCube => 3,
+            _ => sample_spatial_dims(dim).unwrap_or(0),
+        };
+        let gradient = sample_gradient_pair(ctx, name, arrayed, &sample_args, lanes)?;
+        let (grad, min_lod) = match gradient {
+            Some((dx, dy, min_lod)) => (Some((dx, dy)), min_lod),
+            None => (None, None),
+        };
+        let level = match grad {
+            Some(_) => None,
+            None => find_sample_level(ctx, arrayed, &sample_args, &mut out),
+        };
         let spatial = sample_spatial_dims(dim);
         let (const_offset, dynamic_offset) = match spatial {
             Some(spatial) => {
@@ -385,9 +414,11 @@ pub(in crate::passes) fn lower_sample_compare_depth(
                 reference,
                 level,
                 const_offset,
+                grad,
+                min_lod,
             );
         } else {
-            push_image_sample(
+            push_image_sample_min_lod(
                 ctx,
                 &mut out,
                 v4,
@@ -397,7 +428,8 @@ pub(in crate::passes) fn lower_sample_compare_depth(
                 level,
                 false,
                 const_offset,
-                None,
+                grad,
+                min_lod,
             );
         }
         color
@@ -608,13 +640,16 @@ pub(in crate::passes) fn push_image_sample_dref(
     dref: Word,
     level: Option<SampleLevel>,
     const_offset: Option<Word>,
+    grad: Option<(Word, Word)>,
+    min_lod: Option<Word>,
 ) {
     let lod = match level {
+        _ if grad.is_some() => None,
         Some(SampleLevel::Explicit(lod)) => Some(lod),
         _ => (!matches!(ctx.stage, Stage::Fragment)).then(|| ctx.const_float(0.0)),
     };
     let bias = match level {
-        Some(SampleLevel::Bias(bias)) if lod.is_none() => Some(bias),
+        Some(SampleLevel::Bias(bias)) if lod.is_none() && grad.is_none() => Some(bias),
         _ => None,
     };
     let mut operands = vec![
@@ -629,8 +664,15 @@ pub(in crate::passes) fn push_image_sample_dref(
     if lod.is_some() {
         image_operands |= spirv::ImageOperands::LOD;
     }
+    if grad.is_some() {
+        image_operands |= spirv::ImageOperands::GRAD;
+    }
     if const_offset.is_some() {
         image_operands |= spirv::ImageOperands::CONST_OFFSET;
+    }
+    if min_lod.is_some() {
+        need_min_lod(ctx);
+        image_operands |= spirv::ImageOperands::MIN_LOD;
     }
     if !image_operands.is_empty() {
         operands.push(Operand::ImageOperands(image_operands));
@@ -640,12 +682,19 @@ pub(in crate::passes) fn push_image_sample_dref(
         if let Some(lod) = lod {
             operands.push(Operand::IdRef(lod));
         }
+        if let Some((dx, dy)) = grad {
+            operands.push(Operand::IdRef(dx));
+            operands.push(Operand::IdRef(dy));
+        }
         if let Some(offset) = const_offset {
             operands.push(Operand::IdRef(offset));
         }
+        if let Some(min_lod) = min_lod {
+            operands.push(Operand::IdRef(min_lod));
+        }
     }
     out.push(Instruction::new(
-        if lod.is_some() {
+        if lod.is_some() || grad.is_some() {
             Op::ImageSampleDrefExplicitLod
         } else {
             Op::ImageSampleDrefImplicitLod
@@ -655,6 +704,15 @@ pub(in crate::passes) fn push_image_sample_dref(
         operands,
     ));
 }
+fn need_min_lod(ctx: &mut Ctx) {
+    let wanted = Operand::Capability(spirv::Capability::MinLod);
+    if !ctx.module.capabilities.iter().any(|i| i.operands.first() == Some(&wanted)) {
+        ctx.module
+            .capabilities
+            .push(Instruction::new(Op::Capability, None, None, vec![wanted]));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::passes) fn push_image_sample_min_lod(
     ctx: &mut Ctx,
@@ -698,6 +756,7 @@ pub(in crate::passes) fn push_image_sample_min_lod(
         image_operands |= spirv::ImageOperands::CONST_OFFSET;
     }
     if min_lod.is_some() {
+        need_min_lod(ctx);
         image_operands |= spirv::ImageOperands::MIN_LOD;
     }
     if !image_operands.is_empty() {

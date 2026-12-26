@@ -182,13 +182,71 @@ fn install_settings(c: &CallerSettings) {
     STAGE_IN.with(|s| s.set(c.stage_in));
 }
 
+// A new thread does not take over its creator's quality of service. The plugin translates recorded variants ahead of time on
+// a utility queue (nvmtl_fcwarm_queue), two at a time; the translation threads ran at default priority all the same, and
+// after a translator update WindowServer's kept two of three cores busy for minutes while the desktop started. They follow
+// a low caller now. nvmtl_translate_hurry raises the ones running, for a caller that has to wait for one of them.
+#[cfg(target_os = "macos")]
+mod background {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    const QOS_CLASS_BACKGROUND: u32 = 0x09;
+    const QOS_CLASS_UTILITY: u32 = 0x11;
+    const SCHED_OTHER: i32 = 1;
+    #[repr(C)]
+    struct SchedParam { priority: i32, opaque: [u8; 4] }
+    extern "C" {
+        fn qos_class_self() -> u32;
+        fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+        fn pthread_self() -> *mut c_void;
+        fn pthread_setschedparam(thread: *mut c_void, policy: i32, param: *const SchedParam) -> i32;
+    }
+    static RUNNING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    /// The class a translation thread takes from this caller: only a low one.
+    pub fn class_of_caller() -> Option<u32> {
+        let class = unsafe { qos_class_self() };
+        (class == QOS_CLASS_UTILITY || class == QOS_CLASS_BACKGROUND).then_some(class)
+    }
+    /// Listed while it lives, so that hurry() never touches a thread that has ended.
+    pub struct Listed(Option<usize>);
+    pub fn enter(class: Option<u32>) -> Listed {
+        let Some(class) = class else { return Listed(None) };
+        let me = unsafe { pthread_set_qos_class_self_np(class, 0); pthread_self() as usize };
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push(me);
+        Listed(Some(me))
+    }
+    impl Drop for Listed {
+        fn drop(&mut self) {
+            if let Some(me) = self.0 { RUNNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| *t != me); }
+        }
+    }
+    pub fn hurry() {
+        let param = SchedParam { priority: 47, opaque: [0; 4] };
+        for t in RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            unsafe { pthread_setschedparam(*t as *mut c_void, SCHED_OTHER, &param); }
+        }
+    }
+}
+#[cfg(not(target_os = "macos"))]
+mod background {
+    pub fn class_of_caller() -> Option<u32> { None }
+    pub fn enter(_: Option<u32>) {}
+    pub fn hurry() {}
+}
+
+/// Raises the background translations that are running: somebody waits for one.
+#[no_mangle]
+pub extern "C" fn nvmtl_translate_hurry() { background::hurry(); }
+
 fn on_large_stack<R: Send>(stack_bytes: usize, f: impl FnOnce() -> R + Send) -> Result<R, String> {
     let settings = caller_settings();
+    let class = background::class_of_caller();
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .name("nvmtl-translate".into())
             .stack_size(stack_bytes)
             .spawn_scoped(scope, move || {
+                let _listed = background::enter(class);
                 install_settings(&settings);
                 f()
             })

@@ -6,7 +6,7 @@ fn is_gradient_family(name: &str) -> bool {
     name.split('.').any(|token| token.ends_with("_grad"))
 }
 
-fn sample_gradient_pair(
+pub(super) fn sample_gradient_pair(
     ctx: &Ctx,
     name: &str,
     arrayed: bool,
@@ -326,13 +326,15 @@ pub(in crate::passes) fn lower_sample(
                 .into(),
         );
     }
-    if is_int_tex && is_gradient_family(name) {
-        return Err(format!(
-            "{name} samples an integer texture, whose nearest-fetch emulation has no place for \
-             the gradient the call carries"
-        ));
-    }
-    if is_int_tex {
+    // The fetch below has no place for a gradient or a cube, and takes level 0 where the derivatives choose the level: those
+    // go to the real sampler, which reads an integer texture at the nearest texel as Metal wants.
+    let derived_level = ctx.stage == Stage::Fragment
+        && ctx.sampler_states.get(&samp).is_some_and(|state| {
+            state.mip_filter != crate::reflect::SamplerMipFilter::None
+                && state.min_filter == crate::reflect::SamplerFilter::Nearest
+                && state.mag_filter == crate::reflect::SamplerFilter::Nearest
+        });
+    if is_int_tex && !is_gradient_family(name) && dim != Dim::DimCube && !derived_level {
         if let Some(sampler_state) = ctx.sampler_states.get(&samp).copied() {
             let lod = match find_sample_lod(ctx, arrayed, args, &mut out) {
                 Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
@@ -392,22 +394,6 @@ pub(in crate::passes) fn lower_sample(
     let grad3 = sample_gradient_pair(ctx, name, arrayed, args, gradient_lanes)?;
     let min_lod = grad3.and_then(|(_, _, clamp)| clamp);
     let grad = grad3.map(|(dx, dy, _)| (dx, dy));
-    if min_lod.is_some() {
-        let has = ctx.module.capabilities.iter().any(|inst| {
-            matches!(
-                inst.operands.first(),
-                Some(Operand::Capability(spirv::Capability::MinLod))
-            )
-        });
-        if !has {
-            ctx.module.capabilities.push(Instruction::new(
-                Op::Capability,
-                None,
-                None,
-                vec![Operand::Capability(spirv::Capability::MinLod)],
-            ));
-        }
-    }
     let level = if grad.is_some() {
         None
     } else {
@@ -446,7 +432,7 @@ pub(in crate::passes) fn lower_sample(
         si,
         coord_for_sample,
         level,
-        is_int_tex,
+        is_int_tex && ctx.stage != Stage::Fragment,
         const_offset,
         grad,
         min_lod,

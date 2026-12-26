@@ -347,13 +347,11 @@ pub(crate) fn is_texture_atomic(name: &str) -> bool {
 pub(crate) fn air_image_intrinsic(name: &str) -> bool {
     is_image_sample_count_query(name)
         || is_texture_atomic(name)
-        || matches!(
-            name,
-            "air.calculate_unclamped_lod_texture_2d" | "air.calculate_clamped_lod_texture_2d"
-        )
         || any_prefix(
             name,
             &[
+                "air.calculate_unclamped_lod_",
+                "air.calculate_clamped_lod_",
                 "air.fence_texture",
                 "air.sample_texture",
                 "air.sample_depth",
@@ -632,6 +630,10 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
             "air.simd_prefix_exclusive_sum",
             "air.simd_prefix_inclusive_sum",
             "air.simd_sum",
+            "air.simd_product",
+            "air.simd_prefix_inclusive_product",
+            "air.simd_prefix_exclusive_product",
+            "air.nvmtl_simd_lane",
             "air.simd_or",
             "air.simd_xor",
             "air.simd_and",

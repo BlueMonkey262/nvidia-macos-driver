@@ -962,7 +962,9 @@ fn translate_native_no_retry_constructed_once(
     }
     let constructed = match primary {
         Ok(finished) => finished,
-        Err(emit_err) if rc.needs_raw_construction() => {
+        Err(emit_err)
+            if rc.needs_raw_construction() || is_access_width_mismatch(&emit_err) =>
+        {
             rc.construct_raw().map_err(|construction_error| {
                 format!("{emit_err}; raw construction failed: {construction_error}")
             })?
@@ -990,6 +992,12 @@ fn translate_native_no_retry_with_meta(
         passes::TransformOptions::default(),
     )
     .map(|finished| finished.bytes)
+}
+
+/// An access of another width than the buffer's element (one byte stored into a buffer of float4). The raw construction
+/// carries any width, so it is tried before such a shader is refused.
+fn is_access_width_mismatch(error: &str) -> bool {
+    error.contains("pointer-pointee and value-type contract")
 }
 
 fn emit_finish_primary_module(
@@ -1462,7 +1470,9 @@ fn translate_sanitized_with_meta_prevalidated_carrier(
     };
     let translated = match primary_finished {
         Ok(finished) => Ok(finished),
-        Err(emit_err) if rc.needs_raw_construction() => {
+        Err(emit_err)
+            if rc.needs_raw_construction() || is_access_width_mismatch(&emit_err) =>
+        {
             let constructed = rc.construct_raw().map_err(|construction_error| {
                 format!("{emit_err}; raw construction failed: {construction_error}")
             })?;

@@ -463,7 +463,7 @@ pub(in crate::passes) fn texture_dims(
     let names = air_names(&ctx.module);
     let write_textures = write_texture_operands(ctx, entry_idx, &names);
     let mut out = HashMap::default();
-    let mut direction_sampled: HashSet<Word> = HashSet::default();
+    let mut needs_cube: HashSet<Word> = HashSet::default();
     for blk in &ctx.module.functions[entry_idx].blocks {
         for inst in &blk.instructions {
             if inst.class.opcode != Op::FunctionCall {
@@ -475,9 +475,14 @@ pub(in crate::passes) fn texture_dims(
             let Some(name) = names.get(callee) else {
                 continue;
             };
-            if name.starts_with("air.sample_") || name.starts_with("air.gather_") {
+            // A read counts as well: the texture's view is a cube, and fetching from it as a 2D array gives zeros.
+            if name.starts_with("air.sample_")
+                || name.starts_with("air.gather_")
+                || name.starts_with("air.read_texture_cube")
+                || name.starts_with("air.read_depth_cube")
+            {
                 if let Some(Operand::IdRef(tex)) = inst.operands.get(1) {
-                    direction_sampled.insert(*tex);
+                    needs_cube.insert(*tex);
                 }
             }
             if !(name.starts_with("air.sample_texture")
@@ -541,7 +546,7 @@ pub(in crate::passes) fn texture_dims(
         }
     }
     for (tex, entry) in out.iter_mut() {
-        if entry.dim == Dim::DimCube && !entry.arrayed && !direction_sampled.contains(tex) {
+        if entry.dim == Dim::DimCube && !entry.arrayed && !needs_cube.contains(tex) {
             entry.dim = Dim::Dim2D;
             entry.arrayed = true;
         }

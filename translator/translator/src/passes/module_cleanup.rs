@@ -788,6 +788,8 @@ pub(super) fn add_needed_capabilities(ctx: &mut Ctx, variable_pointer_requiremen
                 i.class.opcode,
                 Op::GroupNonUniformIAdd
                     | Op::GroupNonUniformFAdd
+                    | Op::GroupNonUniformIMul
+                    | Op::GroupNonUniformFMul
                     | Op::GroupNonUniformSMin
                     | Op::GroupNonUniformUMin
                     | Op::GroupNonUniformFMin

@@ -1312,6 +1312,26 @@ pub(in crate::passes) fn lower_simd_op(
     if name.starts_with("air.simd_sum.") && args.len() == 1 {
         return lower_simd_sum(ctx, res, rty, args[0], GroupOperation::Reduce).map(Some);
     }
+    for (family, operation) in [
+        ("air.simd_product.", GroupOperation::Reduce),
+        ("air.simd_prefix_inclusive_product.", GroupOperation::InclusiveScan),
+        ("air.simd_prefix_exclusive_product.", GroupOperation::ExclusiveScan),
+    ] {
+        if name.starts_with(family) && args.len() == 1 {
+            return lower_simd_product(ctx, res, rty, args[0], operation).map(Some);
+        }
+    }
+    if name == crate::native::air_fill::LANE && args.is_empty() {
+        let mut insts = Vec::new();
+        let lane = subgroup_lane_index_u32(ctx, &mut insts);
+        insts.push(Instruction::new(
+            Op::BitwiseAnd,
+            Some(rty),
+            Some(res),
+            vec![Operand::IdRef(lane), Operand::IdRef(ctx.const_uint(31))],
+        ));
+        return Ok(Some(insts));
+    }
     if name.starts_with("air.simd_or.") && args.len() == 1 {
         return lower_simd_bitwise(
             ctx,
@@ -1518,11 +1538,11 @@ pub(in crate::passes) fn lower_one(
     if crate::air_intrinsics::is_texture_atomic(name) {
         return lower_atomic_texture(ctx, name, res, rty, args);
     }
-    if name == "air.calculate_unclamped_lod_texture_2d" {
-        return lower_calculate_lod_texture_2d(ctx, name, res, rty, args, 1);
+    if name.starts_with("air.calculate_unclamped_lod_") {
+        return lower_calculate_lod_texture(ctx, name, res, rty, args, 1);
     }
-    if name == "air.calculate_clamped_lod_texture_2d" {
-        return lower_calculate_lod_texture_2d(ctx, name, res, rty, args, 0);
+    if name.starts_with("air.calculate_clamped_lod_") {
+        return lower_calculate_lod_texture(ctx, name, res, rty, args, 0);
     }
     if name.starts_with("air.write_imageblock_slice_to_texture") {
         return lower_imageblock_slice_write(ctx, name, args, v4);
