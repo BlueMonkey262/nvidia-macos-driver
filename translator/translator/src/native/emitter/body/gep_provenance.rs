@@ -405,6 +405,9 @@ impl Emitter {
         )? {
             return Ok(None);
         }
+        // A composed GEP already counts from the root: handing the previous step over as well added it a second time, and a
+        // threadgroup counter at p + a + b was written at p + a + a + b.
+        let uncomposed = if was_composed { None } else { provenance.as_ref() };
         if self.emit_workgroup_scalar_vector_gep(
             name,
             addrspace,
@@ -412,7 +415,7 @@ impl Emitter {
             base_storage,
             base_pointee.as_ref(),
             base_is_param,
-            provenance.as_ref(),
+            uncomposed,
             &source_ty,
             &indices,
             instructions,
@@ -426,7 +429,7 @@ impl Emitter {
             base_storage,
             base_pointee.as_ref(),
             base_is_param,
-            provenance.as_ref(),
+            uncomposed,
             &source_ty,
             &indices,
             instructions,

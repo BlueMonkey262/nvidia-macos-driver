@@ -3387,3 +3387,45 @@ entry:
     // the neighbouring bytes stay as they are
     assert!(asm.contains("OpAtomicAnd") && asm.contains("OpAtomicOr"), "{asm}");
 }
+
+/// `atomic_fetch_add(L + i + j)`: a threadgroup pointer moved twice before the field is taken. The first step was added
+/// twice, so every histogram that clears or counts through a moved pointer was wrong (MPSImageHistogram among them).
+#[test]
+fn a_threadgroup_pointer_moved_twice_adds_each_step_once() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+%"struct.metal::_atomic" = type { i32 }
+
+define void @k(ptr addrspace(3) %L, i32 %i, i32 %j) {
+entry:
+  %a = zext i32 %i to i64
+  %b = zext i32 %j to i64
+  %p = getelementptr inbounds %"struct.metal::_atomic", ptr addrspace(3) %L, i64 %a
+  %q = getelementptr inbounds %"struct.metal::_atomic", ptr addrspace(3) %p, i64 %b
+  %r = getelementptr inbounds %"struct.metal::_atomic", ptr addrspace(3) %q, i64 0, i32 0
+  %o = tail call i32 @air.atomic.local.add.u.i32(ptr addrspace(3) %r, i32 1, i32 0, i32 1, i1 true)
+  ret void
+}
+
+declare i32 @air.atomic.local.add.u.i32(ptr addrspace(3), i32, i32, i32, i1)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"atomic_uint", !"air.arg_name", !"L"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!5 = !{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"j"}
+"#;
+    let spv = crate::translate_native_no_retry_constructed_with_options(
+        ll,
+        Stage::Kernel,
+        crate::passes::TransformOptions::default(),
+    )
+    .expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let body = &asm[asm.find("OpFunction ").expect("function")..];
+    // the thread position's own offset, and the two steps once in each index width
+    assert_eq!(body.matches("OpIAdd").count(), 3, "{body}");
+}
