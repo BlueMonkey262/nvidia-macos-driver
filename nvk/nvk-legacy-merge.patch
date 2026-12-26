@@ -1,0 +1,125 @@
+diff -u -r a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -393,6 +393,107 @@
+    return true;
+ }
+ 
++/* Loads from the same 16 bytes of a buffer become one, before each gets a limit of its own: the vectorizer that runs later
++ * cannot see through the limits. The header of a 4-bit K block in llama.cpp (two scales and twelve bytes of 6-bit ones)
++ * took five loads for every four numbers.
++ * The whole piece is read when any of it lies in the buffer, so up to 15 bytes behind an odd end can be touched; the
++ * buffer's memory is a multiple of 16 bytes, and nobody uses them unless their own load was outside. */
++struct bounded_piece {
++   nir_def *base, *bound, *var;
++   int64_t at;
++   nir_intrinsic_instr *first;
++   nir_def *val;
++};
++
++static bool
++merge_bounded_ssbo_loads(nir_shader *nir)
++{
++   bool progress = false;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_builder b = nir_builder_create(impl);
++      bool changed = false;
++
++      nir_foreach_block(block, impl) {
++         struct bounded_piece piece[32];
++         unsigned count = 0;
++
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
++            if (load->intrinsic != nir_intrinsic_load_global_bounded ||
++                !(nir_intrinsic_access(load) & ACCESS_CAN_REORDER) ||
++                (nir_intrinsic_access(load) & ACCESS_VOLATILE) ||
++                nir_intrinsic_align_mul(load) < 16 || load->def.bit_size < 8)
++               continue;
++
++            const unsigned in = nir_intrinsic_align_offset(load) % 16;
++            const unsigned size = load->num_components * load->def.bit_size / 8;
++            if (in + size > 16 || size == 16 || in % (load->def.bit_size / 8))
++               continue;
++
++            /* offset = var + at, in 32 bits */
++            nir_scalar var = nir_get_scalar(load->src[1].ssa, 0);
++            uint32_t at = 0;
++            while (nir_scalar_is_alu(var) && nir_scalar_alu_op(var) == nir_op_iadd) {
++               nir_scalar x = nir_scalar_chase_alu_src(var, 0);
++               nir_scalar y = nir_scalar_chase_alu_src(var, 1);
++               if (nir_scalar_is_const(x)) {
++                  nir_scalar t = x; x = y; y = t;
++               }
++               if (!nir_scalar_is_const(y))
++                  break;
++               at += nir_scalar_as_uint(y);
++               var = x;
++            }
++            if (var.def->num_components != 1 || var.def->bit_size != 32)
++               continue;
++            at -= in;
++
++            struct bounded_piece *p = NULL;
++            for (unsigned i = 0; i < count && !p; i++) {
++               if (piece[i].base == load->src[0].ssa && piece[i].bound == load->src[2].ssa &&
++                   piece[i].var == var.def && (uint32_t)piece[i].at == at)
++                  p = &piece[i];
++            }
++            if (!p) {
++               if (count == ARRAY_SIZE(piece)) {
++                  memmove(piece, piece + 1, sizeof(piece) - sizeof(piece[0]));
++                  count--;
++               }
++               piece[count++] = (struct bounded_piece) {
++                  .base = load->src[0].ssa, .bound = load->src[2].ssa, .var = var.def, .at = at, .first = load,
++               };
++               continue;
++            }
++
++            if (!p->val) {
++               nir_intrinsic_instr *first = p->first;
++               b.cursor = nir_before_instr(&first->instr);
++               nir_def *last = nir_iand_imm(&b, nir_usub_sat(&b, p->bound, nir_imm_int(&b, 1)), 0xfffffff0);
++               nir_def *offset = nir_umin(&b, nir_iadd_imm(&b, p->var, p->at), last);
++               p->val = nir_load_global(&b, 4, 32, nir_iadd(&b, p->base, nir_u2u64(&b, offset)),
++                                        .access = nir_intrinsic_access(first), .align_mul = 16);
++               nir_def *part = nir_extract_bits(&b, &p->val, 1, nir_intrinsic_align_offset(first) % 16 * 8,
++                                                first->num_components, first->def.bit_size);
++               nir_def_rewrite_uses(&first->def, part);
++               nir_instr_remove(&first->instr);
++            }
++            b.cursor = nir_before_instr(&load->instr);
++            nir_def *part = nir_extract_bits(&b, &p->val, 1, in * 8, load->num_components, load->def.bit_size);
++            nir_def_rewrite_uses(&load->def, part);
++            nir_instr_remove(&load->instr);
++            changed = true;
++         }
++      }
++
++      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
++   }
++
++   return progress;
++}
++
+ struct lower_ycbcr_state {
+    uint32_t set_layout_count;
+    struct vk_descriptor_set_layout * const *set_layouts;
+@@ -563,6 +664,13 @@
+       bool limit_offset = !rs->null_storage_buffer_descriptor && !rs->null_uniform_buffer_descriptor &&
+          rs->uniform_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT &&
+          rs->storage_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
++      const char *merge = getenv("NVK_MERGE_LOADS");   /* 0 = leave them apart */
++      if (limit_offset && !(merge && *merge == '0')) {
++         NIR_PASS(_, nir, nir_opt_copy_prop);
++         NIR_PASS(_, nir, nir_opt_constant_folding);
++         NIR_PASS(_, nir, nir_opt_cse);
++         NIR_PASS(_, nir, merge_bounded_ssbo_loads);
++      }
+       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                lower_bounded_ssbo_load, nir_metadata_none, &limit_offset);
+    }
