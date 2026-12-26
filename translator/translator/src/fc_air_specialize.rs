@@ -8,9 +8,14 @@ pub fn specialize_air_function_constants<'a>(
     let specialized = specialize_air_function_constants_unfolded(air_ll, values)?;
     // Fields a static initializer copies from the constants just supplied are folded too, so the branches they decide
     // are gone before translation instead of after it (crate::meta::fold_static_init_struct_fields).
-    Ok(match crate::meta::fold_static_init_struct_fields(&specialized) {
+    let folded = match crate::meta::fold_static_init_struct_fields(&specialized) {
         Some(folded) => Cow::Owned(folded),
         None => specialized,
+    };
+    if crate::env_vars::no_live_code() || values.is_empty() { return Ok(folded); }
+    Ok(match crate::live_code::only_live(&folded) {
+        Cow::Owned(live) => Cow::Owned(live),
+        Cow::Borrowed(_) => folded,
     })
 }
 

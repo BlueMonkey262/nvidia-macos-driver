@@ -59,6 +59,8 @@ mod cl_constant;
 use crate::spirv_module::Instruction;
 use crate::spirv_module::Module;
 use crate::spirv_module::Operand;
+pub(crate) fn strip_comment_of(line: &str) -> &str { lex::strip_comment(line) }
+
 pub(crate) fn lower_air_text(san_ll: &str) -> std::borrow::Cow<'_, str> {
     if let std::borrow::Cow::Owned(text) = stated_align::believe_what_holds(san_ll) {
         return std::borrow::Cow::Owned(lower_air_text_filled_first(&text).into_owned());
