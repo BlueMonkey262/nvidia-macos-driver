@@ -102,6 +102,7 @@ typedef int (*nvmtl_sampler_fn)(const char *, const char *, const char *, uint8_
 static nvmtl_sampler_fn xlate_sampler;
 typedef void (*nvmtl_tglen_fn)(const uint32_t *, uint32_t);
 static nvmtl_tglen_fn xlate_tglen;
+static void (*xlate_hurry)(void);   // raises the background translations that are running (nvmtl_fcwarm_join)
 typedef uint32_t (*nvmtl_stagein_fn)(const uint32_t *, uint32_t);
 static nvmtl_stagein_fn xlate_stagein;
 static _Thread_local BOOL g_translate_variant_forced;
@@ -173,6 +174,7 @@ static int nvmtl_xlate_ready(void) {
         xlate_stagein = (nvmtl_stagein_fn)dlsym(h, "nvmtl_translate_set_kernel_stage_in");
         if (!xlate_tglen) nvlog("translate: no nvmtl_translate_set_threadgroup_lengths in this translator — dynamic threadgroup memory stays unsized (MPS convolutions read zeros)");
         xlate_fc = (nvmtl_fc_fn)dlsym(h, "nvmtl_translate_fc");
+        xlate_hurry = (void (*)(void))dlsym(h, "nvmtl_translate_hurry");
         xlate_spec = (nvmtl_spec_fn)dlsym(h, "nvmtl_translate_spec");
         xlate_spec_apply = (nvmtl_spec_apply_fn)dlsym(h, "nvmtl_spec_apply");
         xlate_vrefs = (nvmtl_vrefs_fn)dlsym(h, "nvmtl_visible_refs");
@@ -1985,6 +1987,7 @@ static BOOL nvmtl_fcwarm_join(NSString *path) {
     os_unfair_lock_unlock(&gFcWarmLock);
     if (!g) return NO;
     if (waiting) { dispatch_group_leave(g); nvlog("fc warm-up: TOOK BACK a set nobody had started; translating it here"); return NO; }
+    if (xlate_hurry) xlate_hurry();   // it runs at utility priority: this thread's wait must not
     const long timedOut = dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_FCWARM_JOIN_SEC * NSEC_PER_SEC));
     nvlog("fc warm-up: JOINED the background translation%s", timedOut ? " - it did not finish in time, translating here" : "");
     return !timedOut;
