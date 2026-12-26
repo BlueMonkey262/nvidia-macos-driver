@@ -4614,6 +4614,7 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
             "(fmt %u depth %d) — NOT bound, the earlier pipeline keeps drawing", p->_p.cfmt, p->_p.has_depth, _passFmt, _passDepth);
     } else {
         nvmtl_vk_cmd_bind_pipeline(&_cb->_c, &p->_p);
+        [self nvmtlMoreViewports];
         static int told; if (!told++) nvlog("G12 a second pipeline was bound inside one encoder (first time in this process)");
     }
     if (_cb->_c.pt_open && _cb->_c.pt_pool) {
@@ -4960,9 +4961,13 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_begun) [self nvmtlMoreViewports];
 }
 // Viewport 0 is set by its own calls. A viewport without a scissor of its own is not cut.
+// NVK sends the card as many viewports as the pipeline of the moment has, and later only what changed. The others would be lost
+// when they were set beside a pipeline with one viewport, so this runs again for each pipeline and gives them another value first.
 - (void)nvmtlMoreViewports {
     const MTLViewport *v = _moreVP.bytes; const NSUInteger nv = _moreVP.length / sizeof *v;
     const MTLScissorRect *r = _moreSC.bytes; const NSUInteger nr = _moreSC.length / sizeof *r;
+    for (NSUInteger i = 0; i < nv; i++) nvmtl_vk_cmd_set_viewport_at(&_cb->_c, (uint32_t)i + 1, -3, -5, 0.5f, 0.25f, 0, 1);
+    for (NSUInteger i = 0; i < MAX(nv, nr); i++) nvmtl_vk_cmd_set_scissor_at(&_cb->_c, (uint32_t)i + 1, 3, 5, 7, 11);
     for (NSUInteger i = 0; i < nv; i++)
         nvmtl_vk_cmd_set_viewport_at(&_cb->_c, (uint32_t)i + 1, (float)v[i].originX, (float)v[i].originY, (float)v[i].width, (float)v[i].height, (float)v[i].znear, (float)v[i].zfar);
     for (NSUInteger i = 0; i < MAX(nv, nr); i++) {
@@ -8558,7 +8563,8 @@ static int nvp_fast_off(void) {
     NSMethodSignature *m = [NVMTLRenderCommandEncoder instanceMethodSignatureForSelector:sel]; if (!m) return;
     NSInvocation *inv = [NSInvocation invocationWithMethodSignature:m]; inv.selector = sel;
     const void *p = d.bytes; [inv setArgument:&p atIndex:2]; [inv setArgument:&l atIndex:3]; [inv setArgument:&st atIndex:4]; [inv setArgument:&i atIndex:5];
-    @synchronized (self) { if (!_keep) _keep = [NSMutableArray new]; [_keep addObject:d]; [_inv addObject:inv]; }
+    @synchronized (self) { [self nvpKeep:d]; }
+    [self forwardInvocation:inv];   // WAS: queued without its place among the calls, so every later queued call ran one too early
 }
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)s {
     NSMethodSignature *m = nvp_sig_cached(s);
