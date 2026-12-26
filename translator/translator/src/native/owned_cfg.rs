@@ -3731,6 +3731,8 @@ fn owned_group_non_uniform_error(
             | Op::GroupNonUniformShuffleDown
             | Op::GroupNonUniformIAdd
             | Op::GroupNonUniformFAdd
+            | Op::GroupNonUniformIMul
+            | Op::GroupNonUniformFMul
             | Op::GroupNonUniformFMin
             | Op::GroupNonUniformFMax
             | Op::GroupNonUniformSMin
@@ -3805,6 +3807,8 @@ fn owned_group_non_uniform_error(
             }
             Op::GroupNonUniformIAdd
             | Op::GroupNonUniformFAdd
+            | Op::GroupNonUniformIMul
+            | Op::GroupNonUniformFMul
             | Op::GroupNonUniformFMin
             | Op::GroupNonUniformFMax
             | Op::GroupNonUniformSMin
@@ -3819,6 +3823,7 @@ fn owned_group_non_uniform_error(
                 if result == value
                     && match opcode {
                         Op::GroupNonUniformFAdd
+                        | Op::GroupNonUniformFMul
                         | Op::GroupNonUniformFMin
                         | Op::GroupNonUniformFMax => {
                             matches!(scalar_type_shape(result, definitions), Some((Op::TypeFloat, _)))

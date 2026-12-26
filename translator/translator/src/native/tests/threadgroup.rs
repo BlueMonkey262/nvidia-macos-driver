@@ -192,7 +192,7 @@ declare void @air.simdgroup.barrier(i32, i32)
 }
 
 #[test]
-fn native_air_quad_sum_lowers_to_shuffle_xor_butterfly() {
+fn native_air_quad_sum_takes_only_the_threads_that_run() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define void @k(float %v, ptr addrspace(1) %out) {
@@ -222,12 +222,9 @@ declare float @air.quad_sum.f32(float)
         !asm.contains("OpCapability GroupNonUniformQuad"),
         "quad_sum must not require the GroupNonUniformQuad capability: {asm}"
     );
-    assert_eq!(
-        asm.matches("OpGroupNonUniformShuffleXor").count(),
-        2,
-        "{asm}"
-    );
-    assert_eq!(asm.matches("OpFAdd").count(), 2, "{asm}");
+    assert!(asm.contains("OpGroupNonUniformBallot"), "{asm}");
+    assert_eq!(asm.matches("OpFAdd").count(), 4, "{asm}");
+    assert_eq!(asm.matches("OpSelect").count(), 4, "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -272,13 +269,9 @@ declare i32 @air.quad_min.u.i32(i32)
     )
     .expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert_eq!(
-        asm.matches("OpGroupNonUniformShuffleXor").count(),
-        4,
-        "{asm}"
-    );
-    assert_eq!(asm.matches("OpUGreaterThan").count(), 2, "{asm}");
-    assert_eq!(asm.matches("OpULessThan").count(), 2, "{asm}");
+    assert!(asm.contains("OpGroupNonUniformBallot"), "{asm}");
+    assert_eq!(asm.matches("OpUGreaterThan ").count(), 4, "{asm}");
+    assert_eq!(asm.matches("OpULessThan ").count(), 4, "{asm}");
     assert!(!asm.contains("OpGroupNonUniformUMax"), "{asm}");
     assert!(!asm.contains("OpGroupNonUniformUMin"), "{asm}");
     if std::process::Command::new("spirv-val")
@@ -409,7 +402,7 @@ declare i1 @air.quad_is_first()
 }
 
 #[test]
-fn native_air_quad_all_lowers_to_four_lane_xor_butterfly() {
+fn native_air_quad_all_asks_only_the_threads_that_run() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define void @k(i32 %v, ptr addrspace(1) %out) {
@@ -437,14 +430,10 @@ declare i1 @air.quad_all(i1)
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("OpCapability GroupNonUniform"), "{asm}");
-    assert!(asm.contains("OpCapability GroupNonUniformShuffle"), "{asm}");
     assert!(!asm.contains("OpCapability GroupNonUniformVote"), "{asm}");
-    assert_eq!(
-        asm.matches("OpGroupNonUniformShuffleXor").count(),
-        2,
-        "{asm}"
-    );
-    assert!(asm.contains("OpBitwiseAnd"), "{asm}");
+    assert!(!asm.contains("OpGroupNonUniformShuffleXor"), "{asm}");
+    assert!(asm.contains("OpGroupNonUniformBallot"), "{asm}");
+    assert!(asm.contains("OpIEqual"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -455,7 +444,7 @@ declare i1 @air.quad_all(i1)
 }
 
 #[test]
-fn native_air_quad_any_lowers_to_four_lane_xor_butterfly() {
+fn native_air_quad_any_asks_only_the_threads_that_run() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define void @k(i32 %v, ptr addrspace(1) %out) {
@@ -483,14 +472,10 @@ declare i1 @air.quad_any(i1)
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("OpCapability GroupNonUniform"), "{asm}");
-    assert!(asm.contains("OpCapability GroupNonUniformShuffle"), "{asm}");
     assert!(!asm.contains("OpCapability GroupNonUniformVote"), "{asm}");
-    assert_eq!(
-        asm.matches("OpGroupNonUniformShuffleXor").count(),
-        2,
-        "{asm}"
-    );
-    assert!(asm.contains("OpBitwiseOr"), "{asm}");
+    assert!(!asm.contains("OpGroupNonUniformShuffleXor"), "{asm}");
+    assert!(asm.contains("OpGroupNonUniformBallot"), "{asm}");
+    assert!(asm.contains("OpINotEqual"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -3367,3 +3352,38 @@ declare i32 @air.atomic.local.add.u.i32(ptr addrspace(3), i32, i32, i32, i1)
 // group, so the launched set is already exactly Metal's - and the push constants the guard compared against
 // are pushed by only two of the four compute dispatch paths. An arm that had asked "does the plugin push
 // this region on every path it can be reached through" would have killed the pass before it was installed.
+
+/// `device r8unorm<float>*` or `device uchar*` into a buffer the rest of the kernel uses as float4.
+#[test]
+fn a_byte_stored_into_a_float4_buffer_takes_the_raw_construction() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+define void @k(ptr addrspace(1) %out, i32 %i) {
+entry:
+  %wide = zext i32 %i to i64
+  %slot = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %wide
+  store <4 x float> zeroinitializer, ptr addrspace(1) %slot, align 16
+  %next = getelementptr inbounds <4 x float>, ptr addrspace(1) %slot, i64 1
+  %byte = trunc i32 %i to i8
+  store i8 %byte, ptr addrspace(1) %next, align 1
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+    let spv = crate::translate_native_no_retry_constructed_with_options(
+        ll,
+        Stage::Kernel,
+        crate::passes::TransformOptions::default(),
+    )
+    .expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    // the neighbouring bytes stay as they are
+    assert!(asm.contains("OpAtomicAnd") && asm.contains("OpAtomicOr"), "{asm}");
+}

@@ -241,6 +241,26 @@ pub(in crate::passes) fn lower_simd_sum(
     Ok(insts)
 }
 
+/// The scans run over the whole subgroup: right where it has 32 lanes like Metal's simdgroup, as on every NVIDIA card. A
+/// wider one cannot be cut into parts as lower_simd_sum does, since a product cannot be divided back out through a zero.
+pub(in crate::passes) fn lower_simd_product(
+    ctx: &mut Ctx,
+    result: Word,
+    result_type: Word,
+    value: Word,
+    operation: GroupOperation,
+) -> Result<Vec<Instruction>, String> {
+    let elem_ty = element_type(ctx, result_type);
+    let op = match type_def_of(ctx, elem_ty).map(|def| def.class.opcode) {
+        Some(Op::TypeFloat) => Op::GroupNonUniformFMul,
+        Some(Op::TypeInt) => Op::GroupNonUniformIMul,
+        _ => return Err("simd product element type is not numeric".to_string()),
+    };
+    let scope = ctx.const_uint(Scope::Subgroup as u32);
+    let operands = group_reduce_operands(ctx, scope, operation, value);
+    Ok(vec![Instruction::new(op, Some(result_type), Some(result), operands)])
+}
+
 pub(in crate::passes) fn lower_simd_bitwise(
     ctx: &mut Ctx,
     result: Word,
