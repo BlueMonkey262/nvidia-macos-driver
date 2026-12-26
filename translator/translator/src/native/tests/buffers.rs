@@ -14564,3 +14564,58 @@ declare { i32, float, i32, i32, i8 addrspace(1)*, i32, i32, <2 x float>, i1 } @a
     );
     tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
 }
+
+/// A read of one of two places in different buffers of words must read them: it came out as a constant zero, and with it
+/// every element of the first matrix in MPSGraph's product.
+#[test]
+fn native_select_between_places_in_two_word_buffers_reads_both() {
+    let ll = r#"
+target datalayout = "e-p:64:64:64"
+target triple = "air64_v28-apple-macosx26.7.0"
+define void @k(ptr addrspace(1) noundef "air-buffer-no-alias" %0, ptr addrspace(1) noundef "air-buffer-no-alias" %1, i32 noundef %2, ptr addrspace(1) noundef "air-buffer-no-alias" %3) {
+  %4 = zext i32 %2 to i64
+  %5 = load i32, ptr addrspace(1) %3, align 4
+  %c = icmp ult i32 %2, %5
+  %v = getelementptr inbounds <2 x i16>, ptr addrspace(1) %0, i64 %4
+  %u = load <2 x i16>, ptr addrspace(1) %v, align 4
+  %u0 = extractelement <2 x i16> %u, i64 0
+  %u1 = zext i16 %u0 to i64
+  %z = getelementptr inbounds <2 x i16>, ptr addrspace(1) %1, i64 1
+  %zz = load <2 x i16>, ptr addrspace(1) %z, align 4
+  %7 = getelementptr inbounds float, ptr addrspace(1) %0, i64 %u1
+  %8 = getelementptr <4 x float>, ptr addrspace(1) %1, i64 0, i64 0
+  %9 = select i1 %c, ptr addrspace(1) %7, ptr addrspace(1) %8
+  %10 = load float, ptr addrspace(1) %9, align 4
+  %11 = getelementptr inbounds float, ptr addrspace(1) %3, i64 %4
+  store float %10, ptr addrspace(1) %11, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 24, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"z"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"o"}
+"#;
+    let spv = crate::translate_native_no_retry_constructed_with_options(
+        ll,
+        Stage::Kernel,
+        crate::passes::TransformOptions::default(),
+    )
+    .expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let float_ty = asm
+        .lines()
+        .find(|l| l.contains("= OpTypeFloat 32"))
+        .and_then(|l| l.split_whitespace().next())
+        .expect("float type");
+    assert!(
+        asm.lines().any(|l| {
+            let mut words = l.split_whitespace().skip(2);
+            words.next() == Some("OpSelect") && words.next() == Some(float_ty)
+        }),
+        "{asm}"
+    );
+}
