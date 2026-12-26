@@ -106,8 +106,10 @@ cut_short() {
 # waits for a login window that keeps its process and shows a picture; then this start counts as good. Frames alone do not
 # count: nvaccel_iop_blank has the ones that were a single colour, and a black screen consists of those
 settle() {
-  local ws='' now frames blank i=0 crashed=0
+  local ws='' now frames blank i=0 crashed=0 awake
   trap cut_short TERM
+  # A screen that goes to sleep before its first picture shows none, and a working start counted as failed.
+  caffeinate -d -u -t 130 2>/dev/null & awake=$!
   # 23 rounds, and up to 120 while the same login window lives without a picture: after a driver update every shader is
   # translated again before the first one, which took longer than 23 s and counted a working start as failed
   while [ $i -lt 23 ] || { [ $i -lt 120 ] && [ $crashed = 0 ] && [ -n "$ws" ] && [ "$(pictures)" -le 0 ] && ! { [ "$1" = restarted ] && logged_in; }; }; do
@@ -118,6 +120,7 @@ settle() {
     [ $crashed = 0 ] && [ "$(pictures)" -gt 0 ] && seen=1
   done
   frames=$(pictures); blank=$(rd nvaccel_iop_blank)
+  kill "$awake" 2>/dev/null
   if [ $crashed = 0 ] && [ -n "$ws" ] && [ "$(pgrep -x -u _windowserver WindowServer)" = "$ws" ] && [ "$frames" -gt 0 ]; then
     echo 0 > "$TRIES"; say "the card draws the desktop ($frames frames with a picture so far)"
   elif [ "$1" = restarted ] && logged_in; then echo 0 > "$TRIES"; say "somebody logged in while this was checking; counted as working"
