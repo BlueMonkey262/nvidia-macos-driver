@@ -19,6 +19,7 @@ bool nvdec_run(Chan *c, const RmMem *sem, NvU32 *semval, const RmMem *status, un
 {
     const NvU32 *const from = c->segStart; const size_t words = (size_t)(c->cur - from);
     volatile NvU32 *const sv = sem->cpu; nvdec_status_s *const st = status->cpu;
+    bool hung = false;
     for (int i = 0; ; i++) {
         // a value of its own each time: a late completion of an earlier try must not pass for this one
         const NvU32 val = ++*semval;
@@ -36,8 +37,12 @@ bool nvdec_run(Chan *c, const RmMem *sem, NvU32 *semval, const RmMem *status, un
         const bool late = busy, cut = chan_resets(c, &busy) != before || late;
         if (done && !err && !cut && st->cycle_count) return true;
         // Nothing it is given later completes either, and freeing the channel then holds the RM's lock for good. Reset it,
-        // unless somebody just did: then it only has to be sent again.
-        if (!done && (!cut || i == TRIES - 1) && chan_reset(c)) return false;
+        // unless somebody just did: then it only has to be sent again. Once: a reset is for one channel, and when it is this
+        // one that hangs, the others' resets do not help anybody (three programs waited 18 s for each other).
+        if (!done && (!cut || hung || i == TRIES - 1)) {
+            if (chan_reset(c)) return false;
+            hung = false;
+        } else if (!done) hung = true;
         if (i == TRIES - 1 || chan_error(c) || (size_t)(c->end - c->cur) < words + 16) return done;
         ++*again;
         static _Atomic int said;
