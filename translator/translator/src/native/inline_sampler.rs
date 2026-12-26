@@ -86,7 +86,7 @@ pub(crate) fn lower_inline_sampler_constants(san_ll: &str) -> Cow<'_, str> {
 
 /// Only the sampling and gathering intrinsics take a sampler, and in all of them it is the one `ptr addrspace(2)`
 /// operand, so the constant is replaced only on a call line to one of them.
-fn is_sampling_call(line: &str) -> bool {
+pub(super) fn is_sampling_call(line: &str) -> bool {
     line.contains("call ")
         && (line.contains("@air.sample_")
             || line.contains("@air.gather_")

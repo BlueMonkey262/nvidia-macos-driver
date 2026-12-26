@@ -2619,9 +2619,10 @@ declare { float, i8 } @air.sample_compare_depth_2d_array.f32(ptr addrspace(1), p
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("OpImageSampleImplicitLod"), "{asm}");
+    // The sampler compares, once: the shader comparing its answer again gave the opposite.
+    assert!(asm.contains("OpImageSampleDrefImplicitLod"), "{asm}");
     assert!(asm.contains("OpConvertUToF"), "{asm}");
-    assert!(asm.contains("OpFOrdLessThanEqual"), "{asm}");
+    assert!(!asm.contains("OpFOrdLessThanEqual"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -4218,7 +4219,7 @@ fn native_gather_compare_depth_cube_runtime_sampler_is_a_dref_gather() {
 }
 
 #[test]
-fn native_gather_compare_depth_2d_known_normalized_sampler_compares_each_lane() {
+fn native_gather_compare_depth_2d_known_normalized_sampler_is_a_dref_gather() {
     let ll = gather_compare_ll(
         "air.gather_compare_depth_2d.f32",
         "depth2d",
@@ -4232,11 +4233,9 @@ fn native_gather_compare_depth_2d_known_normalized_sampler_compares_each_lane() 
     );
     state.compare_function = crate::reflect::SamplerCompareFunction::LessEqual;
     let (_, asm) = gather_compare_spv(&ll, "normalized", Some(state));
-    assert!(!asm.contains("OpImageDrefGather"), "{asm}");
-    assert_eq!(asm.matches("OpImageGather").count(), 1, "{asm}");
+    assert_eq!(asm.matches("OpImageDrefGather").count(), 1, "{asm}");
     assert!(asm.contains("ConstOffset"), "{asm}");
-    assert!(asm.contains("OpFOrdLessThanEqual"), "{asm}");
-    assert!(asm.contains("OpSelect"), "{asm}");
+    assert!(!asm.contains("OpFOrdLessThanEqual"), "{asm}");
 }
 
 #[test]

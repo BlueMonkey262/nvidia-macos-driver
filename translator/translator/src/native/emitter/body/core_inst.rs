@@ -2336,6 +2336,9 @@ impl Emitter {
                 if let LlType::Ptr(addrspace) = result_ty {
                     self.define_unmodeled_byte_pointer_value(&name, addrspace)?;
                 } else {
+                    if crate::env_vars::unmodeled_why() {
+                        eprintln!("[unmodeled-why] load {name} through {ptr_name} reads zero");
+                    }
                     let zero = self.const_null(&result_ty)?;
                     instructions.push(Self::inst(
                         Op::CopyObject,

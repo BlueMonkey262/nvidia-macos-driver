@@ -1252,7 +1252,7 @@ static void nvmtl_use_heap(NVMTLCommandBuffer *cb, id<MTLHeap> heap);
 static void *nvmtl_storage_view_for(NVMTLCommandBuffer *cb, NVMTLTexture *t, BOOL writes) {
     if (!t) return NULL;
     if (t->_stex) return [t nvview];
-    const MTLTextureUsage usage = (MTLTextureUsage)t->_usage;   // not -usage, which answers ShaderRead for Unknown
+    const MTLTextureUsage usage = (MTLTextureUsage)t->_usage;
     if (!writes || !cb || cb->_c.in_rp || t->_parent || (usage && !(usage & MTLTextureUsageShaderWrite))) return NULL;
     nvk_image *im = [t nvi];
     // a multisampled attachment gets a storage twin only for a tile function (NVMTL_TILE_SHADING=1, shaderStorageImageMultisample)
@@ -1914,7 +1914,14 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     }
     if (c) { if (p) [h nvmtlGiveRange:o length:c]; [h nvmtlReleaseSubAllocation:c]; }
 }
-- (MTLTextureUsage)usage { if (_usage) return (MTLTextureUsage)_usage; if (_parent) return [_parent usage]; return MTLTextureUsageShaderRead; }
+// A texture made with MTLTextureUsageUnknown may be used in every way, and answers so: Core Image takes only an input that
+// says ShaderRead and an output that says ShaderWrite, and SpriteKit makes both with Unknown (its filters drew nothing).
+// `_usage` keeps the 0 for our own decisions.
+- (MTLTextureUsage)usage {
+    if (_usage) return (MTLTextureUsage)_usage;
+    if (_parent) return [_parent usage];
+    return MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+}
 - (id<MTLBuffer>)buffer { return _backBuf ? _backBuf : _parent ? [_parent buffer] : nil; }
 - (NSUInteger)bufferOffset { return _backBuf ? _backOff : _parent ? [_parent bufferOffset] : 0; }
 - (NSUInteger)bufferBytesPerRow { return _backBuf ? _backBPR : _parent ? [_parent bufferBytesPerRow] : 0; }
@@ -2142,7 +2149,7 @@ static NVMTLTexture *nvmtl_texbuf_view(NVMTLTexture *t, MTLPixelFormat f) {
     if (!levels.length || levels.location >= self.mipmapLevelCount || levels.length > self.mipmapLevelCount - levels.location) return nil;
     if ([self nvi]->mtl_type == 9) return nvmtl_texbuf_view(self, f);
     NVMTLTexture *v = [NVMTLTexture new];
-    { NVMTLTexture *vp_ = _parent ? _parent : self; __atomic_fetch_add(&vp_->_nviews, 1, __ATOMIC_ACQ_REL); }  v->_parent = _parent ? _parent : self; v->_usage = [self usage];
+    { NVMTLTexture *vp_ = _parent ? _parent : self; __atomic_fetch_add(&vp_->_nviews, 1, __ATOMIC_ACQ_REL); }  v->_parent = _parent ? _parent : self; v->_usage = _usage || !_parent ? _usage : _parent->_usage;
     v->_q = _q; v->_fmt = f; v->_surf = _surf; v->_plane = _plane;
     v->_mips = (uint32_t)levels.length;
     v->_viewParent = self; v->_relativeLevel = (uint32_t)levels.location;
@@ -2195,7 +2202,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
     if (tt == MTLTextureType3D && [self nvi]->mtl_type == 7 && !slices.location) slices = NSMakeRange(0, 1);
     if (((tt == MTLTextureType1D || tt == MTLTextureType1DArray) && [self nvi]->mtl_type != (uint32_t)tt) || (tt == MTLTextureType2DMultisample && ([self nvi]->mtl_type != 4 && [self nvi]->mtl_type != 8)) || (tt == MTLTextureType2DMultisampleArray && [self nvi]->mtl_type != 8) || (([self nvi]->mtl_type == 4 || [self nvi]->mtl_type == 8) && tt != MTLTextureType2DMultisample && tt != MTLTextureType2DMultisampleArray) || (tt == MTLTextureType3D && [self nvi]->mtl_type != 7)) { nvlog("newTextureView: textureType %lu of a %u-typed texture — not carried", (unsigned long)tt, [self nvi]->mtl_type); return nil; }
     NVMTLTexture *v = [NVMTLTexture new];
-    { NVMTLTexture *vp_ = _parent ? _parent : self; __atomic_fetch_add(&vp_->_nviews, 1, __ATOMIC_ACQ_REL); }  v->_parent = _parent ? _parent : self; v->_usage = [self usage];  v->_q = _q; v->_fmt = f; v->_surf = _surf; v->_plane = _plane; v->_mips = (uint32_t)levels.length;
+    { NVMTLTexture *vp_ = _parent ? _parent : self; __atomic_fetch_add(&vp_->_nviews, 1, __ATOMIC_ACQ_REL); }  v->_parent = _parent ? _parent : self; v->_usage = _usage || !_parent ? _usage : _parent->_usage;  v->_q = _q; v->_fmt = f; v->_surf = _surf; v->_plane = _plane; v->_mips = (uint32_t)levels.length;
     v->_viewParent = self; v->_relativeLevel = (uint32_t)levels.location; v->_relativeSlice = (uint32_t)slices.location;
     v->_viewType = (uint32_t)tt; v->_viewSlices = (uint32_t)slices.length;
     v->_baseSlice = _baseSlice + (uint32_t)slices.location; v->_baseLevel = _baseLevel + (uint32_t)levels.location;
@@ -2736,8 +2743,11 @@ static NVMTLArgument *nvmtl_build_buffer_argument(NVMTLFunction *fn, NSUInteger 
         kindAt[src[@"field_offset"]] = [b[@"kind"] isEqualToString:@"EmbeddedArgBufferSampler"] ? @"sampler" : @"texture";
     }
     NSUInteger end = 0;
+    // Only this buffer's own fields make it an argument buffer. RealityKit refuses a plain struct member in one.
+    BOOL ownFields = NO;
     for (NSDictionary *f0 in refl[@"argument_buffer_fields"]) {
         if ([f0[@"buffer_index"] unsignedLongValue] != index) continue;
+        ownFields = YES;
         NVMTLStructMember *m = [NVMTLStructMember new];
         m->_offset = [f0[@"field_offset"] unsignedLongValue]; m->_argIndex = [f0[@"argument_index"] unsignedLongValue];
         NSString *mk = [bufKeyPrefix stringByAppendingFormat:@"%lu", (unsigned long)m->_argIndex];
@@ -2798,7 +2808,7 @@ static NVMTLArgument *nvmtl_build_buffer_argument(NVMTLFunction *fn, NSUInteger 
         if (a->_bufDataType == MTLDataTypeTexture || a->_bufDataType == MTLDataTypeSampler) a->_bufDataType = MTLDataTypeStruct;
     }
     a->_bufPtr = [NVMTLPointerType new]; a->_bufPtr->_dataType = MTLDataTypePointer; a->_bufPtr->_elem = a->_bufDataType; a->_bufPtr->_access = a->_access;
-    a->_bufPtr->_align = 16; a->_bufPtr->_size = a->_bufSize; a->_bufPtr->_isArgBuf = kindAt.count > 0 || [refl[@"argument_buffer_fields"] count] > 0; a->_bufPtr->_elemStruct = a->_bufStruct;
+    a->_bufPtr->_align = 16; a->_bufPtr->_size = a->_bufSize; a->_bufPtr->_isArgBuf = kindAt.count > 0 || ownFields; a->_bufPtr->_elemStruct = a->_bufStruct;
     return a;
 }
 NSArray<NVMTLArgument *> *nvmtl_arguments_for_function(NVMTLFunction *fn)
@@ -2837,6 +2847,13 @@ NSArray<NVMTLArgument *> *nvmtl_arguments_for_function(NVMTLFunction *fn)
                 a->_name = names[@"args"][[NSString stringWithFormat:@"sampler:%lu", (unsigned long)idx]] ?: [NSString stringWithFormat:@"sampler%lu", (unsigned long)idx];
                 [out addObject:a];
             }
+        }
+        // One light copy of the function for all its buffer arguments: the function itself keeps this list, so a pointer
+        // back to it would keep both alive for good.
+        NVMTLFunction *owner = nil;
+        for (NVMTLArgument *a in out) if (a->_type == MTLBindingTypeBuffer) {
+            if (!owner) { owner = [NVMTLFunction new]; owner->_fname = fn->_fname; owner->_stage = fn->_stage; owner->_air = fn->_air; owner->_fc = fn->_fc; owner->_refl = fn->_refl; }
+            a->_owner = owner;
         }
         [out sortUsingComparator:^NSComparisonResult(NVMTLArgument *x, NVMTLArgument *y) {
             if (x->_type != y->_type) return x->_type < y->_type ? NSOrderedAscending : NSOrderedDescending;
@@ -3306,6 +3323,12 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
     NSError *err = nil;
     id<MTLFunction> f = [self newFunctionWithDescriptor:desc error:&err];
     handler(f, err);
+}
+- (id<MTLFunction>)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)desc error:(NSError **)error {
+    return [self newFunctionWithDescriptor:desc error:error];
+}
+- (void)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)desc completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {
+    [self newFunctionWithDescriptor:desc completionHandler:handler];
 }
 - (NSArray<NSString *> *)externFunctionNames {
     NSSet<NSString *> *x = nvmtl_mtlb_extern_names(_raw);
@@ -4735,7 +4758,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     else {
     if (nvmtl_hz_bind_texture(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_FRAGMENT, (uint32_t)i, [nt nvsampleview])) nvlog("setFragmentTexture: bind FAILED");
     nvmtl_hz_bind_storage(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
-    if (!nt->_stex && (nt.usage & MTLTextureUsageShaderWrite)) {
+    if (!nt->_stex && (nt->_usage & MTLTextureUsageShaderWrite)) {
         // a fragment shader writing a texture that has no storage view writes the dummy: say which texture, once per shape
         // OpenGL rebinds every texture before each draw, and its textures carry ShaderWrite: this runs thousands of times
         // a frame, so the shape is a packed integer in a small table, with no string or object made per bind.
@@ -8167,6 +8190,24 @@ static void nvmtl_fps_after_commit(uint32_t surface) {
     if (!_scheduledHandlers) _scheduledHandlers = [NSMutableArray new];
     [_scheduledHandlers addObject:[h copy]];
     [_completionCondition unlock];
+}
+// Swift's `await commandBuffer.completed()` and `.scheduled()` end here (_MTLCommandBuffer's own private methods): the block runs
+// at once when that point has passed, and joins the handlers otherwise, also after the commit. Without them an await never returned.
+- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)h {
+    if (!h) return;
+    [_completionCondition lock];
+    const BOOL now = _completionReady;
+    if (!now) { if (!_handlers) _handlers = [NSMutableArray new]; [_handlers addObject:[h copy]]; _nHandlers++; }
+    [_completionCondition unlock];
+    if (now) h(self);
+}
+- (void)__waitUntilScheduledAsync:(MTLCommandBufferHandler)h {
+    if (!h) return;
+    [_completionCondition lock];
+    const BOOL now = _wasScheduled || _executionDone;
+    if (!now) { if (!_scheduledHandlers) _scheduledHandlers = [NSMutableArray new]; [_scheduledHandlers addObject:[h copy]]; }
+    [_completionCondition unlock];
+    if (now) h(self);
 }
 - (void)enqueue {
     @synchronized ([NVMTLCommandBuffer class]) {

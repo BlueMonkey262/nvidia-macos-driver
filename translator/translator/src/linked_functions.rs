@@ -1050,7 +1050,8 @@ pub fn specialize_visible_function_tables(
                         entries.push(function);
                     }
                 }
-                if entries.is_empty() {
+                // A table without any function is legal, every entry of it is null: its dispatcher only answers zero.
+                if entries.is_empty() && !pointer.table.entries.is_empty() {
                     return Err(format!(
                         "linked visible function table {} has no function matching indirect call type",
                         pointer.table.label()
@@ -2365,6 +2366,18 @@ fn dispatcher_definition(
         .collect::<Vec<_>>()
         .join(", ");
     let parameter_separator = if parameters.is_empty() { "" } else { ", " };
+    if entries.is_empty() {
+        let ret = if return_type == "void" {
+            "void".to_string()
+        } else {
+            format!("{return_type} {}", zero_of(return_type))
+        };
+        return Ok(format!(
+            "define internal {return_type} {global}(i32 %metal2vulkan_slot{}{}) {{\nentry:\n  ret {ret}\n}}\n",
+            parameter_separator,
+            parameters.join(", ")
+        ));
+    }
     let mut output = format!(
         "define internal {return_type} {global}(i32 %metal2vulkan_slot{}{}) {{\nentry:\n  switch i32 %metal2vulkan_slot, label %invalid [",
         parameter_separator,
@@ -3210,6 +3223,15 @@ declare i32 @add_one.MTL_VISIBLE_FN_REF(i32) section "air.externally_defined"
         .unwrap();
         let asm = crate::disassemble(&spv).unwrap();
         assert!(asm.contains("OpIAdd"), "{asm}");
+    }
+
+    #[test]
+    fn a_table_without_functions_answers_zero() {
+        let none = dispatcher_definition("d", &[], "<4 x float>", &["ptr addrspace(1)".to_string()]).unwrap();
+        assert!(none.contains("ret <4 x float> zeroinitializer"), "{none}");
+        assert!(!none.contains("phi"), "{none}");
+        let void = dispatcher_definition("d", &[], "void", &[]).unwrap();
+        assert!(void.contains("  ret void\n"), "{void}");
     }
 
     #[test]

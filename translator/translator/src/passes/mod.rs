@@ -25,31 +25,71 @@ pub enum Stage {
 /// `MTLStageInputOutputDescriptor`. Without it a stage-in member is read as an array of its own type at its natural size,
 /// which is wrong for any other stride (a float3 attribute at a 12-byte stride was read at 16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StageInFormat {
+pub enum StageInKind {
     Float,
-    Float2,
-    Float3,
-    Float4,
-    Int,
-    Int2,
-    Int3,
-    Int4,
-    UInt,
-    UInt2,
-    UInt3,
-    UInt4,
-    Half2,
-    Half4,
-    UChar4Normalized,
+    Half,
+    /// Integers of 8, 16 or 32 bits, and those read as 0..1 or -1..1.
+    Int(u32),
+    UInt(u32),
+    Snorm(u32),
+    Unorm(u32),
+    UnormBgra8,
+    Snorm1010102,
+    Unorm1010102,
+    FloatRg11b10,
+    FloatRgb9e5,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageInFormat {
+    pub kind: StageInKind,
+    pub lanes: u32,
 }
 
 impl StageInFormat {
-    pub fn bytes(self) -> u32 {
-        match self {
-            Self::Float | Self::Int | Self::UInt | Self::Half2 | Self::UChar4Normalized => 4,
-            Self::Float2 | Self::Int2 | Self::UInt2 | Self::Half4 => 8,
-            Self::Float3 | Self::Int3 | Self::UInt3 => 12,
-            Self::Float4 | Self::Int4 | Self::UInt4 => 16,
+    /// The format of an `MTLAttributeFormat` value.
+    pub fn from_metal(format: u32) -> Option<Self> {
+        use StageInKind as K;
+        let (kind, lanes) = match format {
+            1..=3 => (K::UInt(8), format + 1),
+            4..=6 => (K::Int(8), format - 2),
+            7..=9 => (K::Unorm(8), format - 5),
+            10..=12 => (K::Snorm(8), format - 8),
+            13..=15 => (K::UInt(16), format - 11),
+            16..=18 => (K::Int(16), format - 14),
+            19..=21 => (K::Unorm(16), format - 17),
+            22..=24 => (K::Snorm(16), format - 20),
+            25..=27 => (K::Half, format - 23),
+            28..=31 => (K::Float, format - 27),
+            32..=35 => (K::Int(32), format - 31),
+            36..=39 => (K::UInt(32), format - 35),
+            40 => (K::Snorm1010102, 4),
+            41 => (K::Unorm1010102, 4),
+            42 => (K::UnormBgra8, 4),
+            45 => (K::UInt(8), 1),
+            46 => (K::Int(8), 1),
+            47 => (K::Unorm(8), 1),
+            48 => (K::Snorm(8), 1),
+            49 => (K::UInt(16), 1),
+            50 => (K::Int(16), 1),
+            51 => (K::Unorm(16), 1),
+            52 => (K::Snorm(16), 1),
+            53 => (K::Half, 1),
+            54 => (K::FloatRg11b10, 3),
+            55 => (K::FloatRgb9e5, 3),
+            _ => return None,
+        };
+        Some(Self { kind, lanes })
+    }
+    /// How many 32-bit words an element touches.
+    pub fn words(self) -> u32 {
+        match self.kind {
+            StageInKind::Float => self.lanes,
+            StageInKind::Half => self.lanes.div_ceil(2),
+            StageInKind::Int(bits) | StageInKind::UInt(bits) | StageInKind::Snorm(bits) | StageInKind::Unorm(bits) => {
+                (self.lanes * bits).div_ceil(32)
+            }
+            _ => 1,
         }
     }
 }
@@ -79,7 +119,7 @@ pub struct StageInLayout {
     pub rate: u32,
 }
 
-pub const STAGE_IN_MAX_ATTRIBUTES: usize = 16;
+pub const STAGE_IN_MAX_ATTRIBUTES: usize = 31;
 pub const STAGE_IN_MAX_LAYOUTS: usize = 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

@@ -1494,6 +1494,8 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
         return b ? [b newTextureWithDescriptor:d offset:0 bytesPerRow:(NSUInteger)d.width * bpp] : nil;
     }
     if (nvmtl_alloc_blocked()) return nil;
+    if (!d.width || !d.height || !d.depth || !d.arrayLength) {   // NVK aborts on an empty image
+        nvlog("newTextureWithDescriptor: %lux%lux%lu, %lu layer(s): empty -> nil", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.depth, (unsigned long)d.arrayLength); return nil; }
     NVMTLTexture *t = [NVMTLTexture new];
     t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)NVMTL_SINCE(10.15, NSUInteger, d.hazardTrackingMode, 0) << MTLResourceHazardTrackingModeShift)
              | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
@@ -2704,8 +2706,9 @@ static NSString *nvmtl_tile_refusal(MTLTileRenderPipelineDescriptor *d) {
 }
 - (void)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
                                 completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)h {
-    NSError *e = nil; (void)[self newRenderPipelineStateWithTileDescriptor:d options:o reflection:NULL error:&e];
-    if (h) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ h(nil, nil, e); });
+    NSError *e = nil; MTLRenderPipelineReflection *r = nil;
+    id<MTLRenderPipelineState> p = [self newRenderPipelineStateWithTileDescriptor:d options:o reflection:&r error:&e];
+    if (h) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ h(p, r, e); });
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)h {
     MTLRenderPipelineDescriptor *snapshot = [d copy];
@@ -3263,6 +3266,12 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
 }
 - (id<MTLFence>)newFence {
     NVMTLFence *f = [NVMTLFence new]; f->_dev = self; return f;
+}
+// Without this Metal's own version answers, which reads its private layout out of the binding and crashes on ours.
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)binding {
+    NVMTLArgument *a = [(id)binding isKindOfClass:[NVMTLArgument class]] ? (NVMTLArgument *)(id)binding : nil;
+    if (!a || a->_type != MTLBindingTypeBuffer || !a->_owner) { nvlog("newArgumentEncoderWithBufferBinding: %s is not a buffer of one of our functions - nil", binding ? object_getClassName((id)binding) : "nil"); return nil; }
+    return [(id<MTLFunction>)a->_owner newArgumentEncoderWithBufferIndex:a->_index];
 }
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)args {
     if (!args.count) { nvlog("newArgumentEncoderWithArguments: 0 argument(s) -> nil"); return nil; }

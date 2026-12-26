@@ -2437,7 +2437,7 @@ fn load_stage_in_attribute(
     layout: crate::passes::StageInLayout,
 ) -> Result<Word, String> {
     use crate::passes::air_calls::GLSLstd450;
-    use crate::passes::{StageInFormat as F, StageInStep};
+    use crate::passes::{StageInKind as K, StageInStep};
     let uint_ty = ctx.ty_uint();
     let v3u = ctx.ty_vec_uint(3);
     let emit = |ctx: &mut Ctx, loads: &mut Vec<Instruction>, op: Op, ty: Word, operands: Vec<Operand>| {
@@ -2471,7 +2471,7 @@ fn load_stage_in_attribute(
     let offset_words = ctx.const_uint(attribute.offset / 4);
     let first = emit(ctx, loads, Op::IAdd, uint_ty, vec![Operand::IdRef(scaled), Operand::IdRef(offset_words)]);
 
-    let word_count = attribute.format.bytes() / 4;
+    let word_count = attribute.format.words();
     let ptr_ty = ctx.ty_ptr(StorageClass::StorageBuffer, uint_ty);
     let zero = ctx.const_uint(0);
     let mut words = Vec::new();
@@ -2489,74 +2489,120 @@ fn load_stage_in_attribute(
     let (element_ty, lanes) = scalar_or_vector_component_live(ctx, value_ty)
         .ok_or_else(|| format!("kernel stage_in attribute {} has a parameter type that is not a scalar or vector", attribute.attribute))?;
     let float_ty = ctx.ty_float();
-    let want_float = element_ty == float_ty;
-    let int_class = matches!(attribute.format, F::Int | F::Int2 | F::Int3 | F::Int4 | F::UInt | F::UInt2 | F::UInt3 | F::UInt4);
-    let signed_format = matches!(attribute.format, F::Int | F::Int2 | F::Int3 | F::Int4);
-    if int_class == want_float {
+    let want_float = is_float_type_live(ctx, element_ty);
+    let format = attribute.format;
+    if matches!(format.kind, K::Int(_) | K::UInt(_)) == want_float {
         return Err(format!(
             "kernel stage_in attribute {} is {:?} but the shader takes {}",
             attribute.attribute,
-            attribute.format,
+            format,
             if want_float { "floats" } else { "integers" }
         ));
     }
+    let sint_ty = ctx.ty_sint();
+    let ext = ctx.glsl();
+    // The bits `at..at + bits` of a word, as an unsigned or a signed number.
+    let field = |ctx: &mut Ctx, loads: &mut Vec<Instruction>, word: Word, at: u32, bits: u32, signed: bool| {
+        let ty = if signed { sint_ty } else { uint_ty };
+        let word = if signed { emit(ctx, loads, Op::Bitcast, sint_ty, vec![Operand::IdRef(word)]) } else { word };
+        if bits == 32 {
+            return word;
+        }
+        let (at, bits) = (ctx.const_uint(at), ctx.const_uint(bits));
+        let op = if signed { Op::BitFieldSExtract } else { Op::BitFieldUExtract };
+        emit(ctx, loads, op, ty, vec![Operand::IdRef(word), Operand::IdRef(at), Operand::IdRef(bits)])
+    };
+    // The same bits as a fraction of the largest number they hold; the lowest signed one is -1 too.
+    let fraction = |ctx: &mut Ctx, loads: &mut Vec<Instruction>, word: Word, at: u32, bits: u32, signed: bool| {
+        let number = field(ctx, loads, word, at, bits, signed);
+        let op = if signed { Op::ConvertSToF } else { Op::ConvertUToF };
+        let number = emit(ctx, loads, op, float_ty, vec![Operand::IdRef(number)]);
+        let largest = ctx.const_float(((1u32 << (bits - u32::from(signed))) - 1) as f32);
+        let value = emit(ctx, loads, Op::FDiv, float_ty, vec![Operand::IdRef(number), Operand::IdRef(largest)]);
+        if !signed {
+            return value;
+        }
+        let lowest = ctx.const_float(-1.0);
+        emit(ctx, loads, Op::ExtInst, float_ty, vec![
+            Operand::IdRef(ext),
+            Operand::LiteralExtInstInteger(GLSLstd450::FMax as u32),
+            Operand::IdRef(value),
+            Operand::IdRef(lowest),
+        ])
+    };
+    let half = |ctx: &mut Ctx, loads: &mut Vec<Instruction>, word: Word, lane: u32| {
+        let v2 = ctx.ty_vecf(2);
+        let pair = emit(ctx, loads, Op::ExtInst, v2, vec![
+            Operand::IdRef(ext),
+            Operand::LiteralExtInstInteger(GLSLstd450::UnpackHalf2x16 as u32),
+            Operand::IdRef(word),
+        ]);
+        emit(ctx, loads, Op::CompositeExtract, float_ty, vec![Operand::IdRef(pair), Operand::LiteralBit32(lane)])
+    };
     let mut components: Vec<Word> = Vec::new();
-    match attribute.format {
-        F::Float | F::Float2 | F::Float3 | F::Float4 => {
-            for w in &words {
-                components.push(emit(ctx, loads, Op::Bitcast, float_ty, vec![Operand::IdRef(*w)]));
+    for lane in 0..format.lanes.min(lanes.unwrap_or(1)) {
+        let place = |bits: u32| (words[(lane * bits / 32) as usize], lane * bits % 32);
+        components.push(match format.kind {
+            K::Float => emit(ctx, loads, Op::Bitcast, float_ty, vec![Operand::IdRef(words[lane as usize])]),
+            K::Half => half(ctx, loads, words[lane as usize / 2], lane % 2),
+            K::Int(bits) | K::UInt(bits) => {
+                let (word, at) = place(bits);
+                field(ctx, loads, word, at, bits, matches!(format.kind, K::Int(_)))
             }
-        }
-        F::Int | F::Int2 | F::Int3 | F::Int4 | F::UInt | F::UInt2 | F::UInt3 | F::UInt4 => {
-            let sint_ty = ctx.ty_sint();
-            let component_ty = if signed_format { sint_ty } else { uint_ty };
-            for w in &words {
-                if component_ty == uint_ty {
-                    components.push(*w);
-                } else {
-                    components.push(emit(ctx, loads, Op::Bitcast, component_ty, vec![Operand::IdRef(*w)]));
-                }
+            K::Snorm(bits) | K::Unorm(bits) => {
+                let (word, at) = place(bits);
+                fraction(ctx, loads, word, at, bits, matches!(format.kind, K::Snorm(_)))
             }
-            if element_ty != component_ty {
-                for c in components.iter_mut() {
-                    *c = emit(ctx, loads, Op::Bitcast, element_ty, vec![Operand::IdRef(*c)]);
-                }
+            K::UnormBgra8 => fraction(ctx, loads, words[0], [16, 8, 0, 24][lane as usize], 8, false),
+            K::Snorm1010102 | K::Unorm1010102 => {
+                let signed = format.kind == K::Snorm1010102;
+                fraction(ctx, loads, words[0], lane * 10, if lane == 3 { 2 } else { 10 }, signed)
             }
-        }
-        F::Half2 | F::Half4 => {
-            let v2 = ctx.ty_vecf(2);
-            let ext = ctx.glsl();
-            for w in &words {
-                let pair = emit(ctx, loads, Op::ExtInst, v2, vec![
-                    Operand::IdRef(ext),
-                    Operand::LiteralExtInstInteger(GLSLstd450::UnpackHalf2x16 as u32),
-                    Operand::IdRef(*w),
-                ]);
-                for lane in 0..2 {
-                    components.push(emit(ctx, loads, Op::CompositeExtract, float_ty, vec![Operand::IdRef(pair), Operand::LiteralBit32(lane)]));
-                }
+            K::FloatRg11b10 => {
+                // A half without its sign and with fewer digits.
+                let (bits, missing) = if lane == 2 { (10, 5) } else { (11, 4) };
+                let small = field(ctx, loads, words[0], lane * 11, bits, false);
+                let missing = ctx.const_uint(missing);
+                let whole = emit(ctx, loads, Op::ShiftLeftLogical, uint_ty, vec![Operand::IdRef(small), Operand::IdRef(missing)]);
+                half(ctx, loads, whole, 0)
             }
-        }
-        F::UChar4Normalized => {
-            let v4 = ctx.ty_vecf(4);
-            let ext = ctx.glsl();
-            let quad = emit(ctx, loads, Op::ExtInst, v4, vec![
-                Operand::IdRef(ext),
-                Operand::LiteralExtInstInteger(GLSLstd450::UnpackUnorm4x8 as u32),
-                Operand::IdRef(words[0]),
-            ]);
-            for lane in 0..4 {
-                components.push(emit(ctx, loads, Op::CompositeExtract, float_ty, vec![Operand::IdRef(quad), Operand::LiteralBit32(lane)]));
+            K::FloatRgb9e5 => {
+                let digits = field(ctx, loads, words[0], lane * 9, 9, false);
+                let digits = emit(ctx, loads, Op::ConvertUToF, float_ty, vec![Operand::IdRef(digits)]);
+                let exponent = field(ctx, loads, words[0], 27, 5, false);
+                // 2^(exponent - 24), as the bits of a float.
+                let bias = ctx.const_uint(127 - 24);
+                let exponent = emit(ctx, loads, Op::IAdd, uint_ty, vec![Operand::IdRef(exponent), Operand::IdRef(bias)]);
+                let place = ctx.const_uint(23);
+                let scale = emit(ctx, loads, Op::ShiftLeftLogical, uint_ty, vec![Operand::IdRef(exponent), Operand::IdRef(place)]);
+                let scale = emit(ctx, loads, Op::Bitcast, float_ty, vec![Operand::IdRef(scale)]);
+                emit(ctx, loads, Op::FMul, float_ty, vec![Operand::IdRef(digits), Operand::IdRef(scale)])
             }
-        }
+        });
     }
+    let held_ty = if want_float { float_ty } else if matches!(format.kind, K::Int(_)) { sint_ty } else { uint_ty };
     let wanted = lanes.unwrap_or(1) as usize;
     while components.len() < wanted {
         let fill = if components.len() == 3 { 1 } else { 0 };
-        let constant = if want_float { ctx.const_float(fill as f32) } else { ctx.const_int_of(element_ty, fill) };
+        let constant = if want_float { ctx.const_float(fill as f32) } else { ctx.const_int_of(held_ty, fill) };
         components.push(constant);
     }
-    components.truncate(wanted);
+    // The shader's own type: half, short and uchar parameters take the value narrowed.
+    if element_ty != held_ty {
+        let (width, signed) = match type_def_of(ctx, element_ty).map(|def| def.operands.clone()).as_deref() {
+            Some([Operand::LiteralBit32(width), rest @ ..]) => (*width, rest.first() == Some(&Operand::LiteralBit32(1))),
+            _ => return Err(format!("kernel stage_in attribute {} has a parameter of an unknown width", attribute.attribute)),
+        };
+        let op = match (want_float, width) {
+            (true, _) => Op::FConvert,
+            (false, 32) => Op::Bitcast,
+            (false, _) if signed => Op::SConvert,
+            (false, _) => Op::UConvert,
+        };
+        for c in components.iter_mut() {
+            *c = emit(ctx, loads, op, element_ty, vec![Operand::IdRef(*c)]);
+        }
+    }
     if lanes.is_none() {
         return Ok(components[0]);
     }

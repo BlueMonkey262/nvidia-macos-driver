@@ -4,12 +4,17 @@
 // With a third argument the retry's input text is written there, with a fourth the SPIR-V produced.
 use metal2vulkan::passes::{Stage, TransformOptions};
 
+// SAMPLES=n: the raster sample count of the pipeline
+fn options() -> TransformOptions {
+    TransformOptions { raster_sample_count: std::env::var("SAMPLES").ok().and_then(|n| n.parse().ok()), ..TransformOptions::default() }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let ll = std::fs::read_to_string(a.get(1).expect("file.ll")).expect("read");
     let st = match a.get(2).map(String::as_str).unwrap_or("fragment") {
         "vertex" => Stage::Vertex, "kernel" => Stage::Kernel, _ => Stage::Fragment };
-    let first = metal2vulkan::translate_native_no_retry_constructed_with_options(&ll, st, TransformOptions::default());
+    let first = metal2vulkan::translate_native_no_retry_constructed_with_options(&ll, st, options());
     match &first {
         Ok(v) => { println!("as written: OK ({} bytes)", v.len()); if let Some(p) = a.get(4) { std::fs::write(p, v).expect("write spv"); } return; }
         Err(e) => println!("as written: {e}"),
@@ -19,7 +24,7 @@ fn main() {
     let retry = inlined.as_deref().unwrap_or(&ll);
     if let Some(p) = a.get(3) { std::fs::write(p, retry).expect("write retry"); }
     match metal2vulkan::with_argument_buffer_samplers(|| {
-        metal2vulkan::translate_native_no_retry_constructed_with_options(retry, st, TransformOptions::default())
+        metal2vulkan::translate_native_no_retry_constructed_with_options(retry, st, options())
     }) {
         Ok(v) => { println!("retry: OK ({} bytes)", v.len()); if let Some(p) = a.get(4) { std::fs::write(p, &v).expect("write spv"); } }
         Err(e) => { println!("retry: {e}"); std::process::exit(1) }

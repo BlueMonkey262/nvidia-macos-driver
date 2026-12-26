@@ -173,6 +173,27 @@ impl Emitter {
                     }
                     return Ok(());
                 }
+                // Places in two different buffers have no pointer in common, but each can be read on its own: Apple's matrix
+                // product reads the matrix or, outside of it, a buffer of zeros. Given up here, the read was always zero.
+                let has_place = |value: &LlValue| {
+                    matches!(value, LlValue::Local(local)
+                        if self.raw_offsets.get(local).is_some_and(|raw| !raw.unmodelable))
+                };
+                if has_place(&true_value.value)
+                    && has_place(&false_value.value)
+                    && !self.pointer_phi_incoming_values.contains(&name)
+                {
+                    self.selected_pointers.insert(
+                        name,
+                        SelectedPointer {
+                            cond: cond_id,
+                            true_value: true_value.value,
+                            false_value: false_value.value,
+                            ty: result_ty,
+                        },
+                    );
+                    return Ok(());
+                }
                 self.define_unmodeled_byte_pointer_value(&name, addrspace)?;
                 return Ok(());
             }

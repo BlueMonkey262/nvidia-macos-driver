@@ -98,9 +98,8 @@ pub(in crate::passes) fn lower_gather_depth(
 /// [array,] compare_value[, offset])`. Operands: texture, sampler, coordinate-space flag, coord, [layer,] reference,
 /// then for the 2D forms `i1` + `<2 x i32>` offset (+ a trailing `i32`). The result is the four compare results in
 /// the gather footprint order, which is the same in Metal and Vulkan (x = (u0,v1), y = (u1,v1), z = (u1,v0),
-/// w = (u0,v0)), so no swizzle. With a runtime sampler (its compare function comes with the Vulkan sampler) it is
-/// `OpImageDrefGather`; with a sampler whose state the translator knows (constexpr samplers, compared in the shader as
-/// `air.sample_compare_depth` does) the plain gather of component 0 is compared lane by lane.
+/// w = (u0,v0)), so no swizzle. It is `OpImageDrefGather`, the
+/// compare function coming with the Vulkan sampler; pixel coordinates are gathered plainly and compared lane by lane.
 pub(in crate::passes) fn lower_gather_compare_depth(
     ctx: &mut Ctx,
     name: &str,
@@ -166,6 +165,10 @@ pub(in crate::passes) fn lower_gather_compare_depth(
                 "air.gather_compare_depth requires a sampler with comparison enabled".into(),
             );
         }
+    }
+    // Another sampler compares by itself, also one the shader declares (see `lower_sample_compare_depth`).
+    if let Some(state) = sampler_state.filter(|state| state.uses_pixel_coordinates()) {
+        use crate::reflect::SamplerCompareFunction as Cmp;
         // Gather the raw depths (component 0), then compare each lane: reference OP texel.
         let v4f = ctx.ty_vecf(4);
         let depths = ctx.module.fresh_id();
