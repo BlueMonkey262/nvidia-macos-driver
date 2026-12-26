@@ -3311,6 +3311,12 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
     id<MTLFunction> f = [self newFunctionWithDescriptor:desc error:&err];
     handler(f, err);
 }
+- (id<MTLFunction>)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)desc error:(NSError **)error {
+    return [self newFunctionWithDescriptor:desc error:error];
+}
+- (void)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)desc completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {
+    [self newFunctionWithDescriptor:desc completionHandler:handler];
+}
 - (NSArray<NSString *> *)externFunctionNames {
     NSSet<NSString *> *x = nvmtl_mtlb_extern_names(_raw);
     return x.count ? x.allObjects : (_externs ?: @[]);
@@ -8171,6 +8177,24 @@ static void nvmtl_fps_after_commit(uint32_t surface) {
     if (!_scheduledHandlers) _scheduledHandlers = [NSMutableArray new];
     [_scheduledHandlers addObject:[h copy]];
     [_completionCondition unlock];
+}
+// Swift's `await commandBuffer.completed()` and `.scheduled()` end here (_MTLCommandBuffer's own private methods): the block runs
+// at once when that point has passed, and joins the handlers otherwise, also after the commit. Without them an await never returned.
+- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)h {
+    if (!h) return;
+    [_completionCondition lock];
+    const BOOL now = _completionReady;
+    if (!now) { if (!_handlers) _handlers = [NSMutableArray new]; [_handlers addObject:[h copy]]; _nHandlers++; }
+    [_completionCondition unlock];
+    if (now) h(self);
+}
+- (void)__waitUntilScheduledAsync:(MTLCommandBufferHandler)h {
+    if (!h) return;
+    [_completionCondition lock];
+    const BOOL now = _wasScheduled || _executionDone;
+    if (!now) { if (!_scheduledHandlers) _scheduledHandlers = [NSMutableArray new]; [_scheduledHandlers addObject:[h copy]]; }
+    [_completionCondition unlock];
+    if (now) h(self);
 }
 - (void)enqueue {
     @synchronized ([NVMTLCommandBuffer class]) {
