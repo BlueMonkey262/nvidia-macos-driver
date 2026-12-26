@@ -2476,6 +2476,8 @@ declare <4 x float> @air.fast_powr.v4f32(<4 x float>, <4 x float>)
     assert!(asm.contains(" Cosh "), "{asm}");
     assert!(!asm.contains(" Tanh "), "{asm}");
     assert!(asm.contains(" Exp2 "), "{asm}");
+    // tanh of a large number is 1, not inf / inf
+    assert!(asm.contains("OpFOrdGreaterThan"), "{asm}");
     assert!(asm.contains(" Asinh "), "{asm}");
     assert!(asm.contains(" Acosh "), "{asm}");
     assert!(asm.contains(" Atanh "), "{asm}");
