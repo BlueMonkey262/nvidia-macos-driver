@@ -2224,6 +2224,7 @@ pub(super) fn build_stage_input(
         Stage::Kernel => kern.map(|meta| meta.embedded_textures.as_slice()),
     };
     register_embedded_textures(ctx, entry_idx, embedded_textures)?;
+    route_unnamed_texture_fields_through_heap(ctx, entry_idx, embedded_textures.unwrap_or_default());
     let embedded_samplers = match stage {
         Stage::Fragment => frag.map(|meta| meta.embedded_samplers.as_slice()),
         Stage::Vertex => vert.map(|meta| meta.embedded_samplers.as_slice()),
@@ -2635,6 +2636,85 @@ pub(in crate::passes) fn bindless_storage_heap_var(
     var
 }
 
+/// (texture handle, is it used by an atomic) for every texture intrinsic the entry calls.
+fn texture_handles(ctx: &Ctx, entry_idx: usize) -> HashMap<Word, bool> {
+    let names = air_names(&ctx.module);
+    let mut out: HashMap<Word, bool> = HashMap::default();
+    for inst in ctx.module.functions[entry_idx]
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|inst| inst.class.opcode == Op::FunctionCall)
+    {
+        let (Some(Operand::IdRef(callee)), Some(Operand::IdRef(handle))) =
+            (inst.operands.first(), inst.operands.get(1))
+        else {
+            continue;
+        };
+        if let Some(name) = names.get(callee) {
+            if crate::passes::air_calls::intrinsic_texture_shape(name).is_some() {
+                *out.entry(*handle).or_default() |= crate::air_intrinsics::is_texture_atomic(name);
+            }
+        }
+    }
+    out
+}
+
+fn atomic_texture_handle_in(
+    ctx: &Ctx,
+    entry_idx: usize,
+    root: Word,
+    bytes: &std::ops::Range<u64>,
+) -> bool {
+    let handles = texture_handles(ctx, entry_idx);
+    ctx.emit_sidecar.buffer_pointer_heap_loads.iter().any(|f| {
+        f.root == root && bytes.contains(&f.byte_offset) && handles.get(&f.id) == Some(&true)
+    })
+}
+
+/// A texture read out of a bound argument buffer that no `EmbeddedTexture` was given a binding for: a member of an array
+/// of structs (`Material m[64]`), or an array element an atomic works on. Its handle holds a heap slot like any other, so
+/// it becomes a device handle load, which takes the texture's shape and format from the intrinsics that use it.
+fn route_unnamed_texture_fields_through_heap(
+    ctx: &mut Ctx,
+    entry_idx: usize,
+    embedded: &[crate::meta::EmbeddedTexture],
+) {
+    if !crate::reflect::bindless_fixed_fields_on()
+        || ctx.emit_sidecar.buffer_pointer_heap_loads.is_empty()
+    {
+        return;
+    }
+    let handles = texture_handles(ctx, entry_idx);
+    let named = |f: &crate::emit_sidecar::BufferPointerHeapLoad, atomic: bool| {
+        embedded.iter().any(|tex| {
+            let start = u64::from(tex.field_offset);
+            let root = ctx.module.functions[entry_idx]
+                .parameters
+                .get(tex.buffer_param_index as usize)
+                .and_then(|parameter| parameter.result_id);
+            root == Some(f.root)
+                && !(atomic && tex.array_length.is_some())
+                && (start..start + 8 * u64::from(tex.array_length.unwrap_or(1)))
+                    .contains(&f.byte_offset)
+        })
+    };
+    let facts: Vec<(Word, Word)> = ctx
+        .emit_sidecar
+        .buffer_pointer_heap_loads
+        .iter()
+        .filter(|f| handles.get(&f.id).is_some_and(|&atomic| !named(f, atomic)))
+        .map(|f| (f.id, f.slot))
+        .collect();
+    for (id, slot) in facts {
+        ctx.emit_sidecar.buffer_pointer_field_loads.retain(|f| f.id != id);
+        ctx.emit_sidecar.buffer_pointer_dynamic_field_loads.retain(|f| f.id != id);
+        ctx.emit_sidecar
+            .device_handle_heap_loads
+            .push(crate::emit_sidecar::DeviceHandleHeapLoad { id, slot, sampler: false });
+    }
+}
+
 fn register_embedded_textures(
     ctx: &mut Ctx,
     entry_idx: usize,
@@ -2653,6 +2733,11 @@ fn register_embedded_textures(
         if tex.array_length == Some(0) {
             continue;
         }
+        // The plugin binds one texture per member, so the elements of an array after the first have no binding: an array's
+        // elements are read through the heap slot each one's handle names.
+        let bytes = u64::from(tex.field_offset)
+            ..u64::from(tex.field_offset) + 8 * u64::from(tex.array_length.unwrap_or(1));
+        let storage_array = tex.array_length.is_some() && tex.storage_format.is_some();
         let Some(buffer_root) = ctx.module.functions[entry_idx]
             .parameters
             .get(tex.buffer_param_index as usize)
@@ -2660,6 +2745,9 @@ fn register_embedded_textures(
         else {
             continue;
         };
+        if storage_array && atomic_texture_handle_in(ctx, entry_idx, buffer_root, &bytes) {
+            continue; // route_unnamed_texture_fields_through_heap gives it the format an atomic needs
+        }
         let (image_ty, runtime_specialization) = if let Some(format) = tex.storage_format {
             let (format, state) = ctx.specialize_storage_image_format(
                 tex.synthetic_texture_index,
@@ -2674,22 +2762,31 @@ fn register_embedded_textures(
             (ctx.ty_image(tex.dim, tex.arrayed, tex.comp), None)
         };
         if crate::reflect::bindless_fixed_fields_on()
-            && tex.storage_format.is_none()
-            && tex.array_length.is_none()
+            && (tex.storage_format.is_none() || storage_array)
         {
-            let off = u64::from(tex.field_offset);
             let heap_ids: std::collections::BTreeSet<Word> = ctx
                 .emit_sidecar
                 .buffer_pointer_heap_loads
                 .iter()
-                .filter(|f| f.root == buffer_root && f.byte_offset == off)
+                .filter(|f| f.root == buffer_root && bytes.contains(&f.byte_offset))
                 .map(|f| f.id)
                 .collect();
             let unrouted = ctx.emit_sidecar.buffer_pointer_field_loads.iter().any(|f| {
-                f.root == buffer_root && f.byte_offset == off && !heap_ids.contains(&f.id)
+                f.root == buffer_root && bytes.contains(&f.byte_offset) && !heap_ids.contains(&f.id)
             });
             if !heap_ids.is_empty() && !unrouted {
-                let heap = bindless_heap_var(ctx, image_ty, (tex.dim, tex.arrayed), tex.comp);
+                let shape = (tex.dim, tex.arrayed);
+                let heap = if storage_array {
+                    let ty = ctx.ty_storage_image(
+                        tex.dim,
+                        tex.arrayed,
+                        spirv::ImageFormat::Unknown,
+                        tex.comp,
+                    );
+                    bindless_storage_heap_var(ctx, ty, shape, tex.comp)
+                } else {
+                    bindless_heap_var(ctx, image_ty, shape, tex.comp)
+                };
                 let facts: Vec<crate::emit_sidecar::BufferPointerHeapLoad> = ctx
                     .emit_sidecar
                     .buffer_pointer_heap_loads

@@ -2248,6 +2248,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
 @end
 
 NSArray<NSDictionary *> *nvmtl_argbuf_fields(NVMTLFunction *function, NSUInteger ownerBufferIndex);
+static NSDictionary *nvmtl_argument_array_element(NSArray<NSDictionary *> *fields, NSUInteger index);
 NSArray<NSDictionary *> *nvmtl_air_argbuf_layout(NVMTLFunction *fn, NSUInteger bufferIndex, NSUInteger *size, NSUInteger *align);
 BOOL nvmtl_needs_visible_link(NSString *air, NSString *why);
 void nvmtl_fc_expect_link(int on);
@@ -2501,7 +2502,7 @@ static NSDictionary *nvmtl_ci_stitch_entry(NVMTLFunction *fn)
     NSUInteger airSize = 0, airAlign = 0;
     NSMutableArray *fields = [nvmtl_air_argbuf_layout(self, index, &airSize, &airAlign) mutableCopy];
     NSMutableSet *ids = [NSMutableSet set]; for (NSDictionary *f in fields) [ids addObject:f[@"argument_index"]];
-    for (NSDictionary *f in nvmtl_argbuf_fields(self, index)) if (![ids containsObject:@([f[@"argument_index"] unsignedLongValue])]) [fields addObject:f];
+    for (NSDictionary *f in nvmtl_argbuf_fields(self, index)) if (![ids containsObject:@([f[@"argument_index"] unsignedLongValue])] && !nvmtl_argument_array_element(fields, [f[@"argument_index"] unsignedLongValue])) [fields addObject:f];
     if (!fields.count && !airSize) { nvlog("newArgumentEncoderWithBufferIndex:%lu — %s declares no argument buffer there", (unsigned long)index, _fname.UTF8String); return nil; }
     NVMTLArgumentEncoder *e = [NVMTLArgumentEncoder new];
     e->_fields = fields; e->_fieldByIndex = nvmtl_index_argument_fields(fields);
@@ -2878,6 +2879,18 @@ NSDictionary *nvmtl_index_argument_fields(NSArray *fields) {
     }
     return [index copy];
 }
+// The field of element 1 and up of an array member (nvmtl_air_argbuf_walk gives an array one field, at its first index).
+static NSDictionary *nvmtl_argument_array_element(NSArray<NSDictionary *> *fields, NSUInteger index) {
+    for (NSDictionary *f in fields) {
+        const NSUInteger n = [f[@"count"] unsignedLongValue], first = [f[@"argument_index"] unsignedLongValue];
+        if (n < 2 || index < first || index - first >= n) continue;
+        NSMutableDictionary *g = [f mutableCopy];
+        g[@"argument_index"] = @(index);
+        g[@"field_offset"] = @([f[@"field_offset"] unsignedLongValue] + (index - first) * [f[@"stride"] unsignedLongValue]);
+        return g;
+    }
+    return nil;
+}
 @implementation NVMTLArgumentEncoder
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
 - (NSString *)label { return _label; }
@@ -2909,7 +2922,8 @@ NSDictionary *nvmtl_index_argument_fields(NSArray *fields) {
 }
 - (void)dealloc { free(_offAt); _offAt = NULL; }
 - (NSDictionary *)nvmtlFieldAt:(NSUInteger)index {
-    return _fieldByIndex[@(index)];
+    NSDictionary *f = _fieldByIndex[@(index)];
+    return f ?: nvmtl_argument_array_element(_fields, index);
 }
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)index {
     NVMTLBuffer *nb = (NVMTLBuffer *)b;
@@ -3000,8 +3014,14 @@ NSDictionary *nvmtl_index_argument_fields(NSArray *fields) {
                  for (NSDictionary *fd in _fields) { NSUInteger a = [fd[@"argument_index"] unsignedLongValue]; if (o[a] < 0) o[a] = (int64_t)[fd[@"field_offset"] unsignedLongValue]; }
                  _offN = mx + 1; _offAt = o; }
     }
-    if (!_offAt || index >= _offN || _offAt[index] < 0 || !_dst || !nvmtl_buf_cpu(_dst)) return NULL;
-    const NSUInteger fieldOffset = (NSUInteger)_offAt[index];
+    if (!_offAt || !_dst || !nvmtl_buf_cpu(_dst)) return NULL;
+    NSUInteger fieldOffset;
+    if (index < _offN && _offAt[index] >= 0) fieldOffset = (NSUInteger)_offAt[index];
+    else {
+        NSDictionary *f = nvmtl_argument_array_element(_fields, index);
+        if (!f) return NULL;
+        fieldOffset = [f[@"field_offset"] unsignedLongValue];
+    }
     const size_t size = _dst->_b.size;
     if (_dstOffset >= size || fieldOffset >= size - _dstOffset) return NULL;
     return (uint8_t *)nvmtl_buf_cpu(_dst) + _dstOffset + fieldOffset;

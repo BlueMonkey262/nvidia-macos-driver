@@ -2524,11 +2524,15 @@ BOOL nvmtl_air_grid_only(NVMTLFunction *fn)
     return r;
 }
 
-// One `air.struct_type_info` tuple: members of `i32 offset, i32 size, i32 count, !"type", !"name",
+// One `air.struct_type_info` tuple: members of `i32 offset, i32 element size, i32 count (0: no C array), !"type", !"name",
 // !"air.indirect_argument", leaf`. A leaf is either a node with the member's `air.location_index` (its [[id]] inside the
 // struct), or, for a nested struct - whose member starts with `!"air.struct_type_info", !child` - `i32 id`, the
 // struct's own [[id]]. An encoder addresses a nested member by its struct's id plus its id inside the struct, at the
 // struct's offset plus its own (Metal numbers ImageIO's xdr::colorTransformIn trc.lut 11 at byte 64 this way).
+// Arrays: `T t[n]` has n in the member; array<texture2d, n> and array<sampler, n> have it after the leaf's location index and
+// the size of the whole array in the member; other array<T, n> are a struct with one C array. A resource or constant array is
+// one field with a "count" and a "stride", so that an array of 500000 textures costs one entry; an array of structs is
+// written out, each struct taking as many ids as it has.
 static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUInteger baseId, NSUInteger baseOff, NSUInteger depth,
                                   NSUInteger bufferIndex, NSMutableArray *out)
 {
@@ -2543,10 +2547,24 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
             i++; continue;
         }
         const NSUInteger off = (NSUInteger)[[tok[j] substringFromIndex:4] integerValue], size = (NSUInteger)[[tok[j + 1] substringFromIndex:4] integerValue];
+        const NSUInteger n = (NSUInteger)MAX(1, [[tok[j + 2] substringFromIndex:4] integerValue]);
         NSString *ref = tok[j + 6], *name = [tok[j + 4] substringWithRange:NSMakeRange(2, tok[j + 4].length - 3)];
         if (child) {
-            if ([ref hasPrefix:@"i32 "]) nvmtl_air_argbuf_walk(nodes, child, baseId + (NSUInteger)[[ref substringFromIndex:4] integerValue],
-                                                               baseOff + off, depth + 1, bufferIndex, out);
+            if ([ref hasPrefix:@"i32 "]) {
+                const NSUInteger id0 = baseId + (NSUInteger)[[ref substringFromIndex:4] integerValue], first = out.count;
+                nvmtl_air_argbuf_walk(nodes, child, id0, baseOff + off, depth + 1, bufferIndex, out);
+                NSArray<NSDictionary *> *one = n > 1 ? [out subarrayWithRange:NSMakeRange(first, out.count - first)] : nil;
+                NSUInteger span = 0;
+                for (NSDictionary *f in one) span = MAX(span, [f[@"argument_index"] unsignedLongValue] + MAX(1ul, [f[@"count"] unsignedLongValue]) - id0);
+                if (one.count && n > 65536 / one.count) { nvlog("argument buffer: %lu structs of %lu members at [[id(%lu)]] - only the first can be encoded", (unsigned long)n, (unsigned long)one.count, (unsigned long)id0); one = nil; }
+                for (NSUInteger e = 1; one && e < n; e++)
+                    for (NSDictionary *f in one) {
+                        NSMutableDictionary *g = [f mutableCopy];
+                        g[@"argument_index"] = @([f[@"argument_index"] unsignedLongValue] + e * span);
+                        g[@"field_offset"] = @([f[@"field_offset"] unsignedLongValue] + e * size);
+                        [out addObject:g];
+                    }
+            }
         } else if ([ref hasPrefix:@"!"]) {
             NSString *leaf = nodes[ref]; NSInteger rel = leaf ? nvmtl_air_i32_after(leaf, @"air.location_index") : -1;
             NSString *kind = [leaf rangeOfString:@"!\"air.indirect_constant\""].location != NSNotFound ? @"constant"
@@ -2555,6 +2573,13 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
             if (rel >= 0) {
                 NSMutableDictionary *fld = [@{ @"buffer_index": @(bufferIndex), @"argument_index": @(baseId + (NSUInteger)rel), @"field_offset": @(baseOff + off),
                                                @"size": @(size), @"kind": kind, @"name": name } mutableCopy];
+                NSRange lr = [leaf rangeOfString:@"!\"air.location_index\", i32 "]; NSUInteger inLeaf = 1;
+                if (lr.location != NSNotFound) {
+                    NSArray<NSString *> *lt = [[leaf substringFromIndex:NSMaxRange(lr)] componentsSeparatedByString:@", "];
+                    if (lt.count > 1 && [lt[1] hasPrefix:@"i32 "]) inLeaf = (NSUInteger)MAX(1, [[lt[1] substringFromIndex:4] integerValue]);
+                }
+                if (inLeaf > 1 && n == 1) { fld[@"count"] = @(inLeaf); fld[@"stride"] = @(size / inLeaf); fld[@"size"] = @(size / inLeaf); }
+                else if (n > 1) { fld[@"count"] = @(n); fld[@"stride"] = @(size); }
                 // a pointer to another argument buffer (`constant Inner *p [[id(n)]]`): its own struct's members, so that
                 // -newArgumentEncoderForBufferAtIndex: can encode the buffer it points at
                 if (leaf && [leaf rangeOfString:@"!\"air.indirect_buffer\""].location != NSNotFound) {

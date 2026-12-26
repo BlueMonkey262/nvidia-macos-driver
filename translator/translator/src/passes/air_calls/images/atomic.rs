@@ -18,10 +18,10 @@ pub(in crate::passes) fn lower_atomic_texture(
     let (dim, arrayed) = intrinsic_texture_shape(name)
         .ok_or_else(|| format!("{name}: no texture shape in the intrinsic name"))?;
     if !matches!(dim, Dim::Dim1D | Dim::Dim2D | Dim::Dim3D | Dim::DimBuffer)
-        || (arrayed && dim != Dim::Dim2D)
+        || (arrayed && !matches!(dim, Dim::Dim1D | Dim::Dim2D))
     {
         return Err(format!(
-            "{name}: texture atomics exist on 1d, 2d, 2d_array and 3d only"
+            "{name}: texture atomics exist on 1d, 1d_array, 2d, 2d_array and 3d only"
         ));
     }
     let layer_n = usize::from(arrayed);
@@ -30,19 +30,24 @@ pub(in crate::passes) fn lower_atomic_texture(
     } else {
         (None, 1usize)
     };
-    let after_coord = coord_at + 1 + layer_n;
+    let trailing = match op.as_str() {
+        "load" | "store" => 2,
+        "compare_exchange_weak" => 5,
+        _ => 3,
+    };
+    // AIR passes a texel offset after the coordinate (and layer) of a 2D or 3D texture, as it does for reads and writes:
+    // (texture, <2 x i32> coord, [i32 layer,] <2 x i32> offset, <4 x i32> value, i32 order, i32 scope).
+    let offset_at = coord_at + 1 + layer_n;
+    let has_offset =
+        matches!(dim, Dim::Dim2D | Dim::Dim3D) && args.len() > offset_at + trailing;
+    let after_coord = offset_at + usize::from(has_offset);
     let value_at = match op.as_str() {
         "store" => value_at,
         "load" => None,
         "compare_exchange_weak" => Some(after_coord + 1),
         _ => Some(after_coord),
     };
-    let min_args = match op.as_str() {
-        "load" => after_coord + 2,
-        "store" => after_coord + 2,
-        "compare_exchange_weak" => after_coord + 5,
-        _ => after_coord + 3,
-    };
+    let min_args = after_coord + trailing;
     if args.len() < min_args {
         return Err(format!(
             "{name} expects at least {min_args} operands, got {}",
@@ -77,7 +82,24 @@ pub(in crate::passes) fn lower_atomic_texture(
     };
     let mut out = Vec::new();
     let layer = arrayed.then(|| args[coord_at + 1]);
-    let coord = build_fetch_coord(ctx, dim, arrayed, args[coord_at], layer, &mut out)?;
+    let mut position = args[coord_at];
+    if has_offset {
+        let (at, at_ty) =
+            coerce_image_coord32_typed(ctx, position, &mut out, "texture atomic coordinate")?;
+        let (offset, offset_ty) =
+            coerce_image_coord32_typed(ctx, args[offset_at], &mut out, "texture atomic offset")?;
+        if offset_ty != at_ty {
+            return Err(format!("{name} coordinate and offset shapes differ"));
+        }
+        position = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::IAdd,
+            Some(at_ty),
+            Some(position),
+            vec![Operand::IdRef(at), Operand::IdRef(offset)],
+        ));
+    }
+    let coord = build_fetch_coord(ctx, dim, arrayed, position, layer, &mut out)?;
     let uint = ctx.ty_uint();
     let elem = if signed { ctx.ty_sint() } else { uint };
     let lane0t =
