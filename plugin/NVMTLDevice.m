@@ -1494,6 +1494,8 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
         return b ? [b newTextureWithDescriptor:d offset:0 bytesPerRow:(NSUInteger)d.width * bpp] : nil;
     }
     if (nvmtl_alloc_blocked()) return nil;
+    if (!d.width || !d.height || !d.depth || !d.arrayLength) {   // NVK aborts on an empty image
+        nvlog("newTextureWithDescriptor: %lux%lux%lu, %lu layer(s): empty -> nil", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.depth, (unsigned long)d.arrayLength); return nil; }
     NVMTLTexture *t = [NVMTLTexture new];
     t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)NVMTL_SINCE(10.15, NSUInteger, d.hazardTrackingMode, 0) << MTLResourceHazardTrackingModeShift)
              | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
