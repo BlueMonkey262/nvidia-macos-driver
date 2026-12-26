@@ -294,7 +294,10 @@ pub(in crate::passes) fn lower_sample_compare_depth(
         args.get(5..).unwrap_or_default()
     };
     sample_args.extend_from_slice(trailing);
-    let hw_dref = sampler_state.is_none();
+    // The sampler compares, also one the shader declares itself: its object has the comparison switched on, so reading
+    // the depth through it and comparing here compared twice and gave the opposite answer (SceneKit: all in shadow).
+    // Only pixel coordinates are read without a sampler.
+    let hw_dref = !sampler_state.is_some_and(|state| state.uses_pixel_coordinates());
     let color = if let Some(state) = sampler_state.filter(|state| state.uses_pixel_coordinates()) {
         let lod = match find_sample_lod(ctx, arrayed, &sample_args, &mut out) {
             Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,

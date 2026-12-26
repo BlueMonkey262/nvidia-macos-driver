@@ -106,13 +106,7 @@ pub extern "C" fn nvmtl_translate_set_kernel_stage_in(words: *const u32, count: 
     if na as usize > out.attributes.len() { return 0; }
     for i in 0..na as usize {
         let Some(&[attribute, buffer_index, offset, fmt]) = take(4) else { return 0 };
-        let format = match fmt {
-            9 => F::UChar4Normalized, 25 => F::Half2, 27 => F::Half4,
-            28 => F::Float, 29 => F::Float2, 30 => F::Float3, 31 => F::Float4,
-            32 => F::Int, 33 => F::Int2, 34 => F::Int3, 35 => F::Int4,
-            36 => F::UInt, 37 => F::UInt2, 38 => F::UInt3, 39 => F::UInt4,
-            _ => return 0,
-        };
+        let Some(format) = F::from_metal(fmt) else { return 0 };
         out.attributes[i] = Some(StageInAttribute { attribute, buffer_index, offset, format });
     }
     let Some(&[nl]) = take(1) else { return 0 };
@@ -1246,7 +1240,7 @@ mod stage_in_tests {
     fn a_truncated_or_unsupported_stage_input_layout_is_refused_and_leaves_nothing_set() {
         let truncated = [1u32, 0, 1, 0];
         assert_eq!(nvmtl_translate_set_kernel_stage_in(truncated.as_ptr(), 4), 0);
-        let unsupported_format = [1u32, 0, 1, 0, 26, 0];
+        let unsupported_format = [1u32, 0, 1, 0, 43, 0];
         assert_eq!(nvmtl_translate_set_kernel_stage_in(unsupported_format.as_ptr(), 6), 0);
         let indexed_step = [1u32, 0, 1, 0, 30, 1, 1, 12, 7, 1];
         assert_eq!(nvmtl_translate_set_kernel_stage_in(indexed_step.as_ptr(), 10), 0);
