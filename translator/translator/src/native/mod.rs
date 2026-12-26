@@ -28,6 +28,7 @@ pub(crate) fn inline_all_internal_calls_for_retry(san_ll: &str) -> Option<String
     out
 }
 mod inline_sampler;
+mod sampler_array_index;
 mod sampler_table;
 pub(crate) mod ir;
 mod lex;
@@ -80,6 +81,7 @@ fn lower_air_text_filled(san_ll: &str) -> std::borrow::Cow<'_, str> {
     // first: older toolchains write a constexpr sampler as an integer in the call, which reflection and the sampler pass
     // only know in the metadata form
     let san_ll = sampler_table::lower_global_sampler_tables(san_ll);
+    let san_ll = sampler_array_index::lower_sampler_array_index(&san_ll);
     match inline_sampler::lower_inline_sampler_constants(&san_ll) {
         std::borrow::Cow::Borrowed(borrowed) => {
             std::borrow::Cow::Owned(lower_air_text_rest(borrowed).into_owned())
@@ -154,6 +156,10 @@ pub(crate) fn lower_air_text_owned(san_ll: String) -> String {
         std::borrow::Cow::Owned(filled) => filled,
     };
     let san_ll = match sampler_table::lower_global_sampler_tables(&san_ll) {
+        std::borrow::Cow::Borrowed(_) => san_ll,
+        std::borrow::Cow::Owned(lowered) => lowered,
+    };
+    let san_ll = match sampler_array_index::lower_sampler_array_index(&san_ll) {
         std::borrow::Cow::Borrowed(_) => san_ll,
         std::borrow::Cow::Owned(lowered) => lowered,
     };
