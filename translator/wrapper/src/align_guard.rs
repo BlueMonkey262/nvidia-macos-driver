@@ -2,10 +2,10 @@ use crate::buffer_addresses::TABLE_BINDING;
 use rspirv::{binary::Assemble, dr::{Instruction, Operand}, spirv::*};
 use std::collections::HashMap;
 
-fn id(o: &Operand) -> Option<u32> { if let Operand::IdRef(v) = o { Some(*v) } else { None } }
-fn lit(o: &Operand) -> Option<u32> { if let Operand::LiteralBit32(v) = o { Some(*v) } else { None } }
+pub(crate) fn id(o: &Operand) -> Option<u32> { if let Operand::IdRef(v) = o { Some(*v) } else { None } }
+pub(crate) fn lit(o: &Operand) -> Option<u32> { if let Operand::LiteralBit32(v) = o { Some(*v) } else { None } }
 
-fn scalar_align(ty: u32, defs: &HashMap<u32, Instruction>, depth: usize) -> Option<u32> {
+pub(crate) fn scalar_align(ty: u32, defs: &HashMap<u32, Instruction>, depth: usize) -> Option<u32> {
     if depth > 32 { return None; }
     let t = defs.get(&ty)?;
     match t.class.opcode {
