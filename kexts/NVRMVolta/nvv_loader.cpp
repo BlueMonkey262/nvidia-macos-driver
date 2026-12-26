@@ -142,6 +142,13 @@ struct FileImage {
     }
 };
 
+extern "C" bool nvv_desktop_failed(void)
+{
+    FileImage f; char c[2] = {0};
+    if (f.open(NVV_TRIES_PATH) || !f.size || !readAll(f.vp, f.ctx, c, 0, f.size > 1 ? 2 : 1)) return false;
+    return c[0] >= '1' && c[0] <= '9' && (c[0] >= '2' || (c[1] >= '0' && c[1] <= '9'));
+}
+
 static IOLock *gLoadLock;
 static int gState = -1;     // -1 not tried yet, otherwise the result
 

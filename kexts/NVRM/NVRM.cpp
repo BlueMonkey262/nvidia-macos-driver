@@ -1290,6 +1290,14 @@ void NVRM::autoGo(void *p0, wait_result_t)
             s->release(); thread_terminate(current_thread()); return;
         }
         if (earlyRelease) s->releaseBootHold("no NVIDIA display head can arm yet; arming continues for a later hotplug");
+#ifdef NVV_CORE580
+        if (nvv_desktop_failed()) {
+            LOG("auto-go: the last starts did not end with a working login window: macOS draws the desktop without the card (Repair in GPU Control turns it on again)");
+            s->setProperty("nvrm-display", "off: the last starts did not end with a working login window");
+            if (!earlyRelease) s->releaseBootHold("desktop off after failed starts");
+            s->release(); thread_terminate(current_thread()); return;
+        }
+#endif
         int k5 = -99, ag = -99, iop = -99;
         const int armed = nvrmArmDisplayStack(&ag, &k5, &iop) ? 1 : 0;
         char sum[160];

@@ -7,6 +7,11 @@
     "status": [
       "/Library/NullMoth/volta/gpu-status"
     ],
+    "repair": [
+      "/bin/bash",
+      "/Library/NullMoth/volta/volta_settings.sh",
+      "retry"
+    ],
     "power_limit": [
       "/bin/bash",
       "/Library/NullMoth/volta/volta_settings.sh",
@@ -53,6 +58,9 @@
     "repository": "BlueMonkey262/nvidia-macos-driver",
     "tag": "volta-"
   },
+  "restart_after": [
+    "repair"
+  ],
   "boot_args": [
     "nmgophz",
     "nmgopcur"

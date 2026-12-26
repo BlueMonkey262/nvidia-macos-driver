@@ -60,3 +60,7 @@ extern "C" void nv_release_file_va(nv_file_private_t *, NvBool);
 extern "C" nv_state_t *nv_get_state_ptr_from_nvfp(nv_file_private_t *);
 
 #define NVV_CORE_PATH "/Library/NullMoth/volta/core.img"
+// How many starts in a row did not end with a working login window. volta_settings.sh counts them; from two on the card
+// does not take the desktop, and macOS draws it itself. "Repair" in the control app clears it.
+#define NVV_TRIES_PATH "/Library/NullMoth/volta/desktop-tries"
+extern "C" bool nvv_desktop_failed(void);
