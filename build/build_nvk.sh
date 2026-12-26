@@ -23,7 +23,7 @@
 #   NVK_SYSROOT     x86_64 prefix holding lib/pkgconfig for zlib (and any other library the build needs)
 #   NVK_JOBS        parallel jobs (default 6)
 #   NVK_FLOOR       macOS deployment floor (default 15.0, the release)
-#   NVK_EXTRA_PATCHES  space-separated names of extra patches in nvk/ applied last (e.g. nvk-upstream-nak); Pascal behind NVRMLegacy: "nvk-legacy-rm nvk-legacy-kind-va nvk-wait-no-yield nvk-legacy-prio nvk-dropped-root-cache nvk-legacy-xmad nvk-legacy-loads nvk-legacy-texlat nvk-legacy-half nvk-legacy-banks nvk-legacy-crs nvk-legacy-sm-count nvk-legacy-piece-pages nvk-legacy-bounds nvk-legacy-sparse"
+#   NVK_EXTRA_PATCHES  space-separated names of extra patches in nvk/ applied last (e.g. nvk-upstream-nak); Pascal behind NVRMLegacy: "nvk-legacy-rm nvk-legacy-kind-va nvk-wait-no-yield nvk-legacy-prio nvk-dropped-root-cache nvk-legacy-xmad nvk-legacy-loads nvk-legacy-texlat nvk-legacy-half nvk-legacy-banks nvk-legacy-crs nvk-legacy-sm-count nvk-legacy-piece-pages nvk-legacy-bounds nvk-legacy-sparse nvk-legacy-copy"
 #   NVK_RM580       1 builds for the closed 580 core (kexts/NVRMVolta): the second argument is then the 580.196.11 tree, used as it is
 #   NVK_REF_EXPORTS optional file with the exported symbols to compare against (one name per line, sorted)
 #   NVK_NOUVEAU     1 builds the nouveau backend as well (nvk/nvk-nouveau-macos.patch, -Dnvk-macos-nouveau=true; docs/NVK-NOUVEAU.md) and puts the
