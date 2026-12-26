@@ -184,6 +184,12 @@ static void settings(void)
     if (f) fclose(f);
     open_part("settings");
     for (int i = 0; i < 3; i++) { key(names[i][0]); fputs(off[i] ? "false" : "true", stdout); }
+    bool limit = false;                                      /* the last line for a name counts, as in the plugin */
+    if ((f = fopen("/Library/GPUBundles/nvmtl/nvrm610.conf", "r"))) {
+        while (fgets(row, sizeof row, f)) if (!strncmp(row, "NVMTL_FPS_ADAPT=", 16)) limit = row[16] == '1';
+        fclose(f);
+    }
+    key("frame_limit"); fputs(limit ? "true" : "false", stdout);
     key("boost"); fputs(access(BOOST_OFF, F_OK) ? "true" : "false", stdout);
     close_part();
 }

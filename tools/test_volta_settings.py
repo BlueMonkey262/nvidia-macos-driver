@@ -27,6 +27,11 @@ case "$1 $2" in "--power-limit default"|"--power-limit 250") echo "250 W (defaul
     run("power-limit", "default"); run("set", "boost", "on"); assert not (d / "power-limit").exists() and not (d / "boost-off").exists()
     run("set", "h264_encoder", "off"); conf.write_text(conf.read_text() + "NVENCVT_OTHER=2\n"); run("set", "video_decoder", "off"); run("set", "h264_encoder", "on")
     assert conf.read_text() == "NVENCVT_OTHER=2\nNVENCVT_NO_DEC=1\n"
+    knobs = root / "Library/GPUBundles/nvmtl/nvrm610.conf"; knobs.parent.mkdir(parents=True)
+    old = "NVK_HOST_IMPORT=1\nNVMTL_FPS_ADAPT=0\n"; knobs.write_text(old)
+    for _ in range(2): assert run("set", "frame_limit", "on") == "frame_limit on" and knobs.read_text().count("NVMTL_FPS_ADAPT=1\n") == 1   # twice leaves one line
+    assert knobs.read_text().startswith("NVK_HOST_IMPORT=1\n# --- my settings") and "ADAPT=0" not in knobs.read_text()
+    run("set", "frame_limit", "off"); assert "ADAPT" not in knobs.read_text() and knobs.read_text().startswith("NVK_HOST_IMPORT=1\n")
     run("set", "nothing", "on", ok=False); run("set", "boost", "maybe", ok=False)
     run("install"); assert (d / "volta_settings.sh").exists(); run("remove"); assert not (d / "volta_settings.sh").exists()
 print("PASS")

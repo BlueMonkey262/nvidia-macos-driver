@@ -25,6 +25,12 @@
       "section": "Performance"
     },
     {
+      "id": "frame_limit",
+      "name": "Automatic frame rate limit",
+      "section": "Performance",
+      "takes_effect": "apps"
+    },
+    {
       "id": "h264_encoder",
       "name": "H.264 encoder",
       "section": "Video",
