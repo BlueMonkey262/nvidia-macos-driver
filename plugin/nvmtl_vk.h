@@ -285,6 +285,11 @@ void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p);
 int  nvmtl_vk_compute_pipeline_create(const void *cs, size_t n, nvk_pipeline *out);
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz);
 void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3]);
+/* A thread grid is up to 8 dispatches: the whole threadgroups and, for each axis that does not divide, its shorter last one
+ * (bit d of piece: the last one on axis d). gc = its threadgroups; 0 when there is no such piece. */
+int  nvmtl_vk_dispatch_piece(const uint32_t threads[3], const uint32_t tg[3], uint32_t piece, uint32_t gc[3]);
+/* The same dispatch when the GPU decides whether it runs: args[piece] at off holds that piece's threadgroups, or zeros. */
+void nvmtl_vk_cmd_dispatch_threads_masked(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3], nvk_buffer *const args[8], size_t off);
 /* the kernel name the next dispatch on this thread is logged under (NVMTL_DISPATCH_TIME) */
 void nvmtl_vk_dispatch_label(const char *name);
 /* the kernel's SPIR-V hash (FNV-1a, the profile and pipeline-key hash) the next dispatch on this thread is recorded under */

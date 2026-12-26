@@ -7200,7 +7200,14 @@ static void nvmtl_dt_collect(nvk_cmdbuf *c)
     free(c->dt); c->dt = NULL;
 }
 
-void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3])
+int nvmtl_vk_dispatch_piece(const uint32_t threads[3], const uint32_t tg[3], uint32_t piece, uint32_t gc[3])
+{
+    for (int d = 0; d < 3; d++) gc[d] = !tg[d] ? 0 : piece & (1u << d) ? threads[d] % tg[d] != 0 : threads[d] / tg[d];
+    if (gc[0] && gc[1] && gc[2]) return 1;
+    gc[0] = gc[1] = gc[2] = 0; return 0;
+}
+static void nvmtl_igw_note(nvk_cmdbuf *c, nvk_buffer *b, size_t off, const uint32_t tg[3]);
+static void nvmtl_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3], nvk_buffer *const *args, size_t off)
 {
     const int dt_slot = nvmtl_dt_begin(c, threads, tgIn);
     uint32_t tg[3], groups[3];
@@ -7211,20 +7218,27 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
     c->nobind = 0;
     int bound = 0;
     for (uint32_t mask = 0; mask < 8; mask++) {
-        uint32_t local[3], gc[3], tbase[3] = { 0, 0, 0 }, gbase[3] = { 0, 0, 0 }; int nonempty = 1;
+        uint32_t local[3], gc[3], tbase[3] = { 0, 0, 0 }, gbase[3] = { 0, 0, 0 };
+        if (!nvmtl_vk_dispatch_piece(threads, tg, mask, gc)) continue;
         for (int d = 0; d < 3; d++) {
-            uint32_t full = threads[d] / tg[d], tail = threads[d] % tg[d];
-            local[d] = tg[d]; gc[d] = 0;
-            if (!(mask & (1u << d))) gc[d] = full;
-            else if (!tail) nonempty = 0;
-            else { local[d] = tail; gc[d] = 1; tbase[d] = full * tg[d]; gbase[d] = full; }
-            if (!gc[d]) nonempty = 0;
+            const uint32_t full = threads[d] / tg[d];
+            local[d] = tg[d];
+            if (mask & (1u << d)) { local[d] = threads[d] % tg[d]; tbase[d] = full * tg[d]; gbase[d] = full; }
         }
-        if (!nonempty) continue;
         VkPipeline vp = nvmtl_compute_variant(p, local);
         if (!vp) { c->skipped++; continue; }
         pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp);
         if (!bound) { pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipelineLayout)p->layout, 0, g_heapSet ? 3 : 2, s, nvmtl_table_ubo() ? 2 : 0, c->dyn_out); bound = 1; }
+        if (args) {
+            uint32_t pc[12] = { threads[0], threads[1], threads[2], tbase[0], tbase[1], tbase[2], gbase[0], gbase[1], gbase[2], groups[0], groups[1], groups[2] };
+            pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES, pc);
+            nvmtl_fx_note_dispatch(c, p);
+            nvmtl_igw_note(c, args[mask], off, local);
+            pvkCmdDispatchIndirect(c->cb, (VkBuffer)args[mask]->buf, off);
+            nvmtl_order_barrier(c);
+            nvmtl_dwit_mark(c, c->fx.total);
+            continue;
+        }
         // Metal allows any group count per axis; Vulkan caps it (NVK: 0x7fffffff x 65535 x 65535, the width of the QMD
         // grid fields). Geekbench's OpenCL Face Detection dispatched past 65535 on y and NAK's nak_fill_qmd aborted the
         // process. Split into chunks and advance thread_base/threadgroup_base, which the translated kernel adds to
@@ -7239,11 +7253,11 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
         for (uint32_t z = 0; z < gc[2]; z += cap[2])
         for (uint32_t y = 0; y < gc[1]; y += cap[1])
         for (uint32_t x = 0; x < gc[0]; x += cap[0]) {
-            uint32_t off[3] = { x, y, z }, n[3];
-            for (int d = 0; d < 3; d++) n[d] = gc[d] - off[d] < cap[d] ? gc[d] - off[d] : cap[d];
+            uint32_t at[3] = { x, y, z }, n[3];
+            for (int d = 0; d < 3; d++) n[d] = gc[d] - at[d] < cap[d] ? gc[d] - at[d] : cap[d];
             uint32_t pc[12] = { threads[0], threads[1], threads[2],
-                                tbase[0] + off[0] * local[0], tbase[1] + off[1] * local[1], tbase[2] + off[2] * local[2],
-                                gbase[0] + off[0], gbase[1] + off[1], gbase[2] + off[2], groups[0], groups[1], groups[2] };
+                                tbase[0] + at[0] * local[0], tbase[1] + at[1] * local[1], tbase[2] + at[2] * local[2],
+                                gbase[0] + at[0], gbase[1] + at[1], gbase[2] + at[2], groups[0], groups[1], groups[2] };
             pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES, pc);
             nvmtl_fx_note_dispatch(c, p);
             pvkCmdDispatch(c->cb, n[0], n[1], n[2]);
@@ -7253,6 +7267,8 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
     }
     nvmtl_dt_end(c, dt_slot);
 }
+void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3]) { nvmtl_dispatch_threads(c, p, threads, tg, NULL, 0); }
+void nvmtl_vk_cmd_dispatch_threads_masked(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3], nvk_buffer *const args[8], size_t off) { nvmtl_dispatch_threads(c, p, threads, tg, args, off); }
 // Indirect grid witness (diagnostic builds; NVMTL_INDIRECT_WITNESS=0/1 overrides): before every indirect compute dispatch
 // the 12-byte grid it is about to read is copied ON THE GPU into a host-visible ring, so a device loss can print the grid
 // the hardware actually dispatched - not what the host thinks the buffer holds. A grid the game's own kernel wrote can be

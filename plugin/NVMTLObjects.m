@@ -6171,18 +6171,16 @@ static NSUInteger nvmtl_compute_maxt(void) { static NSUInteger v; if (!v) v = nv
     if (b) [_kbufs addObject:@[b, @(o), @(i)]];
 }
 - (void)concurrentDispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
-    _grid = grid; _tg = tg; _isCompute = YES; _armed = YES;
+    [self concurrentDispatchThreads:MTLSizeMake(grid.width * tg.width, grid.height * tg.height, grid.depth * tg.depth) threadsPerThreadgroup:tg];
 }
 - (void)concurrentDispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
-    MTLSize g = { (threads.width + tg.width - 1) / tg.width,
-                  (threads.height + tg.height - 1) / tg.height,
-                  (threads.depth + tg.depth - 1) / tg.depth };
-    [self concurrentDispatchThreadgroups:g threadsPerThreadgroup:tg];
+    _threads = threads; _tg = tg; _isCompute = YES; _armed = YES;
 }
-- (void)setBarrier {}
+- (void)setBarrier {}   // the commands of a buffer run one after another already
 - (void)clearBarrier {}
 - (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)i {
-    if (len) nvlog("indirect command setThreadgroupMemoryLength:%lu — dynamic threadgroup memory is not wired; IGNORED", (unsigned long)len);
+    if (!_tgMem) _tgMem = [NSMutableDictionary new];
+    _tgMem[@(i)] = @(len);
 }
 - (void)setStageInRegion:(MTLRegion)r {}
 - (void)setCullMode:(MTLCullMode)m { _cull = m; _hasCull = YES; }
@@ -6198,12 +6196,12 @@ static NSUInteger nvmtl_compute_maxt(void) { static NSUInteger v; if (!v) v = nv
     _ibuf = o->_ibuf; _ioff = o->_ioff; _itype = o->_itype; _baseVertex = o->_baseVertex; _indexed = o->_indexed; _armed = o->_armed;
     _cull = o->_cull; _hasCull = o->_hasCull; _winding = o->_winding; _hasWinding = o->_hasWinding; _fill = o->_fill; _hasFill = o->_hasFill;
     _clip = o->_clip; _hasClip = o->_hasClip; _ds = o->_ds; _bias = o->_bias; _slope = o->_slope; _clamp = o->_clamp; _hasBias = o->_hasBias;
-    _cps = o->_cps; _kbufs = [o->_kbufs mutableCopy]; _grid = o->_grid; _tg = o->_tg; _isCompute = o->_isCompute;
+    _cps = o->_cps; _kbufs = [o->_kbufs mutableCopy]; _tgMem = [o->_tgMem mutableCopy]; _threads = o->_threads; _tg = o->_tg; _isCompute = o->_isCompute;
 }
 - (void)reset {
     _ps = nil; [_vbufs removeAllObjects]; [_fbufs removeAllObjects]; _ibuf = nil; _armed = NO;
     _hasCull = _hasWinding = _hasFill = _hasClip = _hasBias = NO; _ds = nil;
-    _cps = nil; [_kbufs removeAllObjects]; _isCompute = NO;
+    _cps = nil; [_kbufs removeAllObjects]; [_tgMem removeAllObjects]; _isCompute = NO;
 }
 @end
 
@@ -7201,7 +7199,11 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
         if (!c->_armed || !c->_isCompute) continue;
         if (c->_cps) [self setComputePipelineState:c->_cps];
         for (NSArray *e in c->_kbufs) [self setBuffer:e[0] offset:[e[1] unsignedLongValue] atIndex:[e[2] unsignedLongValue]];
-        [self dispatchThreadgroups:c->_grid threadsPerThreadgroup:c->_tg];
+        for (NSNumber *k in c->_tgMem) [self setThreadgroupMemoryLength:c->_tgMem[k].unsignedIntegerValue atIndex:k.unsignedIntegerValue];
+        const MTLSize t = c->_threads, g = c->_tg;
+        if (!g.width || !g.height || !g.depth) continue;
+        if (t.width % g.width || t.height % g.height || t.depth % g.depth) [self dispatchThreads:t threadsPerThreadgroup:g];
+        else [self dispatchThreadgroups:MTLSizeMake(t.width / g.width, t.height / g.height, t.depth / g.depth) threadsPerThreadgroup:g];
         n++;
     }
     if (b->_recBuf && r.length <= UINT32_MAX && r.location <= UINT32_MAX) [self nvmtlGpuIcb:b loc:(uint32_t)r.location len:(uint32_t)r.length range:nil offset:0];
@@ -7211,22 +7213,31 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb; NVMTLBuffer *rb = (NVMTLBuffer *)ib;
     const uint32_t slots = b ? nvmtl_icb_slots(b->_cmds.count) : 0;
     if (!b || !rb || !slots || ioff + 8 > rb.length || (ioff & 3)) { nvlog("compute executeCommandsInBuffer:indirectBuffer: unusable arguments (icb %p, buffer %p, %u slot(s), offset %lu) - nothing runs", b, rb, slots, (unsigned long)ioff); return; }
-    NVMTLBuffer *sc = nvmtl_icb_scratch(slots);
-    if (!sc) { nvlog("compute executeCommandsInBuffer:indirectBuffer: scratch of %u records FAILED - nothing runs", slots); return; }
-    uint32_t *rec = (uint32_t *)sc.contents;
-    for (uint32_t i = 0; i < slots; i++) {
-        NVMTLIndirectCommand *c = b->_cmds[i];
-        if (c->_armed && c->_isCompute) nvmtl_icb_record_dispatch(rec + i * NVMTL_ICB_RECORD_WORDS, (uint32_t)c->_grid.width, (uint32_t)c->_grid.height, (uint32_t)c->_grid.depth);
+    NVMTLBuffer *sc[8] = { nil }; nvk_buffer *args[8] = { NULL };
+    for (uint32_t k = 0; k < 8; k++) {   // one set of records for each piece of a thread grid (nvmtl_vk_dispatch_piece)
+        for (uint32_t i = 0; i < slots; i++) {
+            NVMTLIndirectCommand *c = b->_cmds[i];
+            if (!c->_armed || !c->_isCompute) continue;
+            const uint32_t t[3] = { (uint32_t)c->_threads.width, (uint32_t)c->_threads.height, (uint32_t)c->_threads.depth }, g[3] = { (uint32_t)c->_tg.width, (uint32_t)c->_tg.height, (uint32_t)c->_tg.depth };
+            uint32_t gc[3];
+            if (!nvmtl_vk_dispatch_piece(t, g, k, gc)) continue;
+            if (!sc[k] && !(sc[k] = nvmtl_icb_scratch(slots))) { nvlog("compute executeCommandsInBuffer:indirectBuffer: scratch of %u records FAILED - nothing runs", slots); return; }
+            nvmtl_icb_record_dispatch((uint32_t *)sc[k].contents + i * NVMTL_ICB_RECORD_WORDS, gc[0], gc[1], gc[2]);
+        }
+        if (!sc[k]) continue;
+        nvmtl_retain_resource(_cb, sc[k]); args[k] = &sc[k]->_b;
     }
-    nvmtl_retain_resource(_cb, sc); nvmtl_retain_resource(_cb, rb);
-    if (nvmtl_vk_cmd_icb_mask(&_cb->_c, &sc->_b, &rb->_b, ioff, slots, NVMTL_ICB_ZERO_DISPATCH)) { nvlog("compute executeCommandsInBuffer:indirectBuffer: the range pass FAILED - nothing runs"); return; }
+    nvmtl_retain_resource(_cb, rb);
+    for (uint32_t k = 0; k < 8; k++)
+        if (args[k] && nvmtl_vk_cmd_icb_mask(&_cb->_c, args[k], &rb->_b, ioff, slots, NVMTL_ICB_ZERO_DISPATCH)) { nvlog("compute executeCommandsInBuffer:indirectBuffer: the range pass FAILED - nothing runs"); return; }
     NSUInteger n = 0;
     for (uint32_t i = 0; i < slots; i++) {
         NVMTLIndirectCommand *c = b->_cmds[i];
         if (!c->_armed || !c->_isCompute) continue;
         if (c->_cps) [self setComputePipelineState:c->_cps];
         for (NSArray *e in c->_kbufs) [self setBuffer:e[0] offset:[e[1] unsignedLongValue] atIndex:[e[2] unsignedLongValue]];
-        [self dispatchThreadgroupsWithIndirectBuffer:sc indirectBufferOffset:(NSUInteger)i * NVMTL_ICB_RECORD_BYTES threadsPerThreadgroup:c->_tg];
+        for (NSNumber *k in c->_tgMem) [self setThreadgroupMemoryLength:c->_tgMem[k].unsignedIntegerValue atIndex:k.unsignedIntegerValue];
+        [self nvmtlDispatchIndirect:nil args:args offset:(NSUInteger)i * NVMTL_ICB_RECORD_BYTES threads:c->_threads threadgroup:c->_tg];
         n++;
     }
     nvlog("compute executeCommandsInBuffer:indirectBuffer: %lu armed slot(s) of %u recorded as range-masked indirect dispatches", (unsigned long)n, slots);
@@ -7263,8 +7274,12 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
                          threadsPerThreadgroup:(MTLSize)tg {
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("dispatchThreadgroupsWithIndirectBuffer: nil"); return; }
-    [self nvmtlMarkSurfaceWrites];
     nvmtl_retain_resource(_cb, nb);
+    [self nvmtlDispatchIndirect:nb args:NULL offset:off threads:MTLSizeMake(0, 0, 0) threadgroup:tg];
+}
+// nb: the grid itself is the GPU's. args: the grid is known (threads), the GPU only says whether it runs.
+- (void)nvmtlDispatchIndirect:(NVMTLBuffer *)nb args:(nvk_buffer *const *)args offset:(NSUInteger)off threads:(MTLSize)threads threadgroup:(MTLSize)tg {
+    [self nvmtlMarkSurfaceWrites];
     // a pipeline with only compiled machine code has no Vulkan pipeline to run an indirect dispatch on
     if (_ps && _ps->_sassOnly) {
         [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
@@ -7280,7 +7295,8 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     nvmtl_cbt_kernel(_cb, selected->_function ? selected->_function->_fname.UTF8String : NULL);
     nvmtl_vk_dispatch_label(selected->_function ? selected->_function->_fname.UTF8String : NULL);
     nvmtl_vk_dispatch_key(nvmtl_function_spv_fnv(selected->_function), nvmtl_function_air_key(selected->_function));
-    nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &selected->_p, &nb->_b, off, l);
+    if (args) nvmtl_vk_cmd_dispatch_threads_masked(&_cb->_c, &selected->_p, (const uint32_t[3]){ (uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth }, l, args, off);
+    else nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &selected->_p, &nb->_b, off, l);
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
 }
 // Before an indirect dispatch, every texture the encoder declared with useResource:usage: is brought in for this command
