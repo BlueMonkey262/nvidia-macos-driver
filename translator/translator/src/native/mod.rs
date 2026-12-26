@@ -50,6 +50,7 @@ mod copy_memory_logical;
 mod stencil_export;
 mod punned_access_chain;
 mod short_access_chain;
+mod stated_align;
 mod wg_atomic;
 
 mod tir;
@@ -59,6 +60,13 @@ use crate::spirv_module::Instruction;
 use crate::spirv_module::Module;
 use crate::spirv_module::Operand;
 pub(crate) fn lower_air_text(san_ll: &str) -> std::borrow::Cow<'_, str> {
+    if let std::borrow::Cow::Owned(text) = stated_align::believe_what_holds(san_ll) {
+        return std::borrow::Cow::Owned(lower_air_text_filled_first(&text).into_owned());
+    }
+    lower_air_text_filled_first(san_ll)
+}
+
+fn lower_air_text_filled_first(san_ll: &str) -> std::borrow::Cow<'_, str> {
     let filled = air_fill::fill_missing_functions(san_ll);
     if let std::borrow::Cow::Owned(filled) = filled {
         return std::borrow::Cow::Owned(lower_air_text_filled(&filled).into_owned());
@@ -135,6 +143,10 @@ fn lower_air_text_rest_inner(san_ll: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(crate) fn lower_air_text_owned(san_ll: String) -> String {
+    let san_ll = match stated_align::believe_what_holds(&san_ll) {
+        std::borrow::Cow::Borrowed(_) => san_ll,
+        std::borrow::Cow::Owned(text) => text,
+    };
     let san_ll = match air_fill::fill_missing_functions(&san_ll) {
         std::borrow::Cow::Borrowed(_) => san_ll,
         std::borrow::Cow::Owned(filled) => filled,
