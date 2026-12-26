@@ -46,6 +46,9 @@ int main(int argc, char **argv)
     int any = 0;
     for (size_t i = 0; i < sizeof others / sizeof others[0]; i++) any |= nvmtl_app_profile_for(others[i], "com.apple.WindowServer", NULL) != NULL;
     arm("no other process gets it: WindowServer, Steam, a helper, another case, the Windows name, an empty name", !any);
+    const nvmtl_app_profile *jv = nvmtl_app_profile_for("java", NULL, NULL);
+    arm("java from any vendor holds the world's thread, and nothing else", jv && jv == nvmtl_app_profile_for("java", "net.java.openjdk.java", NULL) && jv->nknobs == 1
+        && !strcmp(jv->knobs[0].key, "NVMTL_HOLD_THREADS") && !jv->shader_from && !jv->os_version && !jv->noptin && !nvmtl_app_profile_for("javac", "", NULL));
     arm("a process with no name gets nothing", nvmtl_app_profile_for(NULL, "com.cdprojektred.cyberpunk.steam", NULL) == NULL);
     arm("NVMTL_APP_PROFILE=0 turns it off for the game itself", nvmtl_app_profile_for("Cyberpunk2077", "com.cdprojektred.cyberpunk.steam", "0") == NULL);
     arm("any other NVMTL_APP_PROFILE value leaves it on", nvmtl_app_profile_for("Cyberpunk2077", "com.cdprojektred.cyberpunk.steam", "1") == cp);

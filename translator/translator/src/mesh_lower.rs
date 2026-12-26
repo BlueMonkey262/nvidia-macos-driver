@@ -171,6 +171,22 @@ fn split_args(s: &str) -> Vec<String> {
     v
 }
 
+/// Replaces every use of the value `from` (a whole name: `%1` is not part of `%12`) by `to`. Which attributes stand between
+/// the type and the value differs between compilers: `nocapture` up to macOS 15, `captures(none)` in macOS 26.
+fn replace_value(line: &str, from: &str, to: &str) -> String {
+    let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$' | '-');
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find(from) {
+        let end = at + from.len();
+        out.push_str(&rest[..at]);
+        out.push_str(if rest[end..].starts_with(in_name) { from } else { to });
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn ty_val(arg: &str) -> (String, String) {
     let arg = arg.trim();
     let splat = arg.find(" splat (").filter(|_| arg.ends_with(')'));
@@ -197,7 +213,14 @@ fn ty_val(arg: &str) -> (String, String) {
         arg.rsplit(' ').next().unwrap_or("").to_string()
     };
     let mut ty = arg[..arg.len() - val.len()].trim().to_string();
-    for a in ["noundef", "nocapture", "readonly", "writeonly", "nonnull"] {
+    for a in [
+        "noundef",
+        "nocapture",
+        "captures(none)",
+        "readonly",
+        "writeonly",
+        "nonnull",
+    ] {
         while ty.ends_with(a) {
             ty = ty[..ty.len() - a.len()].trim().to_string();
         }
@@ -721,14 +744,7 @@ pub fn lower_mesh_linked(
             if t == "}" {
                 in_entry = false;
             } else {
-                for form in [
-                    format!("{out_ty} {mesh_value}"),
-                    format!("{out_ty} nocapture {mesh_value}"),
-                ] {
-                    for end in [",", ")"] {
-                        l = l.replace(&format!("{form}{end}"), &format!("{out_ty} %m2v.mesh{end}"));
-                    }
-                }
+                l = replace_value(&l, &mesh_value, "%m2v.mesh");
             }
         }
         let lt = l.trim_start();
@@ -1456,6 +1472,25 @@ mod mesh_lower_tests {
     use super::*;
     const M42: &str = include_str!("testdata/m42_mesh.ll");
     const OBJ: &str = include_str!("testdata/mesh_object.ll");
+
+    // macOS 26 writes captures(none) where macOS 15 wrote nocapture. The mesh handle then kept its name and every threadgroup
+    // stored over the start of the buffer, its own indirect draw arguments included.
+    #[test]
+    fn the_mesh_handle_moves_to_the_groups_own_block_with_either_spelling_of_nocapture() {
+        let old = lower_mesh(M42, "m_cols").expect("lowers");
+        let new = lower_mesh(&M42.replace("nocapture", "captures(none)"), "m_cols").expect("lowers");
+        assert_eq!(new.kernel_ll.replace("captures(none)", "nocapture"), old.kernel_ll);
+        let body = &new.kernel_ll[new.kernel_ll.find("%m2v.mesh = ").unwrap()..];
+        let body = &body[body.find('\n').unwrap()..body.find("\n}").unwrap()];
+        assert!(body.contains("(%m2v.mesh") || body.contains(" %m2v.mesh,"), "{body}");
+        assert!(!body.contains(" %0,"), "{body}");
+    }
+
+    #[test]
+    fn only_whole_names_are_replaced() {
+        assert_eq!(replace_value("f(p %1, q %12, r %1)", "%1", "%m"), "f(p %m, q %12, r %m)");
+        assert_eq!(replace_value("%m.c %m.coerce %m", "%m.c", "%x"), "%x %m.coerce %m");
+    }
 
     #[test]
     fn a_mesh_entry_becomes_a_kernel_with_every_mesh_intrinsic_a_store() {

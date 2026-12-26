@@ -1,0 +1,160 @@
+diff -u -r a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -636,8 +636,8 @@
+                 let c = build(prepass, split);
+                 let mem = |x: &ShaderInfo| x.num_spills_to_mem + x.num_fills_from_mem;
+                 if c.info.max_warps_per_sm >= a.info.max_warps_per_sm
+-                    && (mem(&c.info), c.info.num_static_cycles)
+-                        < (mem(&a.info), a.info.num_static_cycles)
++                    && (mem(&c.info), c.info.num_instrs)
++                        < (mem(&a.info), a.info.num_instrs)
+                 {
+                     a = c;
+                 }
+diff -u -r a/src/nouveau/compiler/nak/assign_regs.rs b/src/nouveau/compiler/nak/assign_regs.rs
+--- a/src/nouveau/compiler/nak/assign_regs.rs
++++ b/src/nouveau/compiler/nak/assign_regs.rs
+@@ -87,6 +87,10 @@
+     /// What a value is calculated with, where the registers should come from
+     /// different banks
+     partners: FxHashMap<SSAValue, Vec<(usize, SSAValue)>>,
++    /// For the factors of multiplications, which half of the banks to use
++    sides: FxHashMap<SSAValue, u8>,
++    /// The bank that a part of a pair will most likely get
++    likely_banks: FxHashMap<SSAValue, u32>,
+ }
+ 
+ impl SSAUseMap {
+@@ -149,14 +153,79 @@
+         let mut clashes = [0; 4];
+         let p = v.partition_point(|(uip, _)| *uip <= ip);
+         for (_, other) in &v[p..] {
+-            if let Some(reg) = reg_of(*other) {
+-                clashes[(reg % 4) as usize] += 1;
++            let reg = reg_of(*other);
++            if let Some(r) = reg.or(self.likely_banks.get(other).copied()) {
++                clashes[(r % 4) as usize] += 1;
+             }
+         }
+         Some(clashes)
+     }
+ 
++    /// Gives the two factors of each multiplication different halves of the
++    /// banks where possible.  Both parts of a pair of registers are in the
++    /// same half.
++    fn find_sides(&mut self, b: &BasicBlock) {
++        let mut pair_of: FxHashMap<SSAValue, SSAValue> = Default::default();
++        let mut factors: FxHashMap<SSAValue, Vec<SSAValue>> =
++            Default::default();
++        let mut order = Vec::new();
++        for instr in &b.instrs {
++            for dst in instr.dsts() {
++                if let Dst::SSA(ssa) = dst {
++                    if ssa.comps() == 2 && ssa.file() == RegFile::GPR {
++                        pair_of.insert(ssa[1], ssa[0]);
++                    }
++                }
++            }
++            let (x, y) = match &instr.op {
++                Op::HFma2(op) => (&op.srcs[0], &op.srcs[1]),
++                Op::FFma(op) => (&op.srcs[0], &op.srcs[1]),
++                _ => continue,
++            };
++            let (Some([x]), Some([y])) = (src_ssa_ref(x), src_ssa_ref(y))
++            else {
++                continue;
++            };
++            if x.file() != RegFile::GPR || y.file() != RegFile::GPR {
++                continue;
++            }
++            let x = *pair_of.get(x).unwrap_or(x);
++            let y = *pair_of.get(y).unwrap_or(y);
++            if x != y {
++                factors.entry(x).or_default().push(y);
++                factors.entry(y).or_default().push(x);
++                order.push(x);
++            }
++        }
++        for first in order {
++            if self.sides.contains_key(&first) {
++                continue;
++            }
++            self.sides.insert(first, 0);
++            let mut todo = vec![first];
++            while let Some(x) = todo.pop() {
++                let side = self.sides[&x];
++                for y in &factors[&x] {
++                    if !self.sides.contains_key(y) {
++                        self.sides.insert(*y, 1 - side);
++                        todo.push(*y);
++                    }
++                }
++            }
++        }
++        for (second, first) in pair_of {
++            if let Some(side) = self.sides.get(&first) {
++                let bank = u32::from(*side) * 2;
++                self.likely_banks.insert(first, bank);
++                self.likely_banks.insert(second, bank + 1);
++            }
++        }
++    }
++
+     pub fn add_block(&mut self, b: &BasicBlock, banks: bool) {
++        if banks {
++            self.find_sides(b);
++        }
+         for (ip, instr) in b.instrs.iter().enumerate() {
+             if banks {
+                 match &instr.op {
+@@ -191,6 +260,8 @@
+         let mut am = SSAUseMap {
+             ssa_map: Default::default(),
+             partners: Default::default(),
++            sides: Default::default(),
++            likely_banks: Default::default(),
+         };
+         am.add_block(b, banks);
+         am
+@@ -525,7 +596,12 @@
+             .expect("Failed to find free register");
+         // Only GPRs have partners
+         let clashes = sum.bank_clashes(ssa, ip, |o| self.try_get_reg(o));
+-        if let Some(clashes) = clashes {
++        if let Some(mut clashes) = clashes {
++            if let Some(side) = sum.sides.get(&ssa) {
++                let other = usize::from(1 - side) * 2;
++                clashes[other] += 1;
++                clashes[other + 1] += 1;
++            }
+             // Wide loads need whole groups of four, so fill the ones that
+             // are in use already before a new one
+             if let Some(best) = (0..self.num_regs)
+@@ -910,9 +986,23 @@
+         }
+ 
+         let align = vec_dst.comps.next_power_of_two();
+-        if let Some(reg) =
+-            ra.try_find_unused_reg_range(next_dst_reg, vec_dst.comps, align, 0)
+-        {
++        let side = match &instr.dsts()[vec_dst.dst_idx] {
++            Dst::SSA(ssa) if ssa.comps() == 2 => sum.sides.get(&ssa[0]),
++            _ => None,
++        };
++        let reg = side
++            .and_then(|s| {
++                ra.try_find_unused_reg_range(next_dst_reg, 2, 4, s * 2)
++            })
++            .or_else(|| {
++                ra.try_find_unused_reg_range(
++                    next_dst_reg,
++                    vec_dst.comps,
++                    align,
++                    0,
++                )
++            });
++        if let Some(reg) = reg {
+             vec_dst.reg = reg;
+             next_dst_reg = reg + u32::from(vec_dst.comps);
+         } else {

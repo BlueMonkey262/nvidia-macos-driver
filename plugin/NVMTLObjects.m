@@ -265,7 +265,8 @@ static void nvmtl_conf_settle(void)
     // NVMTL_AIRCACHE does. A cache folder shared with every other process mixed entries of different modes. A cache the
     // user named (the process environment or nvrm610.conf) wins.
     char root[1024] = "", air[1100] = "";
-    if (!getenv("NVMTL_AIRCACHE")) {
+    // (A profile for any program of a name only sets how it runs, not how shaders are made: that one shares the cache.)
+    if (*p->bundle_prefix && !getenv("NVMTL_AIRCACHE")) {
         NSArray *c = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
         const char *caches = c.count ? [c[0] fileSystemRepresentation] : NULL;
         if (caches && nvmtl_app_cache_root(root, sizeof root, caches, bid)) {
@@ -1540,6 +1541,16 @@ extern int nvmtl_depthfmt_public(MTLPixelFormat, uint32_t *, uint32_t *);
 /* MTLTextureDescriptor.swizzle applies when the texture is sampled or read, not to attachments or shader writes, so it
  * gets a view of its own for the sampled binds and the identity view stays for everything else. IconServices hands
  * gray + alpha image layers over as RG8 with swizzle (r, r, r, g); with the swizzle dropped, alpha landed in green. */
+// The Vulkan format and the one aspect a swizzled view of pixel format f samples: colour, depth, or stencil alone. A depth
+// format matters because Apple's GL gives depth textures the swizzle (r, r, r, 1) of GL_LUMINANCE.
+static int nvmtl_swizzle_view_format(MTLPixelFormat f, uint32_t *vk, int *a8, uint32_t *aspect) {
+    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+    extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
+    uint32_t bpp = 0; *a8 = 0;
+    if (nvmtl_depthfmt_public(f, vk, aspect) == 0) { if (*aspect & VK_IMAGE_ASPECT_DEPTH_BIT) *aspect = VK_IMAGE_ASPECT_DEPTH_BIT; return 0; }
+    *aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    return nvmtl_pixfmt_public(f, vk, &bpp, a8);
+}
 void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (!t || !d || ![d respondsToSelector:@selector(swizzle)]) return;
     const MTLTextureSwizzleChannels sw = d.swizzle;
@@ -1548,11 +1559,10 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (d.textureType == MTLTextureTypeTextureBuffer || d.sampleCount > 1 || t->_tbView) {
         nvlog("texture swizzle %u,%u,%u,%u on texture type %lu (samples %lu) is not applied", sw.red, sw.green, sw.blue, sw.alpha,
               (unsigned long)d.textureType, (unsigned long)d.sampleCount); return; }
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
-    uint32_t vkf = 0, bpp = 0; int a8 = 0;
+    uint32_t vkf = 0, aspect = 0; int a8 = 0;
     const uint8_t s4[4] = { (uint8_t)sw.red, (uint8_t)sw.green, (uint8_t)sw.blue, (uint8_t)sw.alpha };
-    if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8) ||
-        nvmtl_vk_image_view_create_range_swz([t nvi], vkf, a8, 0, 0, 0, 0, (uint32_t)d.textureType, s4, &t->_swzView)) {
+    if (nvmtl_swizzle_view_format(d.pixelFormat, &vkf, &a8, &aspect) ||
+        nvmtl_vk_image_view_create_range_swz([t nvi], vkf, a8, aspect, 0, 0, 0, 0, (uint32_t)d.textureType, s4, &t->_swzView)) {
         t->_swzView = NULL;
         nvlog("texture swizzle FAILED: no swizzled view for format %lu - samples keep the identity mapping", (unsigned long)d.pixelFormat); return; }
     { static int said; if (said++ < 8) nvlog("texture swizzle: format %lu samples r,g,b,a <- %u,%u,%u,%u", (unsigned long)d.pixelFormat, s4[0], s4[1], s4[2], s4[3]); }
@@ -2225,15 +2235,15 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
         return nil; }
     NVMTLTexture *v = (NVMTLTexture *)[self newTextureViewWithPixelFormat:f textureType:tt levels:levels slices:slices];
     if (!v || identity) return v;
-    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
-    uint32_t vkf = 0, bpp = 0; int a8 = 0; void *nv = NULL;
+    uint32_t vkf = 0, aspect = 0; int a8 = 0; void *nv = NULL;
     const uint8_t s4[4] = { (uint8_t)sw.red, (uint8_t)sw.green, (uint8_t)sw.blue, (uint8_t)sw.alpha };
-    if (nvmtl_pixfmt_public(f, &vkf, &bpp, &a8) ||
-        nvmtl_vk_image_view_create_range_swz([v nvi], vkf, a8, v->_baseLevel, v->_mips, v->_baseSlice, v->_viewSlices, v->_viewType, s4, &nv)) {
+    if (nvmtl_swizzle_view_format(f, &vkf, &a8, &aspect) ||
+        nvmtl_vk_image_view_create_range_swz([v nvi], vkf, a8, aspect, v->_baseLevel, v->_mips, v->_baseSlice, v->_viewSlices, v->_viewType, s4, &nv)) {
         nvlog("newTextureView:swizzle: par1 the swizzled view could not be built (format %lu) — the view keeps the identity mapping", (unsigned long)f);
         return v; }
-    if (v->_ownView) nvmtl_vk_image_view_destroy(v->_ownView);
-    v->_ownView = nv; v->_stex = NO;
+    if (aspect != VK_IMAGE_ASPECT_COLOR_BIT) v->_swzView = nv;   // _ownView stays what a depth/stencil attachment uses
+    else { if (v->_ownView) nvmtl_vk_image_view_destroy(v->_ownView); v->_ownView = nv; }
+    v->_stex = NO;
     v->_swz = sw; v->_hasSwz = YES;
     nvlog("newTextureView:swizzle: par1 view %p maps r,g,b,a <- %u,%u,%u,%u", (__bridge void *)v, s4[0], s4[1], s4[2], s4[3]);
     return v;
@@ -2241,6 +2251,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
 @end
 
 NSArray<NSDictionary *> *nvmtl_argbuf_fields(NVMTLFunction *function, NSUInteger ownerBufferIndex);
+static NSDictionary *nvmtl_argument_array_element(NSArray<NSDictionary *> *fields, NSUInteger index);
 NSArray<NSDictionary *> *nvmtl_air_argbuf_layout(NVMTLFunction *fn, NSUInteger bufferIndex, NSUInteger *size, NSUInteger *align);
 BOOL nvmtl_needs_visible_link(NSString *air, NSString *why);
 void nvmtl_fc_expect_link(int on);
@@ -2494,7 +2505,7 @@ static NSDictionary *nvmtl_ci_stitch_entry(NVMTLFunction *fn)
     NSUInteger airSize = 0, airAlign = 0;
     NSMutableArray *fields = [nvmtl_air_argbuf_layout(self, index, &airSize, &airAlign) mutableCopy];
     NSMutableSet *ids = [NSMutableSet set]; for (NSDictionary *f in fields) [ids addObject:f[@"argument_index"]];
-    for (NSDictionary *f in nvmtl_argbuf_fields(self, index)) if (![ids containsObject:@([f[@"argument_index"] unsignedLongValue])]) [fields addObject:f];
+    for (NSDictionary *f in nvmtl_argbuf_fields(self, index)) if (![ids containsObject:@([f[@"argument_index"] unsignedLongValue])] && !nvmtl_argument_array_element(fields, [f[@"argument_index"] unsignedLongValue])) [fields addObject:f];
     if (!fields.count && !airSize) { nvlog("newArgumentEncoderWithBufferIndex:%lu — %s declares no argument buffer there", (unsigned long)index, _fname.UTF8String); return nil; }
     NVMTLArgumentEncoder *e = [NVMTLArgumentEncoder new];
     e->_fields = fields; e->_fieldByIndex = nvmtl_index_argument_fields(fields);
@@ -2871,6 +2882,18 @@ NSDictionary *nvmtl_index_argument_fields(NSArray *fields) {
     }
     return [index copy];
 }
+// The field of element 1 and up of an array member (nvmtl_air_argbuf_walk gives an array one field, at its first index).
+static NSDictionary *nvmtl_argument_array_element(NSArray<NSDictionary *> *fields, NSUInteger index) {
+    for (NSDictionary *f in fields) {
+        const NSUInteger n = [f[@"count"] unsignedLongValue], first = [f[@"argument_index"] unsignedLongValue];
+        if (n < 2 || index < first || index - first >= n) continue;
+        NSMutableDictionary *g = [f mutableCopy];
+        g[@"argument_index"] = @(index);
+        g[@"field_offset"] = @([f[@"field_offset"] unsignedLongValue] + (index - first) * [f[@"stride"] unsignedLongValue]);
+        return g;
+    }
+    return nil;
+}
 @implementation NVMTLArgumentEncoder
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
 - (NSString *)label { return _label; }
@@ -2902,7 +2925,8 @@ NSDictionary *nvmtl_index_argument_fields(NSArray *fields) {
 }
 - (void)dealloc { free(_offAt); _offAt = NULL; }
 - (NSDictionary *)nvmtlFieldAt:(NSUInteger)index {
-    return _fieldByIndex[@(index)];
+    NSDictionary *f = _fieldByIndex[@(index)];
+    return f ?: nvmtl_argument_array_element(_fields, index);
 }
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)index {
     NVMTLBuffer *nb = (NVMTLBuffer *)b;
@@ -2993,8 +3017,14 @@ NSDictionary *nvmtl_index_argument_fields(NSArray *fields) {
                  for (NSDictionary *fd in _fields) { NSUInteger a = [fd[@"argument_index"] unsignedLongValue]; if (o[a] < 0) o[a] = (int64_t)[fd[@"field_offset"] unsignedLongValue]; }
                  _offN = mx + 1; _offAt = o; }
     }
-    if (!_offAt || index >= _offN || _offAt[index] < 0 || !_dst || !nvmtl_buf_cpu(_dst)) return NULL;
-    const NSUInteger fieldOffset = (NSUInteger)_offAt[index];
+    if (!_offAt || !_dst || !nvmtl_buf_cpu(_dst)) return NULL;
+    NSUInteger fieldOffset;
+    if (index < _offN && _offAt[index] >= 0) fieldOffset = (NSUInteger)_offAt[index];
+    else {
+        NSDictionary *f = nvmtl_argument_array_element(_fields, index);
+        if (!f) return NULL;
+        fieldOffset = [f[@"field_offset"] unsignedLongValue];
+    }
     const size_t size = _dst->_b.size;
     if (_dstOffset >= size || fieldOffset >= size - _dstOffset) return NULL;
     return (uint8_t *)nvmtl_buf_cpu(_dst) + _dstOffset + fieldOffset;
@@ -5879,6 +5909,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     if (nvmtl_depthfmt_public(d.pixelFormat, &dvk, &dasp) == 0) {
         if (nvmtl_vk_depth_create_ex_placed((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, &_hm, off, &t->_i)) { nvlog("heap depth texture FAILED (format %lu offset %lu)", (unsigned long)d.pixelFormat, (unsigned long)off); return nil; }
         t->_q = nvmtl_device_queue(); t->_heap = self; t->_heapOffset = off;
+        nvmtl_texture_desc_swizzle(t, d);
         nvmtl_heap_register(self, t);
         nvlog("heap newTextureWithDescriptor: %lux%lu DEPTH offset:%lu -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)off, (__bridge void *)t);
         return t;
@@ -6163,18 +6194,16 @@ static NSUInteger nvmtl_compute_maxt(void) { static NSUInteger v; if (!v) v = nv
     if (b) [_kbufs addObject:@[b, @(o), @(i)]];
 }
 - (void)concurrentDispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
-    _grid = grid; _tg = tg; _isCompute = YES; _armed = YES;
+    [self concurrentDispatchThreads:MTLSizeMake(grid.width * tg.width, grid.height * tg.height, grid.depth * tg.depth) threadsPerThreadgroup:tg];
 }
 - (void)concurrentDispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
-    MTLSize g = { (threads.width + tg.width - 1) / tg.width,
-                  (threads.height + tg.height - 1) / tg.height,
-                  (threads.depth + tg.depth - 1) / tg.depth };
-    [self concurrentDispatchThreadgroups:g threadsPerThreadgroup:tg];
+    _threads = threads; _tg = tg; _isCompute = YES; _armed = YES;
 }
-- (void)setBarrier {}
+- (void)setBarrier {}   // the commands of a buffer run one after another already
 - (void)clearBarrier {}
 - (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)i {
-    if (len) nvlog("indirect command setThreadgroupMemoryLength:%lu — dynamic threadgroup memory is not wired; IGNORED", (unsigned long)len);
+    if (!_tgMem) _tgMem = [NSMutableDictionary new];
+    _tgMem[@(i)] = @(len);
 }
 - (void)setStageInRegion:(MTLRegion)r {}
 - (void)setCullMode:(MTLCullMode)m { _cull = m; _hasCull = YES; }
@@ -6190,12 +6219,12 @@ static NSUInteger nvmtl_compute_maxt(void) { static NSUInteger v; if (!v) v = nv
     _ibuf = o->_ibuf; _ioff = o->_ioff; _itype = o->_itype; _baseVertex = o->_baseVertex; _indexed = o->_indexed; _armed = o->_armed;
     _cull = o->_cull; _hasCull = o->_hasCull; _winding = o->_winding; _hasWinding = o->_hasWinding; _fill = o->_fill; _hasFill = o->_hasFill;
     _clip = o->_clip; _hasClip = o->_hasClip; _ds = o->_ds; _bias = o->_bias; _slope = o->_slope; _clamp = o->_clamp; _hasBias = o->_hasBias;
-    _cps = o->_cps; _kbufs = [o->_kbufs mutableCopy]; _grid = o->_grid; _tg = o->_tg; _isCompute = o->_isCompute;
+    _cps = o->_cps; _kbufs = [o->_kbufs mutableCopy]; _tgMem = [o->_tgMem mutableCopy]; _threads = o->_threads; _tg = o->_tg; _isCompute = o->_isCompute;
 }
 - (void)reset {
     _ps = nil; [_vbufs removeAllObjects]; [_fbufs removeAllObjects]; _ibuf = nil; _armed = NO;
     _hasCull = _hasWinding = _hasFill = _hasClip = _hasBias = NO; _ds = nil;
-    _cps = nil; [_kbufs removeAllObjects]; _isCompute = NO;
+    _cps = nil; [_kbufs removeAllObjects]; [_tgMem removeAllObjects]; _isCompute = NO;
 }
 @end
 
@@ -7193,7 +7222,11 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
         if (!c->_armed || !c->_isCompute) continue;
         if (c->_cps) [self setComputePipelineState:c->_cps];
         for (NSArray *e in c->_kbufs) [self setBuffer:e[0] offset:[e[1] unsignedLongValue] atIndex:[e[2] unsignedLongValue]];
-        [self dispatchThreadgroups:c->_grid threadsPerThreadgroup:c->_tg];
+        for (NSNumber *k in c->_tgMem) [self setThreadgroupMemoryLength:c->_tgMem[k].unsignedIntegerValue atIndex:k.unsignedIntegerValue];
+        const MTLSize t = c->_threads, g = c->_tg;
+        if (!g.width || !g.height || !g.depth) continue;
+        if (t.width % g.width || t.height % g.height || t.depth % g.depth) [self dispatchThreads:t threadsPerThreadgroup:g];
+        else [self dispatchThreadgroups:MTLSizeMake(t.width / g.width, t.height / g.height, t.depth / g.depth) threadsPerThreadgroup:g];
         n++;
     }
     if (b->_recBuf && r.length <= UINT32_MAX && r.location <= UINT32_MAX) [self nvmtlGpuIcb:b loc:(uint32_t)r.location len:(uint32_t)r.length range:nil offset:0];
@@ -7203,22 +7236,31 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb; NVMTLBuffer *rb = (NVMTLBuffer *)ib;
     const uint32_t slots = b ? nvmtl_icb_slots(b->_cmds.count) : 0;
     if (!b || !rb || !slots || ioff + 8 > rb.length || (ioff & 3)) { nvlog("compute executeCommandsInBuffer:indirectBuffer: unusable arguments (icb %p, buffer %p, %u slot(s), offset %lu) - nothing runs", b, rb, slots, (unsigned long)ioff); return; }
-    NVMTLBuffer *sc = nvmtl_icb_scratch(slots);
-    if (!sc) { nvlog("compute executeCommandsInBuffer:indirectBuffer: scratch of %u records FAILED - nothing runs", slots); return; }
-    uint32_t *rec = (uint32_t *)sc.contents;
-    for (uint32_t i = 0; i < slots; i++) {
-        NVMTLIndirectCommand *c = b->_cmds[i];
-        if (c->_armed && c->_isCompute) nvmtl_icb_record_dispatch(rec + i * NVMTL_ICB_RECORD_WORDS, (uint32_t)c->_grid.width, (uint32_t)c->_grid.height, (uint32_t)c->_grid.depth);
+    NVMTLBuffer *sc[8] = { nil }; nvk_buffer *args[8] = { NULL };
+    for (uint32_t k = 0; k < 8; k++) {   // one set of records for each piece of a thread grid (nvmtl_vk_dispatch_piece)
+        for (uint32_t i = 0; i < slots; i++) {
+            NVMTLIndirectCommand *c = b->_cmds[i];
+            if (!c->_armed || !c->_isCompute) continue;
+            const uint32_t t[3] = { (uint32_t)c->_threads.width, (uint32_t)c->_threads.height, (uint32_t)c->_threads.depth }, g[3] = { (uint32_t)c->_tg.width, (uint32_t)c->_tg.height, (uint32_t)c->_tg.depth };
+            uint32_t gc[3];
+            if (!nvmtl_vk_dispatch_piece(t, g, k, gc)) continue;
+            if (!sc[k] && !(sc[k] = nvmtl_icb_scratch(slots))) { nvlog("compute executeCommandsInBuffer:indirectBuffer: scratch of %u records FAILED - nothing runs", slots); return; }
+            nvmtl_icb_record_dispatch((uint32_t *)sc[k].contents + i * NVMTL_ICB_RECORD_WORDS, gc[0], gc[1], gc[2]);
+        }
+        if (!sc[k]) continue;
+        nvmtl_retain_resource(_cb, sc[k]); args[k] = &sc[k]->_b;
     }
-    nvmtl_retain_resource(_cb, sc); nvmtl_retain_resource(_cb, rb);
-    if (nvmtl_vk_cmd_icb_mask(&_cb->_c, &sc->_b, &rb->_b, ioff, slots, NVMTL_ICB_ZERO_DISPATCH)) { nvlog("compute executeCommandsInBuffer:indirectBuffer: the range pass FAILED - nothing runs"); return; }
+    nvmtl_retain_resource(_cb, rb);
+    for (uint32_t k = 0; k < 8; k++)
+        if (args[k] && nvmtl_vk_cmd_icb_mask(&_cb->_c, args[k], &rb->_b, ioff, slots, NVMTL_ICB_ZERO_DISPATCH)) { nvlog("compute executeCommandsInBuffer:indirectBuffer: the range pass FAILED - nothing runs"); return; }
     NSUInteger n = 0;
     for (uint32_t i = 0; i < slots; i++) {
         NVMTLIndirectCommand *c = b->_cmds[i];
         if (!c->_armed || !c->_isCompute) continue;
         if (c->_cps) [self setComputePipelineState:c->_cps];
         for (NSArray *e in c->_kbufs) [self setBuffer:e[0] offset:[e[1] unsignedLongValue] atIndex:[e[2] unsignedLongValue]];
-        [self dispatchThreadgroupsWithIndirectBuffer:sc indirectBufferOffset:(NSUInteger)i * NVMTL_ICB_RECORD_BYTES threadsPerThreadgroup:c->_tg];
+        for (NSNumber *k in c->_tgMem) [self setThreadgroupMemoryLength:c->_tgMem[k].unsignedIntegerValue atIndex:k.unsignedIntegerValue];
+        [self nvmtlDispatchIndirect:nil args:args offset:(NSUInteger)i * NVMTL_ICB_RECORD_BYTES threads:c->_threads threadgroup:c->_tg];
         n++;
     }
     nvlog("compute executeCommandsInBuffer:indirectBuffer: %lu armed slot(s) of %u recorded as range-masked indirect dispatches", (unsigned long)n, slots);
@@ -7255,8 +7297,12 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
                          threadsPerThreadgroup:(MTLSize)tg {
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("dispatchThreadgroupsWithIndirectBuffer: nil"); return; }
-    [self nvmtlMarkSurfaceWrites];
     nvmtl_retain_resource(_cb, nb);
+    [self nvmtlDispatchIndirect:nb args:NULL offset:off threads:MTLSizeMake(0, 0, 0) threadgroup:tg];
+}
+// nb: the grid itself is the GPU's. args: the grid is known (threads), the GPU only says whether it runs.
+- (void)nvmtlDispatchIndirect:(NVMTLBuffer *)nb args:(nvk_buffer *const *)args offset:(NSUInteger)off threads:(MTLSize)threads threadgroup:(MTLSize)tg {
+    [self nvmtlMarkSurfaceWrites];
     // a pipeline with only compiled machine code has no Vulkan pipeline to run an indirect dispatch on
     if (_ps && _ps->_sassOnly) {
         [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
@@ -7272,7 +7318,8 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     nvmtl_cbt_kernel(_cb, selected->_function ? selected->_function->_fname.UTF8String : NULL);
     nvmtl_vk_dispatch_label(selected->_function ? selected->_function->_fname.UTF8String : NULL);
     nvmtl_vk_dispatch_key(nvmtl_function_spv_fnv(selected->_function), nvmtl_function_air_key(selected->_function));
-    nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &selected->_p, &nb->_b, off, l);
+    if (args) nvmtl_vk_cmd_dispatch_threads_masked(&_cb->_c, &selected->_p, (const uint32_t[3]){ (uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth }, l, args, off);
+    else nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &selected->_p, &nb->_b, off, l);
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
 }
 // Before an indirect dispatch, every texture the encoder declared with useResource:usage: is brought in for this command
@@ -7936,6 +7983,39 @@ static int nvmtl_fps_by_drawable;   // pictures of this process come through nvm
 // Held at its normal level, not raised above it. Only a thread seen lowered in 30 looks (one look every 8 commits that
 // drew into a surface): the policy also takes the thread's QoS class away, so a thread that keeps its level on its own
 // is left alone. NVMTL_DRAW_PRIO=0 leaves it out.
+static kern_return_t nvmtl_hold_level(thread_t t, int base) {
+    // without a class a thread starts from 31; the importance puts it back on the level it had
+    thread_extended_policy_data_t fixed = { .timeshare = 0 }; thread_precedence_policy_data_t level = { .importance = base - 31 };
+    const kern_return_t k = thread_policy_set(t, THREAD_EXTENDED_POLICY, (thread_policy_t)&fixed, THREAD_EXTENDED_POLICY_COUNT);
+    return k ? k : thread_policy_set(t, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&level, THREAD_PRECEDENCE_POLICY_COUNT);
+}
+// NVMTL_HOLD_THREADS=<name>[,<name>...]: the same for other threads of the app, by a part of their name. Holding only the
+// drawing thread lets it pass the thread that moves the game's world, which macOS lowers just the same. Looks every 2 s, as
+// a game starts that thread anew with every world.
+static void nvmtl_hold_named(void) {
+    static const char *names; static int on = -1; static uint64_t next; static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
+    if (!on) return;
+    const uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (t < __atomic_load_n(&next, __ATOMIC_RELAXED) || !os_unfair_lock_trylock(&lk)) return;
+    next = t + 2000000000ull;
+    if (on < 0) { names = getenv("NVMTL_HOLD_THREADS"); on = names && *names; }
+    thread_act_array_t all = NULL; mach_msg_type_number_t count = 0;
+    if (on && task_threads(mach_task_self(), &all, &count) == KERN_SUCCESS) {
+        for (mach_msg_type_number_t i = 0; i < count; i++) {
+            thread_extended_info_data_t now; mach_msg_type_number_t n = THREAD_EXTENDED_INFO_COUNT; char list[256], *save = NULL;
+            if (!thread_info(all[i], THREAD_EXTENDED_INFO, (thread_info_t)&now, &n) && now.pth_policy == POLICY_TIMESHARE && now.pth_name[0]) {
+                strlcpy(list, names, sizeof list);
+                for (char *w = strtok_r(list, ",", &save); w; w = strtok_r(NULL, ",", &save)) if (strstr(now.pth_name, w)) {
+                    const kern_return_t k = nvmtl_hold_level(all[i], now.pth_priority);
+                    nvlog("thread \"%s\": held at priority %d, was at %d (%d)", now.pth_name, now.pth_priority, now.pth_curpri, (int)k); break;
+                }
+            }
+            mach_port_deallocate(mach_task_self(), all[i]);
+        }
+        vm_deallocate(mach_task_self(), (vm_address_t)all, count * sizeof *all);
+    }
+    os_unfair_lock_unlock(&lk);
+}
 static void nvmtl_draw_prio(NVMTLCommandBuffer *cb) {
     static __thread int seen, lowered;
     if (seen < 0 || !cb->_surfDirty.count || (++seen & 7)) return;
@@ -7949,13 +8029,11 @@ static void nvmtl_draw_prio(NVMTLCommandBuffer *cb) {
     if (now.pth_policy != POLICY_TIMESHARE) { seen = -1; return; }   // fixed or real-time already, by the app's own choice
     if (now.pth_curpri > now.pth_priority - 3 || ++lowered < 30) return;
     seen = -1;
-    // without a class a thread starts from 31; the importance puts it back on the level it had
-    thread_extended_policy_data_t fixed = { .timeshare = 0 }; thread_precedence_policy_data_t level = { .importance = now.pth_priority - 31 };
-    const kern_return_t k = thread_policy_set(me, THREAD_EXTENDED_POLICY, (thread_policy_t)&fixed, THREAD_EXTENDED_POLICY_COUNT);
-    const kern_return_t l = k ? k : thread_policy_set(me, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&level, THREAD_PRECEDENCE_POLICY_COUNT);
-    nvlog("drawing thread: held at priority %d, macOS had lowered it to %d (%d, %d)", now.pth_priority, now.pth_curpri, (int)k, (int)l);
+    const kern_return_t k = nvmtl_hold_level(me, now.pth_priority);
+    nvlog("drawing thread: held at priority %d, macOS had lowered it to %d (%d)", now.pth_priority, now.pth_curpri, (int)k);
 }
-// The automatic limit (nvmtl_fps_limit.h): slows an application's drawing only while its own threads wait for a core.
+// The automatic limit (nvmtl_fps_limit.h), a switch of the control app's and off without it: slows an application's drawing
+// only while its own threads wait for a core.
 // Called after a commit that drew into a surface, on the thread that draws: this picture is on its way, the next one starts later.
 // It also applies the user's own limit for applications that show their pictures without the command buffer.
 static void nvmtl_fps_after_commit(uint32_t surface) {
@@ -7965,7 +8043,7 @@ static void nvmtl_fps_after_commit(uint32_t surface) {
     os_unfair_lock_lock(&lk);
     if (on < 0) {
         userFps = nvmtl_fps_limit_for(getenv("NVMTL_FPS_LIMIT"), getprogname()); nvmtl_fps_pacer_init(&user, userFps);
-        const char *e = getenv("NVMTL_FPS_ADAPT"); const int want = userFps > 0 || !(e && e[0] == '0') && !nvmtl_fps_system_process(getprogname());
+        const char *e = getenv("NVMTL_FPS_ADAPT"); const int want = userFps > 0 || (e && e[0] == '1' && !nvmtl_fps_system_process(getprogname()));
         if (want) {
             double hz = 0;
             __typeof__(&CGMainDisplayID) mainID = dlsym(RTLD_DEFAULT, "CGMainDisplayID"); __typeof__(&CGDisplayCopyDisplayMode) copy = dlsym(RTLD_DEFAULT, "CGDisplayCopyDisplayMode");
@@ -7991,6 +8069,7 @@ static void nvmtl_fps_after_commit(uint32_t surface) {
 }
 - (void)commit {
     nvmtl_draw_prio(self);
+    if (_surfDirty.count) nvmtl_hold_named();
     IOSurfaceRef target = _surfDirty.count ? ((id<MTLTexture>)_surfDirty.anyObject).iosurface : NULL; const uint32_t targetID = target ? IOSurfaceGetID(target) : 0;
     if (nvmtl_cbt_on() && !_cbtCommit) _cbtCommit = nvmtl_cbt_now();
     [self nvmtlSubmitWithEvents];

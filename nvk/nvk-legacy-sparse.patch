@@ -1,0 +1,399 @@
+--- a/src/nouveau/vulkan/nvk_buffer.c
++++ b/src/nouveau/vulkan/nvk_buffer.c
+@@ -134,6 +134,8 @@
+       enum nvkmd_va_flags va_flags = 0;
+       if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)
+          va_flags |= NVKMD_VA_SPARSE;
++      if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
++         va_flags |= NVKMD_VA_REBIND;
+ 
+       uint64_t fixed_addr = 0;
+       if (buffer->vk.create_flags & NVK_BUFFER_CREATE_CAPTURE_REPLAY_BITS) {
+@@ -195,7 +197,8 @@
+    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
+       .size = align64(pInfo->pCreateInfo->size, alignment),
+       .alignment = alignment,
+-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
++      .memoryTypeBits = (pInfo->pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ?
++                        pdev->sparse_mem_types : BITFIELD_MASK(pdev->mem_type_count),
+    };
+ 
+    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -137,7 +137,7 @@
+    }
+ 
+    uint32_t type_bits = 0;
+-   for (unsigned t = 0; t < ARRAY_SIZE(pdev->mem_types); t++) {
++   for (unsigned t = 0; t < pdev->mem_type_count; t++) {
+       const VkMemoryType *type = &pdev->mem_types[t];
+       const enum nvkmd_mem_flags type_flags =
+          nvk_memory_type_flags(type, handleType, false);
+@@ -259,8 +259,10 @@
+       }
+    }
+ 
+-   const enum nvkmd_mem_flags flags =
++   enum nvkmd_mem_flags flags =
+       nvk_memory_type_flags(type, handle_types, pinned_to_vram);
++   if (pdev->sparse_only_mem_type != 0 && pAllocateInfo->memoryTypeIndex == pdev->sparse_only_mem_type)
++      flags |= NVKMD_MEM_SPARSE;
+ 
+    const uint64_t aligned_size =
+       align64(pAllocateInfo->allocationSize, alignment);
+@@ -656,7 +658,7 @@
+    if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT || dev->nvkmd->ops->import_host_mem == NULL)
+       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    uint32_t bits = 0;
+-   for (unsigned t = 0; t < ARRAY_SIZE(pdev->mem_types); t++) {
++   for (unsigned t = 0; t < pdev->mem_type_count; t++) {
+       const VkMemoryPropertyFlags f = pdev->mem_types[t].propertyFlags;
+       if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+          bits |= 1u << t;
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -1370,6 +1370,8 @@
+       enum nvkmd_va_flags va_flags = 0;
+       if (sparse_resident)
+          va_flags |= NVKMD_VA_SPARSE;
++      if (sparse_bound)
++         va_flags |= NVKMD_VA_REBIND;
+ 
+       const uint64_t va_align_B = plane->plane_align_B;
+       const uint64_t va_size_B = align64(plane->nil.size_B, va_align_B);
+@@ -1506,6 +1508,8 @@
+ {
+    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+    uint32_t memory_types = (1 << pdev->mem_type_count) - 1;
++   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
++      memory_types = pdev->sparse_mem_types;
+ 
+    /* Remove non host visible heaps from the types for host image copy in case
+     * of potential issues when we do not have ReBAR.
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -1774,6 +1774,18 @@
+                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+          .heapIndex = sysmem_heap_idx,
+       };
++   }
++
++   pdev->sparse_mem_types = BITFIELD_MASK(pdev->mem_type_count);
++   if (nvkmd->kmd_info.has_large_pages && pdev->info.vram_size_B > 0) {
++      /* The same VRAM as type 0, in small pages. It comes last, so that everything else keeps choosing type 0. */
++      for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
++         if (pdev->mem_types[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
++            pdev->sparse_mem_types &= ~BITFIELD_BIT(i);
++      }
++      pdev->sparse_only_mem_type = pdev->mem_type_count;
++      pdev->sparse_mem_types |= BITFIELD_BIT(pdev->mem_type_count);
++      pdev->mem_types[pdev->mem_type_count++] = pdev->mem_types[0];
+    }
+ 
+    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
+--- a/src/nouveau/vulkan/nvk_physical_device.h
++++ b/src/nouveau/vulkan/nvk_physical_device.h
+@@ -51,10 +51,14 @@
+ 
+    // TODO: add mapable VRAM heap if possible
+    struct nvk_memory_heap mem_heaps[3];
+-   VkMemoryType mem_types[3];
++   VkMemoryType mem_types[4];
+    uint8_t mem_heap_count;
+    uint8_t mem_type_count;
+ 
++   /** Types a sparse resource can be bound to, and the one among them that exists only for that (0: none) */
++   uint32_t sparse_mem_types;
++   uint32_t sparse_only_mem_type;
++
+    struct nvk_queue_family queue_families[3];
+    uint8_t queue_family_count;
+ };
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -60,6 +60,9 @@
+     * turns every CAN_MAP allocation into GART, so the DEVICE_LOCAL|HOST_VISIBLE type was system RAM.
+     * 26.3: was 1 << 5, which upstream now gives COHERENT; 1 << 6 is our private NVK69_MEM_GPU_CACHED. */
+    NVKMD_MEM_BAR        = 1 << 7,
++
++   /** Pieces of this memory may be bound to sparse resources, so it cannot have pages larger than a sparse block */
++   NVKMD_MEM_SPARSE     = 1 << 8,
+ };
+ 
+ #define NVKMD_MEM_PLACEMENT_FLAGS \
+@@ -98,6 +101,9 @@
+     * Alignment requirements for GART-only are lower.
+     */
+    NVKMD_VA_GART = 1 << 3,
++
++   /** Memory is bound to this VA and replaced while it lives (sparse binding, residency or not) */
++   NVKMD_VA_REBIND = 1 << 4,
+ };
+ 
+ enum nvkmd_engines {
+@@ -126,6 +132,7 @@
+    bool has_map_fixed;
+    bool has_overmap;
+    bool has_compression;
++   bool has_large_pages;   /* large allocations get pages that sparse blocks cannot be cut from, unless NVKMD_MEM_SPARSE */
+    bool shares_kind_va;    /* small images in one large allocation share a mapping of all of it per page kind */
+    bool has_host_import;   /* b72 host-pointer import: VK_EXT_external_memory_host (nvrm: the kext pins user pages) */
+ };
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -135,10 +135,21 @@
+                                      enum nvkmd_mem_flags flags,
+                                      struct nvkmd_mem **mem_out);
+ 
++/* One live mapping of a VA range. */
++struct nvkmd_nvrm_va_map {
++   uint64_t va_offset_B;
++   uint64_t mem_offset_B;
++   uint64_t range_B;
++   struct nvkmd_nvrm_mem *mem;
++   NvU32 flags;
++};
++
+ struct nvkmd_nvrm_va {
+    struct nvkmd_va base;
+-   NvHandle hMemoryPhys;
+    NvHandle hMemoryVirt;
++   /* Sorted by va_offset_B, never overlapping. The caller serializes binds of one VA (Vulkan's rule for sparse). */
++   struct nvkmd_nvrm_va_map *maps;
++   uint32_t map_count, map_max;
+ };
+ 
+ NVKMD_DECL_SUBCLASS(va, nvrm);
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
+@@ -205,10 +205,11 @@
+ 	}
+ 	/* 2 MB pages. Pascal behind the legacy bridge uses them for large untiled blocks without being asked: a language
+ 	 * model writes 1.0 % (1 GB) to 1.5 % (7 GB) faster on GP100. From 32 MB on, rounding up costs little memory.
++	 * Not for NVKMD_MEM_SPARSE: the RM cannot map a 64 KB piece of memory that has 2 MB pages (NV_ERR_INVALID_OFFSET).
+ 	 * NVK_HUGEPAGE=0 / 1 forces them off / on for everything from 2 MB. */
+ 	static int nvhuge_on = -1;
+ 	if (nvhuge_on < 0) { const char *e = getenv("NVK_HUGEPAGE"); nvhuge_on = (e && *e) ? (*e == '1' ? 1 : 0) : 2; }
+-	const bool nvhuge = !isSystemMem && pte_kind == 0 && tile_mode == 0 &&
++	const bool nvhuge = !isSystemMem && !(flags & NVKMD_MEM_SPARSE) && pte_kind == 0 && tile_mode == 0 &&
+ 	                    (nvhuge_on == 1 ? size_B >= (2ull << 20) :
+ 	                     nvhuge_on == 2 && nvrm_xnu_is_legacy() && nvkmd_nvrm_vram_big() && size_B >= (32ull << 20));
+ 	if (nvhuge) {
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+@@ -635,6 +635,7 @@
+    	.has_alloc_tiled = true,
+    	/* 26.3: upstream gates ALL compression on this (nvk_image_can_compress); nvk-compress proved RM's
+    	 * compressed kinds on GB206 (kind 0x8, COMPR_REQUIRED, PREFER_ZBC), so the NVRM backend has it. */
++   	.has_large_pages = nvrm_xnu_is_legacy(),
+    	.shares_kind_va = nvrm_xnu_is_legacy() && !(getenv("NVK_SHARED_KIND_VA") && !strcmp(getenv("NVK_SHARED_KIND_VA"), "0")),
+    	.has_compression = !nvrm_xnu_is_legacy(),   /* compressed kinds are proven on the 610 RM only */
+    };
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+@@ -65,7 +65,10 @@
+ 		params.rangeHi = 0xffffffffffull;
+ 		/* This RM fills every page table of a reservation at once, holding its lock, and again as memory is bound: 0.7 s
+ 		 * for the 4 GiB shader heap, and a fifth of the time to import a window's surface. Lazy: only the second time. */
+-		params.flags |= NVOS32_ALLOC_FLAGS_LAZY;
++		if (flags & NVKMD_VA_SPARSE)   /* reads of unbound ranges give 0 instead of a fault that ends the channel */
++			params.flags |= NVOS32_ALLOC_FLAGS_SPARSE;
++		else
++			params.flags |= NVOS32_ALLOC_FLAGS_LAZY;
+ 	}
+ 	if (nvrm_xnu_is_legacy()) {
+ 		/* Kepler to Pascal number their page kinds differently (gp100 dev_mmu.h; nil's nvc0_choose_pte_kind). The RM
+@@ -167,7 +170,16 @@
+    return VK_SUCCESS;
+ }
+ 
++/* A sparse mapping keeps its memory: the application may free it while it is still bound, and the RM can remove a mapping
++ * only while the memory exists. Other mappings live as long as their image or, for a memory's own VA, the memory itself. */
+ static void
++nvrm_va_drop_map(struct nvkmd_nvrm_va *va, const struct nvkmd_nvrm_va_map *map)
++{
++   if (va->base.flags & NVKMD_VA_REBIND)
++      nvkmd_mem_unref(&map->mem->base);
++}
++
++static void
+ nvkmd_nvrm_va_free(struct nvkmd_va *_va)
+ {
+    struct nvkmd_nvrm_dev *dev = nvkmd_nvrm_dev(_va->dev);
+@@ -179,7 +191,115 @@
+ 
+    nvRmApiFree(&rm, va->hMemoryVirt);
+ 
++   for (uint32_t i = 0; i < va->map_count; i++)
++      nvrm_va_drop_map(va, &va->maps[i]);
++   free(va->maps);
+    FREE(va);
++}
++
++/* Index of the first mapping that ends after va_offset_B. */
++static uint32_t
++nvrm_va_first_map(const struct nvkmd_nvrm_va *va, uint64_t va_offset_B)
++{
++   uint32_t lo = 0, hi = va->map_count;
++   while (lo < hi) {
++      const uint32_t mid = lo + (hi - lo) / 2;
++      if (va->maps[mid].va_offset_B + va->maps[mid].range_B <= va_offset_B)
++         lo = mid + 1;
++      else
++         hi = mid;
++   }
++   return lo;
++}
++
++static bool
++nvrm_va_reserve_maps(struct nvkmd_nvrm_va *va, uint32_t extra)
++{
++   if (va->map_count + extra <= va->map_max)
++      return true;
++   const uint32_t max = MAX2(va->map_max * 2, va->map_count + extra);
++   struct nvkmd_nvrm_va_map *maps = realloc(va->maps, max * sizeof(*maps));
++   if (maps == NULL)
++      return false;
++   va->maps = maps;
++   va->map_max = max;
++   return true;
++}
++
++/* Maps one piece and adds it to the list, which must have room and nothing else in that range. */
++static NV_STATUS
++nvrm_va_map_piece(struct NvRmApi *rm, struct nvkmd_nvrm_pdev *pdev,
++                  struct nvkmd_nvrm_va *va, struct nvkmd_nvrm_va_map map)
++{
++   NvU64 dmaOffset = map.va_offset_B;
++   NV_STATUS nvRes = nvRmApiMapMemoryDma(rm, pdev->hDevice, va->hMemoryVirt, map.mem->hMemoryPhys,
++                                         map.mem_offset_B, map.range_B, map.flags, &dmaOffset);
++   if (nvRes != NV_OK)
++      return nvRes;
++   if (va->base.flags & NVKMD_VA_REBIND)
++      nvkmd_mem_ref(&map.mem->base);
++
++   const uint32_t at = nvrm_va_first_map(va, map.va_offset_B);
++   memmove(&va->maps[at + 1], &va->maps[at], (va->map_count - at) * sizeof(*va->maps));
++   va->maps[at] = map;
++   va->map_count++;
++   return NV_OK;
++}
++
++/* Unmaps a range. The RM only removes whole mappings, so what sticks out on either side is mapped again. */
++static VkResult
++nvrm_va_clear_range(struct NvRmApi *rm, struct nvkmd_nvrm_pdev *pdev, struct nvkmd_nvrm_va *va,
++                    struct vk_object_base *log_obj, uint64_t va_offset_B, uint64_t range_B)
++{
++   const uint64_t end_B = va_offset_B + range_B;
++   const uint32_t first = nvrm_va_first_map(va, va_offset_B);
++   uint32_t last = first;
++   struct nvkmd_nvrm_va_map rest[2];
++   uint32_t rest_count = 0;
++   VkResult result = VK_SUCCESS;
++
++   if (!nvrm_va_reserve_maps(va, 2))
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   for (; last < va->map_count && va->maps[last].va_offset_B < end_B; last++) {
++      const struct nvkmd_nvrm_va_map m = va->maps[last];
++
++      NV_STATUS nvRes = nvRmApiUnmapMemoryDma(rm, pdev->hDevice, va->hMemoryVirt, m.mem->hMemoryPhys, 0,
++                                              va->base.addr + m.va_offset_B);
++      if (nvRes != NV_OK) {
++         result = vk_errorf(log_obj, VK_ERROR_UNKNOWN, "nvRmApiUnmapMemoryDma(VA %#llx) -> NV_STATUS %#x",
++                            (unsigned long long)(va->base.addr + m.va_offset_B), nvRes);
++         break;
++      }
++
++      if (m.va_offset_B < va_offset_B) {
++         rest[rest_count] = m;
++         rest[rest_count++].range_B = va_offset_B - m.va_offset_B;
++      }
++      if (m.va_offset_B + m.range_B > end_B) {
++         const uint64_t skip_B = end_B - m.va_offset_B;
++         rest[rest_count] = m;
++         rest[rest_count].va_offset_B += skip_B;
++         rest[rest_count].mem_offset_B += skip_B;
++         rest[rest_count++].range_B -= skip_B;
++      }
++   }
++   /* The leftovers come from the first and the last mapping of the range: hold those until they are mapped again. */
++   for (uint32_t i = 0; i < rest_count; i++)
++      nvkmd_mem_ref(&rest[i].mem->base);
++   for (uint32_t i = first; i < last; i++)
++      nvrm_va_drop_map(va, &va->maps[i]);
++   memmove(&va->maps[first], &va->maps[last], (va->map_count - last) * sizeof(*va->maps));
++   va->map_count -= last - first;
++
++   for (uint32_t i = 0; i < rest_count; i++) {
++      NV_STATUS nvRes = nvrm_va_map_piece(rm, pdev, va, rest[i]);
++      nvkmd_mem_unref(&rest[i].mem->base);
++      if (nvRes != NV_OK && result == VK_SUCCESS)
++         result = vk_errorf(log_obj, VK_ERROR_UNKNOWN, "nvRmApiMapMemoryDma(leftover) -> NV_STATUS %#x", nvRes);
++   }
++
++   return result;
+ }
+ 
+ static VkResult
+@@ -198,6 +318,12 @@
+    struct NvRmApi rm;
+    nvkmd_nvrm_dev_api_ctl(pdev, &rm);
+ 
++   VkResult result = nvrm_va_clear_range(&rm, pdev, va, log_obj, va_offset_B, range_B);
++   if (result != VK_SUCCESS)
++      return result;
++   if (!nvrm_va_reserve_maps(va, 1))
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
+    NvU32 gpuMapFlags = 0;
+    gpuMapFlags |= DRF_DEF(OS46, _FLAGS, _PAGE_KIND, _VIRTUAL);
+    if (mem->isSystemMem) {
+@@ -205,8 +331,13 @@
+    } else {
+       gpuMapFlags |= DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _DISABLE);
+    }
+-   NvU64 dmaOffset = va_offset_B;
+-   NV_STATUS nvRes = nvRmApiMapMemoryDma(&rm, pdev->hDevice, va->hMemoryVirt, mem->hMemoryPhys, mem_offset_B, range_B, gpuMapFlags, &dmaOffset);
++   NV_STATUS nvRes = nvrm_va_map_piece(&rm, pdev, va, (struct nvkmd_nvrm_va_map) {
++      .va_offset_B = va_offset_B,
++      .mem_offset_B = mem_offset_B,
++      .range_B = range_B,
++      .mem = mem,
++      .flags = gpuMapFlags,
++   });
+    if (nvRes != NV_OK) {
+       fprintf(stderr, "[!] nvRes: %#x\n", nvRes);
+       /* NVMTL apps-rmreason: the RM status rides back in the VkResult's message, not only on a stderr nobody reads */
+@@ -214,8 +345,6 @@
+                        (unsigned long long)range_B, (unsigned long long)mem_offset_B, nvRes);
+    }
+ 
+-   va->hMemoryPhys = mem->hMemoryPhys;
+-
+    return VK_SUCCESS;
+ }
+ 
+@@ -227,20 +356,11 @@
+ {
+    struct nvkmd_nvrm_dev *dev = nvkmd_nvrm_dev(_va->dev);
+    struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->base.pdev);
+-   struct nvkmd_nvrm_va *va = nvkmd_nvrm_va(_va);
+ 
+    struct NvRmApi rm;
+    nvkmd_nvrm_dev_api_ctl(pdev, &rm);
+ 
+-   /* res3: RM unmaps by the mapping's ABSOLUTE GPU VA (WAS the relative va_offset_B, which named no mapping). */
+-   NV_STATUS nvRes = nvRmApiUnmapMemoryDma(&rm, pdev->hDevice, va->hMemoryVirt, va->hMemoryPhys, 0, va->base.addr + va_offset_B);
+-   if (nvRes != NV_OK)
+-      return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "nvRmApiUnmapMemoryDma(VA %#llx) -> NV_STATUS %#x",
+-                       (unsigned long long)(va->base.addr + va_offset_B), nvRes);
+-
+-   va->hMemoryPhys = 0;
+-
+-   return VK_SUCCESS;
++   return nvrm_va_clear_range(&rm, pdev, nvkmd_nvrm_va(_va), log_obj, va_offset_B, range_B);
+ }
+ 
+ const struct nvkmd_va_ops nvkmd_nvrm_va_ops = {

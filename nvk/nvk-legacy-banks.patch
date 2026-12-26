@@ -1,0 +1,192 @@
+diff -urN a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -641,7 +641,32 @@
+                 }
+             }
+         }
+-        if pick && nir.info.stage() == MESA_SHADER_COMPUTE {
++        let mut later = None;
++        // Wide loads that all come first can also leave room for only a few warps, which then all wait at the same time.
++        // Later loads are worth it where at least twice as many warps fit, in the registers and in shared memory (GP100: a
++        // matrix kernel with 28 warps instead of 8 takes 29 % less time).
++        if nak.sm >= 50
++            && nak.sm < 70
++            && nir.info.stage() == MESA_SHADER_COMPUTE
++            && nir.info.shared_size > 0
++            && a.info.max_warps_per_sm < 24
++        {
++            let size = nir.info.workgroup_size;
++            let threads: u32 = size.iter().map(|s| u32::from(*s)).product();
++            let fit = 65536 / nir.info.shared_size * threads.div_ceil(32);
++            if fit >= a.info.max_warps_per_sm * 2 {
++                let c = build(false, 2);
++                let spills = |x: &ShaderInfo| x.num_spills_to_mem + x.num_fills_from_mem + x.num_spills_to_reg;
++                if c.info.max_warps_per_sm >= a.info.max_warps_per_sm * 2
++                    && spills(&c.info) <= spills(&a.info)
++                {
++                    later = Some(c);
++                }
++            }
++        }
++        if let Some(later) = later {
++            later
++        } else if pick && nir.info.stage() == MESA_SHADER_COMPUTE {
+             let b = build(false, 0);
+             let spills = |x: &ShaderInfo| x.num_spills_to_mem + x.num_fills_from_mem + x.num_spills_to_reg;
+             // Maxwell and Pascal: short matrix kernels wait for their loads, and starting all of them first gains more than
+diff -urN a/src/nouveau/compiler/nak/assign_regs.rs b/src/nouveau/compiler/nak/assign_regs.rs
+--- a/src/nouveau/compiler/nak/assign_regs.rs
++++ b/src/nouveau/compiler/nak/assign_regs.rs
+@@ -84,6 +84,9 @@
+ 
+ struct SSAUseMap {
+     ssa_map: FxHashMap<SSAValue, Vec<(usize, SSAUse)>>,
++    /// What a value is calculated with, where the registers should come from
++    /// different banks
++    partners: FxHashMap<SSAValue, Vec<(usize, SSAValue)>>,
+ }
+ 
+ impl SSAUseMap {
+@@ -117,8 +120,51 @@
+         }
+     }
+ 
+-    pub fn add_block(&mut self, b: &BasicBlock) {
++    fn add_partners(&mut self, ip: usize, srcs: &[Src]) {
++        for (i, a) in srcs.iter().enumerate() {
++            let Some([a]) = src_ssa_ref(a) else {
++                continue;
++            };
++            for (j, b) in srcs.iter().enumerate() {
++                if let Some([b]) = src_ssa_ref(b) {
++                    let gprs = a.file() == RegFile::GPR
++                        && b.file() == RegFile::GPR;
++                    if i != j && a != b && gprs {
++                        self.partners.entry(*a).or_default().push((ip, *b));
++                    }
++                }
++            }
++        }
++    }
++
++    /// The banks of the registers that ssa is calculated with after ip, as
++    /// the number of clashes for each bank
++    fn bank_clashes(
++        &self,
++        ssa: SSAValue,
++        ip: usize,
++        reg_of: impl Fn(SSAValue) -> Option<u32>,
++    ) -> Option<[u32; 4]> {
++        let v = self.partners.get(&ssa)?;
++        let mut clashes = [0; 4];
++        let p = v.partition_point(|(uip, _)| *uip <= ip);
++        for (_, other) in &v[p..] {
++            if let Some(reg) = reg_of(*other) {
++                clashes[(reg % 4) as usize] += 1;
++            }
++        }
++        Some(clashes)
++    }
++
++    pub fn add_block(&mut self, b: &BasicBlock, banks: bool) {
+         for (ip, instr) in b.instrs.iter().enumerate() {
++            if banks {
++                match &instr.op {
++                    Op::HFma2(op) => self.add_partners(ip, &op.srcs),
++                    Op::FFma(op) => self.add_partners(ip, &op.srcs),
++                    _ => (),
++                }
++            }
+             match &instr.op {
+                 Op::RegOut(op) => {
+                     for (i, src) in op.srcs.iter().enumerate() {
+@@ -141,11 +187,12 @@
+         }
+     }
+ 
+-    pub fn for_block(b: &BasicBlock) -> SSAUseMap {
++    pub fn for_block(b: &BasicBlock, banks: bool) -> SSAUseMap {
+         let mut am = SSAUseMap {
+             ssa_map: Default::default(),
++            partners: Default::default(),
+         };
+-        am.add_block(b);
++        am.add_block(b, banks);
+         am
+     }
+ }
+@@ -473,9 +520,26 @@
+             }
+         }
+ 
+-        let reg = self
++        let mut reg = self
+             .try_find_unused_reg_range(0, 1, 1, 0)
+             .expect("Failed to find free register");
++        // Only GPRs have partners
++        let clashes = sum.bank_clashes(ssa, ip, |o| self.try_get_reg(o));
++        if let Some(clashes) = clashes {
++            // Wide loads need whole groups of four, so fill the ones that
++            // are in use already before a new one
++            if let Some(best) = (0..self.num_regs)
++                .filter(|r| !self.reg_is_used(*r))
++                .min_by_key(|r| {
++                    let quad = r & !3;
++                    let fresh = (quad..min(quad + 4, self.num_regs))
++                        .all(|q| !self.reg_is_used(q));
++                    (clashes[(r % 4) as usize], fresh, *r)
++                })
++            {
++                reg = best;
++            }
++        }
+         self.assign_reg(ssa, reg);
+         reg
+     }
+@@ -1280,6 +1344,7 @@
+         bl: &BL,
+         pred_ra: Option<&PerRegFile<RegAllocator>>,
+         phi_webs: &mut PhiWebs,
++        banks: bool,
+     ) {
+         // Populate live in from the register file we're handed.  We'll add more
+         // live in when we process the OpPhiDst, if any.
+@@ -1300,7 +1365,7 @@
+             }
+         }
+ 
+-        let sum = SSAUseMap::for_block(b);
++        let sum = SSAUseMap::for_block(b, banks);
+ 
+         let mut instrs = Vec::new();
+         let mut srcs_killed = KillSet::new();
+@@ -1524,6 +1589,13 @@
+             }
+         });
+ 
++        // Maxwell and Pascal read each register from one of four banks (its
++        // number modulo 4), and a bank gives one value per cycle.
++        // Only measured with compute shaders so far.
++        let banks = self.sm.sm() >= 50
++            && self.sm.sm() < 70
++            && matches!(&self.info.stage, ShaderStageInfo::Compute(_));
++
+         let mut phi_webs = PhiWebs::new(f);
+ 
+         let mut blocks: Vec<AssignRegsBlock> = Vec::new();
+@@ -1539,7 +1611,13 @@
+             let bl = live.block_live(b_idx);
+ 
+             let mut arb = AssignRegsBlock::new(&limit, tmp_gprs);
+-            arb.first_pass(&mut f.blocks[b_idx], bl, pred_ra, &mut phi_webs);
++            arb.first_pass(
++                &mut f.blocks[b_idx],
++                bl,
++                pred_ra,
++                &mut phi_webs,
++                banks,
++            );
+ 
+             assert!(blocks.len() == b_idx);
+             blocks.push(arb);

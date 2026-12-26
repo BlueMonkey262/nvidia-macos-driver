@@ -8,7 +8,7 @@
 #pragma once
 #include <stdint.h>
 
-struct NvrmlObj { uint32_t client, h, parent, cls : 31, kids : 1; };   // kids: something was allocated below it; h 0 = empty slot
+struct NvrmlObj { uint32_t client, h, parent, cls : 24, engine : 7, kids : 1; };   // engine: a channel's, from its bind; kids: something was allocated below it; h 0 = empty slot
 
 class NvrmlObjs {
     enum { kFirst = 256, kMost = 1u << 20 };
@@ -44,6 +44,11 @@ public:
         for (uint32_t i = 0; i < cap; i++) if (t[i].h && t[i].client == c && (t[i].cls & 0xff) == low && !nth--) return t[i].parent;
         return 0;
     }
+    // Client c's next object from slot i on whose class matches under `mask`; i moves past it. Nothing may be added or taken meanwhile.
+    const NvrmlObj *next(uint32_t &i, uint32_t c, uint32_t cls, uint32_t mask) const {
+        while (i < cap) { const NvrmlObj &o = t[i++]; if (o.h && o.client == c && (o.cls & mask) == cls) return &o; }
+        return nullptr;
+    }
     // Makes sure one more object fits: called before the RM creates it, so an object is never left unrecorded.
     bool room() {
         if (cap && used < cap / 4 * 3) return true;
@@ -61,8 +66,8 @@ public:
     void add(uint32_t c, uint32_t h, uint32_t parent, uint32_t cls) {
         if (!h || !cap) return;
         if (NvrmlObj *p = find(c, parent)) p->kids = 1;
-        if (NvrmlObj *o = find(c, h)) { o->parent = parent; o->cls = cls & 0x7fffffffu; return; }
-        put(NvrmlObj{ c, h, parent, cls & 0x7fffffffu, 0 });
+        if (NvrmlObj *o = find(c, h)) { o->parent = parent; o->cls = cls & 0xffffffu; o->engine = 0; return; }
+        put(NvrmlObj{ c, h, parent, cls & 0xffffffu, 0, 0 });
     }
     // Forgets h and everything below it (h 0: the whole client), so no stale child can make a later free of a reused
     // handle look narrow.
@@ -70,7 +75,7 @@ public:
         if (!cap) return;
         if (h) if (NvrmlObj *o = find(c, h)) if (!o->kids) { take((uint32_t)(o - t)); return; }
         // Mark by class value 0x7fffffff: an object goes when its parent goes. One round per level of the tree.
-        enum { kGone = 0x7fffffff };
+        enum { kGone = 0xffffff };
         bool more = false;
         for (uint32_t i = 0; i < cap; i++) if (t[i].h && t[i].client == c && (!h || t[i].h == h || t[i].parent == h)) { t[i].cls = kGone; more = true; }
         while (h && more) {

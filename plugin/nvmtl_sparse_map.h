@@ -43,6 +43,22 @@ static inline const char *nvmtl_sparse_region_refusal(uint32_t w, uint32_t h, ui
     return NULL;
 }
 
+/* Metal gives mapping regions in tiles (what convertSparsePixelRegions returns); this makes texels of them, clipped at the
+   level's edge. Returns 0 when the region is empty or reaches outside the level's tiles. */
+static inline int nvmtl_sparse_region_from_tiles(uint32_t w, uint32_t h, uint32_t d, uint32_t level, const uint32_t gran[3], uint32_t org[3], uint32_t size[3])
+{
+    const uint32_t ext[3] = { nvmtl_sparse_dim(w, level), nvmtl_sparse_dim(h, level), nvmtl_sparse_dim(d, level) };
+    for (int i = 0; i < 3; i++) {
+        if (!gran[i] || !size[i]) return 0;
+        const uint32_t tiles = (ext[i] - 1) / gran[i] + 1;
+        if (org[i] >= tiles || size[i] > tiles - org[i]) return 0;
+        const int edge = org[i] + size[i] == tiles;
+        org[i] *= gran[i];
+        size[i] = edge ? ext[i] - org[i] : size[i] * gran[i];
+    }
+    return 1;
+}
+
 /* the tile blocks of a valid region, x fastest; returns the count, or -1 when `cap` is too small */
 static inline int nvmtl_sparse_tiles(uint32_t w, uint32_t h, uint32_t d, uint32_t level, const uint32_t gran[3], const uint32_t org[3], const uint32_t size[3],
                                      nvmtl_sparse_tile *out, int cap)

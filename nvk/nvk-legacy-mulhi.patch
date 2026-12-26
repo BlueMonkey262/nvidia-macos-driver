@@ -1,0 +1,143 @@
+diff -u -r a/src/nouveau/compiler/nak/builder.rs b/src/nouveau/compiler/nak/builder.rs
+--- a/src/nouveau/compiler/nak/builder.rs
++++ b/src/nouveau/compiler/nak/builder.rs
+@@ -526,7 +526,59 @@
+         dst
+     }
+ 
++    /// The upper 32 bits of x * y without imul.hi, which gives one result per
++    /// cycle for a whole SM on SM50 (32 cycles for each warp)
++    fn umul_high_xmad(&mut self, x: Src, y: Src) -> SSAValue {
++        debug_assert!(self.sm() >= 50 && self.sm() < 70);
++        // The halves of a constant are constants as well
++        let (yl, yh, h) = match y.src_ref {
++            SrcRef::Imm32(i) => ((i & 0xffff).into(), (i >> 16).into(), false),
++            _ => (y.clone(), y, true),
++        };
++        let ll = self.xmad(
++            [x.clone(), yl.clone(), 0.into()],
++            [false, false],
++            XMadMode::Plain,
++        );
++        // None of these sums can be more than 32 bits
++        let hl = self.xmad(
++            [x.clone(), yl, ll.into()],
++            [true, false],
++            XMadMode::CHi,
++        );
++        let lh = self.xmad(
++            [x.clone(), yh.clone(), hl.into()],
++            [false, h],
++            XMadMode::CLo,
++        );
++        let hh = self.xmad([x, yh, hl.into()], [true, h], XMadMode::CHi);
++        let carry = self.shr(lh.into(), 16.into(), false);
++        self.iadd(hh.into(), carry.into(), 0.into())
++    }
++
++    fn imul_high(&mut self, x: Src, y: Src, signed: bool) -> SSAValue {
++        if self.sm() < 50 || self.sm() >= 70 {
++            return self.imul_2x32_64(x, y, signed)[1];
++        }
++        let hi = self.umul_high_xmad(x.clone(), y.clone());
++        if !signed {
++            return hi;
++        }
++        // Read as signed, a negative factor is 2^32 less
++        let xs = self.shr(x.clone(), 31.into(), true);
++        let ys = self.shr(y.clone(), 31.into(), true);
++        let a = self.lop2(LogicOp2::And, xs.into(), y);
++        let b = self.lop2(LogicOp2::And, ys.into(), x);
++        let hi = self.iadd(hi.into(), Src::from(a).ineg(), 0.into());
++        self.iadd(hi.into(), Src::from(b).ineg(), 0.into())
++    }
++
+     fn imul_2x32_64(&mut self, x: Src, y: Src, signed: bool) -> SSARef {
++        if self.sm() >= 50 && self.sm() < 70 {
++            let lo = self.imul(x.clone(), y.clone());
++            let hi = self.imul_high(x, y, signed);
++            return [lo, hi].into();
++        }
+         let dst = self.alloc_ssa_vec(RegFile::GPR, 2);
+         if self.sm() >= 70 {
+             self.push_op(OpIMad64 {
+diff -u -r a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/from_nir.rs
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -1615,8 +1615,7 @@
+             }
+             nir_op_imul_high | nir_op_umul_high => {
+                 let signed = alu.op == nir_op_imul_high;
+-                let dst64 = b.imul_2x32_64(srcs(0), srcs(1), signed);
+-                dst64[1].into()
++                b.imul_high(srcs(0), srcs(1), signed).into()
+             }
+             nir_op_ine => {
+                 if alu.get_src(0).bit_size() == 1 {
+diff -u -r a/src/nouveau/compiler/nak/ir.rs b/src/nouveau/compiler/nak/ir.rs
+--- a/src/nouveau/compiler/nak/ir.rs
++++ b/src/nouveau/compiler/nak/ir.rs
+@@ -4034,6 +4034,10 @@
+     Mrg,
+     /// ((x * y) << 16) + (srcs[1] << 16) + z
+     PslCbcc,
++    /// (x * y) + (z & 0xffff)
++    CLo,
++    /// (x * y) + (z >> 16)
++    CHi,
+ }
+ 
+ /// 16x16-bit multiply-add with a fixed latency, where x and y are the low or
+@@ -4061,6 +4065,8 @@
+                 XMadMode::Psl => ".psl",
+                 XMadMode::Mrg => ".mrg",
+                 XMadMode::PslCbcc => ".psl.cbcc",
++                XMadMode::CLo => ".clo",
++                XMadMode::CHi => ".chi",
+             }
+         )?;
+         let half = |h| if h { ".h1" } else { ".h0" };
+diff -u -r a/src/nouveau/compiler/nak/sm50.rs b/src/nouveau/compiler/nak/sm50.rs
+--- a/src/nouveau/compiler/nak/sm50.rs
++++ b/src/nouveau/compiler/nak/sm50.rs
+@@ -1563,7 +1563,10 @@
+         use RegFile::GPR;
+         let [src0, src1, src2] = &mut self.srcs;
+         match self.mode {
+-            XMadMode::Plain | XMadMode::Psl => {
++            XMadMode::Plain
++            | XMadMode::Psl
++            | XMadMode::CLo
++            | XMadMode::CHi => {
+                 if swap_srcs_if_not_reg(src0, src1, GPR) {
+                     self.high.swap(0, 1);
+                 }
+@@ -1590,6 +1593,8 @@
+             XMadMode::Psl => (true, false, 0_u8),
+             XMadMode::Mrg => (false, true, 0_u8),
+             XMadMode::PslCbcc => (true, false, 4_u8),
++            XMadMode::CLo => (false, false, 1_u8),
++            XMadMode::CHi => (false, false, 2_u8),
+         };
+ 
+         match &self.srcs[1].src_ref {
+@@ -1602,15 +1607,17 @@
+                 e.set_field(50..53, cmode);
+             }
+             SrcRef::Imm32(imm32) => {
+-                assert!(!self.high[1] && !mrg && cmode == 0);
++                assert!(!self.high[1] && !mrg && cmode < 4);
+                 e.set_opcode(0x3600);
++                e.set_field(50..53, cmode);
+                 // Only the low half takes part in the multiply
+                 e.set_field(20..36, *imm32 & 0xffff);
+                 e.set_bit(36, psl);
+             }
+             SrcRef::CBuf(cb) => {
+-                assert!(!mrg && cmode == 0);
++                assert!(!mrg && cmode < 4);
+                 e.set_opcode(0x4e00);
++                e.set_field(50..52, cmode);
+                 e.set_src_cb(20..39, cb);
+                 e.set_bit(52, self.high[1]);
+                 e.set_bit(55, psl);

@@ -18,7 +18,7 @@ case $1 in
 esac'''
 
 
-def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', blank='1', cmd='run', logout=False, term=False, crash_loop=False, late=0, kept=None, more=(), video=None, noboost=False):
+def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, crash=False, login_at_kill=False, frames='5', blank='1', cmd='run', logout=False, term=False, crash_loop=False, late=0, kept=None, more=(), video=None, noboost=False, knobs=None):
     with tempfile.TemporaryDirectory() as d:
         t = pathlib.Path(d); (t / 'bin').mkdir(); (t / 'sys').mkdir()
         keep = t / 'root/Library/NullMoth/legacyrm'; keep.mkdir(parents=True); (t / 'root/Library/LaunchDaemons').mkdir()
@@ -35,6 +35,8 @@ def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, cras
         if kept is not None: (keep / 'power-limit').write_text(kept + '\n')
         conf = t / 'root/usr/local/etc/nvencvt.conf'
         if video is not None: conf.parent.mkdir(parents=True); conf.write_text(video)
+        plug = t / 'root/Library/GPUBundles/nvmtl/nvrm610.conf'; plug.parent.mkdir(parents=True)
+        if knobs is not None: plug.write_text(knobs)
         if noboost: (keep / 'boost-off').touch()
         if tries is not None: (keep / 'desktop-tries').write_text(tries + '\n')
         (t / 'user').write_text(user + '\n'); (t / 'ws').write_text('100\n')
@@ -49,7 +51,7 @@ def run(tries=None, user='root', dock=False, sysctls=None, no_screen=False, cras
         r = subprocess.run((['timeout', '2'] if stays else []) + ['bash', str(s), cmd, *more], capture_output=True, text=True, timeout=90,
                            env={**os.environ, 'T': str(t), 'NULLMOTH_DESKTOP_ROOT': str(t / 'root'), 'NULLMOTH_DESKTOP_WAIT': '3'})
         rd = lambda p: p.read_text() if p.exists() else ''
-        return dict(boost=rd(t / 'sys/debug.nvrml_boost').strip(), noboost=(keep / 'boost-off').exists(), video=rd(conf).splitlines(), power=rd(t / 'sys/debug.nvrml_power_limit').strip(), kept=rd(keep / 'power-limit').strip(), err=r.stderr, rc='waiting' if r.returncode == 124 else r.returncode, out=r.stdout, kills=rd(t / 'kills').count('killed'), tries=rd(keep / 'desktop-tries').strip(), writes=rd(t / 'writes').split(),
+        return dict(boost=rd(t / 'sys/debug.nvrml_boost').strip(), noboost=(keep / 'boost-off').exists(), video=rd(conf).splitlines(), knobs=rd(plug).splitlines(), power=rd(t / 'sys/debug.nvrml_power_limit').strip(), kept=rd(keep / 'power-limit').strip(), err=r.stderr, rc='waiting' if r.returncode == 124 else r.returncode, out=r.stdout, kills=rd(t / 'kills').count('killed'), tries=rd(keep / 'desktop-tries').strip(), writes=rd(t / 'writes').split(),
                     plist=(t / 'root/Library/LaunchDaemons/com.nullmoth.legacyrm-desktop.plist').exists())
 
 
@@ -110,6 +112,14 @@ r = switch('hevc_encoder', 'on', video=mine); arm('and on again', r['rc'] == 0 a
 r = switch('video_decoder', 'on', video='NVENCVT_NO_DEC=1\n'); arm('the last line can go', r['rc'] == 0 and r['video'] == [], r)
 for bad in (('x', 'on'), ('hevc_encoder', 'maybe'), ('hevc_encoder',), ()):
     r = switch(*bad, video=mine); arm(f'{bad} is refused and changes nothing', r['rc'] == 1 and r['video'] == mine.splitlines(), r)
+a, z, on = '# --- my settings, kept on update ---', '# --- end my settings ---', 'NVMTL_FPS_ADAPT=1'
+r = switch('frame_limit', 'on'); arm('the frame rate limit is turned on, also without a settings file', r['rc'] == 0 and r['knobs'] == [a, on, z] and not r['video'], r)
+ship = 'NVMTL_RES2_WS=1\nNVMTL_FPS_LIMIT=0\n'
+r = switch('frame_limit', 'on', knobs=ship); arm('the shipped lines stay above it', r['knobs'] == ship.splitlines() + [a, on, z], r)
+own = f'{ship}{a}\nNVMTL_CARD=1\n{on}\n{z}\n'
+r = switch('frame_limit', 'on', knobs=own); arm('turned on twice is one line in the block that is there', r['knobs'] == own.splitlines(), r)
+r = switch('frame_limit', 'off', knobs=own); arm('turned off, the other settings stay', r['rc'] == 0 and r['knobs'] == ship.splitlines() + [a, 'NVMTL_CARD=1', z], r)
+r = switch('frame_limit', 'maybe', knobs=own); arm('the frame rate limit needs on or off', r['rc'] == 1 and r['knobs'] == own.splitlines(), r)
 b = {'nvrml_boost': '1'}
 r = switch('boost', 'off', sysctls=b); arm('boost off is set and kept', r['rc'] == 0 and r['boost'] == '0' and r['noboost'] and not r['video'], r)
 r = switch('boost', 'on', sysctls={'nvrml_boost': '0'}, noboost=True); arm('boost on again', r['rc'] == 0 and r['boost'] == '1' and not r['noboost'], r)

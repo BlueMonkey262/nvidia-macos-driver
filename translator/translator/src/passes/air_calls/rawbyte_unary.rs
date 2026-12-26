@@ -886,13 +886,28 @@ pub(in crate::passes) fn lower_fast_tanh(
     x: Word,
 ) -> Result<Vec<Instruction>, String> {
     let elem = element_type(ctx, rty);
-    let (scale_scalar, one_scalar) = if is_half_scalar(ctx, elem) {
-        (ctx.const_half(2.885_39), ctx.const_half(1.0))
+    // Above the limit the result is 1 long since, but exp2 would soon be infinite and inf / inf not a number. A
+    // compare and a select, not FMin, so that a NaN argument still gives NaN.
+    let (scale_scalar, one_scalar, limit_scalar) = if is_half_scalar(ctx, elem) {
+        (
+            ctx.const_half(2.885_39),
+            ctx.const_half(1.0),
+            ctx.const_half(15.0),
+        )
     } else {
-        (ctx.const_float(2.885_39), ctx.const_float(1.0))
+        (
+            ctx.const_float(2.885_39),
+            ctx.const_float(1.0),
+            ctx.const_float(64.0),
+        )
     };
     let (scale, one) = clamp_edges(ctx, rty, scale_scalar, one_scalar);
+    let (limit, _) = clamp_edges(ctx, rty, limit_scalar, one_scalar);
+    let lanes = vector_len(ctx, rty);
+    let bool_ty = ty_bool_shaped(ctx, lanes);
     let ext = ctx.glsl();
+    let product = ctx.module.fresh_id();
+    let above = ctx.module.fresh_id();
     let scaled = ctx.module.fresh_id();
     let t = ctx.module.fresh_id();
     let num = ctx.module.fresh_id();
@@ -901,8 +916,24 @@ pub(in crate::passes) fn lower_fast_tanh(
         Instruction::new(
             Op::FMul,
             Some(rty),
-            Some(scaled),
+            Some(product),
             vec![Operand::IdRef(x), Operand::IdRef(scale)],
+        ),
+        Instruction::new(
+            Op::FOrdGreaterThan,
+            Some(bool_ty),
+            Some(above),
+            vec![Operand::IdRef(product), Operand::IdRef(limit)],
+        ),
+        Instruction::new(
+            Op::Select,
+            Some(rty),
+            Some(scaled),
+            vec![
+                Operand::IdRef(above),
+                Operand::IdRef(limit),
+                Operand::IdRef(product),
+            ],
         ),
         Instruction::new(
             Op::ExtInst,

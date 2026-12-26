@@ -123,6 +123,12 @@ static void settings(const char *line)
     if (f) fclose(f);
     key("settings"); first = true; putchar('{');
     for (int i = 0; i < 3; i++) { key(names[i][0]); fputs(off[i] ? "false" : "true", stdout); }
+    bool limit = false;                                      // the last line for a name counts, as in the plugin
+    if ((f = fopen("/Library/GPUBundles/nvmtl/nvrm610.conf", "r"))) {
+        while (fgets(row, sizeof row, f)) if (!strncmp(row, "NVMTL_FPS_ADAPT=", 16)) limit = row[16] == '1';
+        fclose(f);
+    }
+    key("frame_limit"); fputs(limit ? "true" : "false", stdout);
     if (field(line, "boost") >= 0) { key("boost"); fputs(field(line, "boost") ? "true" : "false", stdout); }
     putchar('}'); first = false;
 }

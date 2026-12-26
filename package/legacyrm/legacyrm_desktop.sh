@@ -58,9 +58,28 @@ set_boost() {
 
 # the switches of the control app. The video codecs read VIDEO in every program that starts; a line there leaves one out
 VIDEO=$R/usr/local/etc/nvencvt.conf
+KNOBS=$R/Library/GPUBundles/nvmtl/nvrm610.conf
+KNOBS_START='# --- my settings, kept on update ---'; KNOBS_END='# --- end my settings ---'
+
+# the automatic frame rate limit: one line in the user's own block of the graphics driver's settings, off without it
+set_frame_limit() {
+  local from=$KNOBS
+  case $1 in on|off) ;; *) echo "A setting is either on or off." >&2; return 1;; esac
+  [ -e "$KNOBS" ] || from=/dev/null
+  awk -v on="$1" -v a="$KNOBS_START" -v z="$KNOBS_END" '
+    /^[ \t]*NVMTL_FPS_ADAPT[ \t]*=/ { next }
+    $0 == z && on == "on" && !done { print "NVMTL_FPS_ADAPT=1"; done = 1 }
+    { print }
+    END { if (on == "on" && !done) { print a; print "NVMTL_FPS_ADAPT=1"; print z } }' "$from" > "$KNOBS.new" && chmod 644 "$KNOBS.new" && mv -f "$KNOBS.new" "$KNOBS" ||
+    { echo "The setting could not be saved in $KNOBS." >&2; return 1; }
+  [ -n "$R" ] || chown root:wheel "$KNOBS"
+  echo "frame_limit $1"
+}
+
 set_switch() {
   local name on=$2
   [ "$1" = boost ] && { set_boost "$on"; return; }
+  [ "$1" = frame_limit ] && { set_frame_limit "$on"; return; }
   case $1 in h264_encoder) name=NVENCVT_NO_H264;; hevc_encoder) name=NVENCVT_NO_HEVC;; video_decoder) name=NVENCVT_NO_DEC;; *) echo "There is no setting called $1." >&2; return 1;; esac
   case $on in on|off) ;; *) echo "A setting is either on or off." >&2; return 1;; esac
   mkdir -p "$(dirname "$VIDEO")" && { [ ! -e "$VIDEO" ] || grep -v "^$name=" "$VIDEO"; [ "$on" = on ] || echo "$name=1"; } > "$VIDEO.new" && chmod 644 "$VIDEO.new" && mv -f "$VIDEO.new" "$VIDEO" ||
@@ -87,8 +106,10 @@ cut_short() {
 # waits for a login window that keeps its process and shows a picture; then this start counts as good. Frames alone do not
 # count: nvaccel_iop_blank has the ones that were a single colour, and a black screen consists of those
 settle() {
-  local ws='' now frames blank i=0 crashed=0
+  local ws='' now frames blank i=0 crashed=0 awake
   trap cut_short TERM
+  # A screen that goes to sleep before its first picture shows none, and a working start counted as failed.
+  caffeinate -d -u -t 130 2>/dev/null & awake=$!
   # 23 rounds, and up to 120 while the same login window lives without a picture: after a driver update every shader is
   # translated again before the first one, which took longer than 23 s and counted a working start as failed
   while [ $i -lt 23 ] || { [ $i -lt 120 ] && [ $crashed = 0 ] && [ -n "$ws" ] && [ "$(pictures)" -le 0 ] && ! { [ "$1" = restarted ] && logged_in; }; }; do
@@ -99,6 +120,7 @@ settle() {
     [ $crashed = 0 ] && [ "$(pictures)" -gt 0 ] && seen=1
   done
   frames=$(pictures); blank=$(rd nvaccel_iop_blank)
+  kill "$awake" 2>/dev/null
   if [ $crashed = 0 ] && [ -n "$ws" ] && [ "$(pgrep -x -u _windowserver WindowServer)" = "$ws" ] && [ "$frames" -gt 0 ]; then
     echo 0 > "$TRIES"; say "the card draws the desktop ($frames frames with a picture so far)"
   elif [ "$1" = restarted ] && logged_in; then echo 0 > "$TRIES"; say "somebody logged in while this was checking; counted as working"

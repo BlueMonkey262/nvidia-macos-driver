@@ -285,6 +285,11 @@ void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p);
 int  nvmtl_vk_compute_pipeline_create(const void *cs, size_t n, nvk_pipeline *out);
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz);
 void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3]);
+/* A thread grid is up to 8 dispatches: the whole threadgroups and, for each axis that does not divide, its shorter last one
+ * (bit d of piece: the last one on axis d). gc = its threadgroups; 0 when there is no such piece. */
+int  nvmtl_vk_dispatch_piece(const uint32_t threads[3], const uint32_t tg[3], uint32_t piece, uint32_t gc[3]);
+/* The same dispatch when the GPU decides whether it runs: args[piece] at off holds that piece's threadgroups, or zeros. */
+void nvmtl_vk_cmd_dispatch_threads_masked(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3], nvk_buffer *const args[8], size_t off);
 /* the kernel name the next dispatch on this thread is logged under (NVMTL_DISPATCH_TIME) */
 void nvmtl_vk_dispatch_label(const char *name);
 /* the kernel's SPIR-V hash (FNV-1a, the profile and pipeline-key hash) the next dispatch on this thread is recorded under */
@@ -421,7 +426,7 @@ int  nvmtl_vk_bind_texel_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void 
 int  nvmtl_spirv_has_index1(const void *p, size_t n);
 int  nvmtl_vk_cmd_attachment_view_n(nvk_cmdbuf *c, nvk_image *img, int depth, uint32_t level, uint32_t slice, uint32_t nlayers,
                                     uint32_t vkfmt, int a8, void **out, uint32_t *w, uint32_t *h);
-int  nvmtl_vk_image_view_create_range_swz(nvk_image *img, uint32_t vkfmt, int a8, uint32_t baseLevel, uint32_t levelCount, uint32_t baseLayer,
+int  nvmtl_vk_image_view_create_range_swz(nvk_image *img, uint32_t vkfmt, int a8, uint32_t aspect, uint32_t baseLevel, uint32_t levelCount, uint32_t baseLayer,
                                           uint32_t layerCount, uint32_t mtl_view_type, const uint8_t mtl_swz[4], void **out_view);
 void nvmtl_vk_pipeline_sig(const nvk_pipeline *p, nvk_rtsig *out);
 int  nvmtl_vk_pipeline_compatible(const nvk_rtsig *sig, const nvk_pipeline *p);
@@ -529,6 +534,7 @@ uint64_t nvmtl_vk_buffer_address(nvk_buffer *b);
 int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
 typedef struct { void *mem; void *map; size_t size; uint32_t memtype; int host_visible; } nvk_heap;
 int  nvmtl_vk_heap_create(size_t size, int host_visible, nvk_heap *out);
+int  nvmtl_vk_heap_create_sparse(size_t size, nvk_heap *out);   // private memory that sparse blocks can be bound to
 void nvmtl_vk_image_parked(nvk_image *i);     /* the image went to a park for reuse (alive, recyclable) */
 void nvmtl_vk_image_recycled(nvk_image *i);   /* a parked image was taken back into use */
 int nvmtl_vk_heap_zero(nvk_heap *h, const char *what);   /* clear a fresh heap to zero before its first placement (NVMTL_HEAP_ZERO) */

@@ -1,0 +1,16 @@
+diff -urN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+@@ -538,6 +538,12 @@
+    if (nvmtl_cfg_getenv("NVRM_XNU_TRACE")) fprintf(stderr, "nvrm: GR_GET_INFO SM_VERSION %#x chipset %#x -> nak sm %u\n", smVersion, archInfoParams.architecture | archInfoParams.implementation, nvkmd_nvrm_sm_for_chipset(archInfoParams.architecture | archInfoParams.implementation, smVersion));
+    uint32_t maxWarpsPerSm = grGetInfoParams.grInfoList[1].data;
+    uint32_t litterNumSmPerTpc = grGetInfoParams.grInfoList[2].data;
++   /* The 387 RM gives one SM of 128 warps for each TPC of GP100. It has two of 64, as in mp_per_tpc_for_chipset() of
++    * nouveau_device.c, and applications divide their work by the number of SMs. */
++   if (archInfoParams.architecture + archInfoParams.implementation == 0x130 && litterNumSmPerTpc == 1 && maxWarpsPerSm == 128) {
++      litterNumSmPerTpc = 2;
++      maxWarpsPerSm = 64;
++   }
+ 
+    uint32_t gpcCount = 0;
+    uint32_t tpcCount = 0;

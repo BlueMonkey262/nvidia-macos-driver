@@ -175,9 +175,9 @@ if kind and have_cc:
         r = subprocess.run(['clang', '-o', str(d / 'k'), str(d / 'k.c')], capture_output=True, text=True)
         got = subprocess.run([str(d / 'k')], capture_output=True, text=True).stdout.split() if r.returncode == 0 else [r.stderr[-200:]]
         # RTX 5060, 5090, 5070 -> Blackwell 4; RTX 4090 -> Ada 1; RTX 3070 -> Ampere 3; GTX 1650 -> TU117 2;
-        # RTX 2060, 2080, GTX 1660 -> Turing 5; GTX 1060 (Pascal) and an ID past Blackwell -> none
-        check('RTX 50 is Blackwell, RTX 20 and GTX 1660 are Turing, the kinds known before are unchanged, Pascal is none',
-              got == ['4', '4', '4', '1', '3', '2', '5', '5', '5', '0', '0'], ' '.join(got))
+        # RTX 2060, 2080, GTX 1660 -> Turing 5; GTX 1060 -> Pascal 6; an ID past Blackwell -> none
+        check('RTX 50 is Blackwell, RTX 20 and GTX 1660 are Turing, the kinds known before are unchanged, Pascal is 6',
+              got == ['4', '4', '4', '1', '3', '2', '5', '5', '5', '6', '0'], ' '.join(got))
 dec = (V / 'vt/nvencvt_dec.c').read_text()
 reg = function(dec, 'OSStatus NVDecVT_Register(')
 check('Blackwell registers the H.264 decoder alone',

@@ -23,7 +23,7 @@
 #   NVK_SYSROOT     x86_64 prefix holding lib/pkgconfig for zlib (and any other library the build needs)
 #   NVK_JOBS        parallel jobs (default 6)
 #   NVK_FLOOR       macOS deployment floor (default 15.0, the release)
-#   NVK_EXTRA_PATCHES  space-separated names of extra patches in nvk/ applied last (e.g. nvk-upstream-nak); Pascal behind NVRMLegacy: "nvk-legacy-rm nvk-legacy-kind-va nvk-wait-no-yield nvk-legacy-prio nvk-dropped-root-cache nvk-legacy-xmad nvk-legacy-loads nvk-legacy-texlat nvk-legacy-half"
+#   NVK_EXTRA_PATCHES  space-separated names of extra patches in nvk/ applied last (e.g. nvk-upstream-nak); Pascal behind NVRMLegacy: "nvk-legacy-rm nvk-legacy-kind-va nvk-wait-no-yield nvk-legacy-prio nvk-dropped-root-cache nvk-legacy-xmad nvk-legacy-loads nvk-legacy-texlat nvk-legacy-half nvk-legacy-banks nvk-legacy-crs nvk-legacy-sm-count nvk-legacy-piece-pages nvk-legacy-bounds nvk-legacy-sparse nvk-legacy-copy nvk-legacy-sides nvk-legacy-hoist nvk-legacy-mulhi nvk-legacy-fill nvk-legacy-merge nvk-legacy-pieces nvk-legacy-exact"
 #   NVK_RM580       1 builds for the closed 580 core (kexts/NVRMVolta): the second argument is then the 580.196.11 tree, used as it is
 #   NVK_REF_EXPORTS optional file with the exported symbols to compare against (one name per line, sorted)
 #   NVK_NOUVEAU     1 builds the nouveau backend as well (nvk/nvk-nouveau-macos.patch, -Dnvk-macos-nouveau=true; docs/NVK-NOUVEAU.md) and puts the
@@ -51,7 +51,7 @@ case $REL in
   3.0) FIXES=$NVK/nvk-fixes-after-def16.patch   # 2.9's set plus the uncached command stream
        CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-metal-wsi nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-predload-width nvk-stream-uncached" ;;
   3.1) FIXES=$NVK/nvk-fixes-after-def16.patch   # 3.0's set plus the late memory-access split (nvk-nak-late-split) and the opt-in NVRM_610_BOOST=apps (nvk-boost-apps)
-       CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-metal-wsi nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-predload-width nvk-stream-uncached nvk-nak-late-split nvk-boost-apps nvk-set-immutable" ;;
+       CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-metal-wsi nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-predload-width nvk-stream-uncached nvk-nak-late-split nvk-boost-apps nvk-set-immutable nvk-exact-magic nvk-exact-arc" ;;
   2.8) FIXES=$NVK/release-2.8/nvk-fixes-after-def16.patch
        BASE=17ca6174   # the 2.8 / 2.8.1 package was built on this Mesa; 2.9 moved to nvk/MESA_BASE (26.3)
        CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef" ;;

@@ -222,6 +222,7 @@ public:
     NV_STATUS unmapMemory(NVOS34_PARAMETERS *p);
     void releaseHostMem(NvU32 hClient, NvU32 hMemory);
     void releaseMaps(NvU32 hClient, NvU32 hMemory);
+    void unstick(NvU32 hClient);
 };
 
 class NVRMLegacy : public IOService {
@@ -260,6 +261,8 @@ public:
     bool fWaiting = false, fStopping = false;   // the thread start() leaves behind; under fLock
     NvU32 fGpuId = 0;            // the RM's id for fPci, once it has the GPU attached
     IOPCIDevice *fPci = nullptr;
+    IOMemoryMap *fRegs = nullptr;   // the card's registers, for channelBusy
+    bool channelBusy(NvU32 hClient, NvU32 hDevice, NvU32 hChannel, NvU32 *seen);
     IOLock *fLock = nullptr;
     struct Tables {              // too large to be part of the object; under fLock; kept until free()
         NVRMLegacyClient *fConns[kConnSlots];
@@ -875,6 +878,7 @@ void NVRMLegacy::stop(IOService *provider)
     if (fKLock) { IOLockFree(fKLock); fKLock = nullptr; }
     if (fCeLock) { IOLockFree(fCeLock); fCeLock = nullptr; }
     if (fCeNap) { IOLockFree(fCeNap); fCeNap = nullptr; }
+    OSSafeReleaseNULL(fRegs);
     if (fLock) { IOLockFree(fLock); fLock = nullptr; }
     IOService::stop(provider);
 }
@@ -1645,6 +1649,41 @@ void NVRMLegacyClient::releaseMaps(NvU32 hClient, NvU32 hMemory)
     while (top && !fOwner->fT->fMaps[top - 1].cookie) top--;
 }
 
+// Before the RM frees a client. It waits 4 seconds for every channel whose work does not finish (a semaphore nobody will
+// release any more, a shader without an end), one after another and with its lock held, and the desktop stands still.
+// What is not done after 0.2 seconds in all is reset, as for a decoder above; the free then finds nothing to wait for.
+// fLock held.
+void NVRMLegacyClient::unstick(NvU32 hClient)
+{
+    uint32_t i = 0;
+    const NvrmlObj *dev = fObjs.next(i, hClient, NV01_DEVICE_0, 0xffff), *o;
+    if (!dev) return;
+    int naps = 0;
+    for (i = 0; (o = fObjs.next(i, hClient, 0x6f, 0xff));) {
+        NvU32 was = 0, now = 0;
+        bool busy;
+        while ((busy = fOwner->channelBusy(hClient, dev->h, o->h, &was)) && naps < 20) { naps++; IOSleep(10); }
+        if (!busy) continue;
+        struct { NvU32 engine, subdevice; } r = { o->engine, 0 };
+        const NV_STATUS st = r.engine ? NvRmControl(hClient, o->h, NV906F_CTRL_CMD_RESET_CHANNEL, &r, sizeof r) : NV_ERR_NOT_SUPPORTED;
+        fOwner->channelBusy(hClient, dev->h, o->h, &now);
+        LOG("pid %d went away with unfinished work on channel %#x (%#x): engine %u reset -> %#x, now %#x", fPid, o->h, was, r.engine, st, now);
+    }
+}
+
+// The card's own word on a channel (NV_PCCSR_CHANNEL, busy is bit 28), at once. The RM's own idle query takes 2 seconds to say no.
+bool NVRMLegacy::channelBusy(NvU32 hClient, NvU32 hDevice, NvU32 hChannel, NvU32 *seen)
+{
+    if (!fRegs) fRegs = fPci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+    NvU32 id = ~0u;
+    NV0080_CTRL_FIFO_GET_CHANNELLIST_PARAMS l = {};
+    l.numChannels = 1; l.pChannelHandleList = NV_PTR_TO_NvP64(&hChannel); l.pChannelList = NV_PTR_TO_NvP64(&id);
+    const NV_STATUS st = NvRmControl(hClient, hDevice, NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST, &l, sizeof l);
+    if (st != NV_OK || id >= 4096 || !fRegs || fRegs->getLength() < 0x810000) { *seen = ~0u; return false; }
+    *seen = *(volatile NvU32 *)(fRegs->getVirtualAddress() + 0x800004 + id * 8);
+    return *seen != ~0u && (*seen >> 28 & 1);
+}
+
 IOReturn NVRMLegacyClient::clientClose(void)
 {
     if (OSCompareAndSwap(0, 1, &fClosed) && fOwner) {
@@ -1654,15 +1693,34 @@ IOReturn NVRMLegacyClient::clientClose(void)
         for (NvU32 &h : fClients) {
             if (!h) continue;
             // A decoder channel still here belongs to a program that was killed or crashed, perhaps in the middle of a picture.
-            // Freed like that, H.264 left the engine and then the encoder unusable until a restart.
+            // Freed like that, H.264 left the engine and then the encoder unusable until a restart. The picture is given the
+            // time to finish (2 s beside a program that keeps the bus busy) and the engine reset only when it does not: a reset
+            // cuts short what others decode, and on a busy bus the RM may never come back from it.
             NvU32 ch;
+            uint32_t at = 0;
+            const NvrmlObj *dev = fObjs.next(at, h, NV01_DEVICE_0, 0xffff);
+            const NvU32 hDev = dev ? dev->h : 0;
             for (NvU32 n = 0; (ch = fObjs.above(h, 0xb0, n)); n++) {
+                NvU32 was = ~0u;
+                bool busy = false;
+                int naps = 0;
+                while (hDev && (busy = fOwner->channelBusy(h, hDev, ch, &was)) && naps < 300) {
+                    naps++;
+                    IOLockUnlock(fOwner->fLock);       // nobody else waits for this picture; fClosed keeps this client ours
+                    IOSleep(10);
+                    IOLockLock(fOwner->fLock);
+                }
+                if (!busy && was != ~0u) {
+                    LOG("pid %d went away with a decoder: idle after %d ms", fPid, naps * 10);
+                    continue;
+                }
                 struct { NvU32 engine, subdevice; } r = { fOwner->decoder(), 0 };
                 OSIncrementAtomic(&fOwner->fDecoderResets[0]);
                 const NV_STATUS st = r.engine ? NvRmControl(h, ch, NV906F_CTRL_CMD_RESET_CHANNEL, &r, sizeof r) : NV_ERR_NOT_SUPPORTED;
                 OSIncrementAtomic(&fOwner->fDecoderResets[1]);
                 LOG("pid %d went away with a decoder: engine %u reset -> %#x", fPid, r.engine, st);
             }
+            unstick(h);
             releaseMaps(h, 0);
             NvRmFree(h, h, h);
             releaseHostMem(h, 0);
@@ -2238,6 +2296,7 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
         // freeing anything else tears down the mappings of that object only. Done before the free, and kept done
         // if the free then fails: losing a mapping is safe, a mapping that outlives its pages is not.
         const bool wide = p->hObjectOld == p->hRoot || !isLeaf(p->hRoot, p->hObjectOld);
+        if (p->hObjectOld == p->hRoot) unstick(p->hRoot);
         releaseMaps(p->hRoot, wide ? 0 : p->hObjectOld);
         p->status = NvRmFree(p->hRoot, p->hObjectParent, p->hObjectOld);
         if (p->status == NV_OK) {
@@ -2263,6 +2322,8 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
         user_addr_t up = (user_addr_t)NvP64_VALUE(p->params);
         if (copyin(up, k, p->paramsSize)) { IOFree(k, kMaxCtrlParams); p->status = NV_ERR_INVALID_ARGUMENT; break; }
         p->status = control(p, k);
+        if (p->status == NV_OK && p->cmd == NVA06F_CTRL_CMD_BIND)   // for unstick
+            if (NvrmlObj *o = fObjs.find(p->hClient, p->hObject)) o->engine = ((NVA06F_CTRL_BIND_PARAMS *)k)->engineType;
         copyout(k, up, p->paramsSize);
         IOFree(k, kMaxCtrlParams);
         break;

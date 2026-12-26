@@ -7245,7 +7245,14 @@ static void nvmtl_dt_collect(nvk_cmdbuf *c)
     free(c->dt); c->dt = NULL;
 }
 
-void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3])
+int nvmtl_vk_dispatch_piece(const uint32_t threads[3], const uint32_t tg[3], uint32_t piece, uint32_t gc[3])
+{
+    for (int d = 0; d < 3; d++) gc[d] = !tg[d] ? 0 : piece & (1u << d) ? threads[d] % tg[d] != 0 : threads[d] / tg[d];
+    if (gc[0] && gc[1] && gc[2]) return 1;
+    gc[0] = gc[1] = gc[2] = 0; return 0;
+}
+static void nvmtl_igw_note(nvk_cmdbuf *c, nvk_buffer *b, size_t off, const uint32_t tg[3]);
+static void nvmtl_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3], nvk_buffer *const *args, size_t off)
 {
     const int dt_slot = nvmtl_dt_begin(c, threads, tgIn);
     uint32_t tg[3], groups[3];
@@ -7256,20 +7263,27 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
     c->nobind = 0;
     int bound = 0;
     for (uint32_t mask = 0; mask < 8; mask++) {
-        uint32_t local[3], gc[3], tbase[3] = { 0, 0, 0 }, gbase[3] = { 0, 0, 0 }; int nonempty = 1;
+        uint32_t local[3], gc[3], tbase[3] = { 0, 0, 0 }, gbase[3] = { 0, 0, 0 };
+        if (!nvmtl_vk_dispatch_piece(threads, tg, mask, gc)) continue;
         for (int d = 0; d < 3; d++) {
-            uint32_t full = threads[d] / tg[d], tail = threads[d] % tg[d];
-            local[d] = tg[d]; gc[d] = 0;
-            if (!(mask & (1u << d))) gc[d] = full;
-            else if (!tail) nonempty = 0;
-            else { local[d] = tail; gc[d] = 1; tbase[d] = full * tg[d]; gbase[d] = full; }
-            if (!gc[d]) nonempty = 0;
+            const uint32_t full = threads[d] / tg[d];
+            local[d] = tg[d];
+            if (mask & (1u << d)) { local[d] = threads[d] % tg[d]; tbase[d] = full * tg[d]; gbase[d] = full; }
         }
-        if (!nonempty) continue;
         VkPipeline vp = nvmtl_compute_variant(p, local);
         if (!vp) { c->skipped++; continue; }
         pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp);
         if (!bound) { pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipelineLayout)p->layout, 0, g_heapSet ? 3 : 2, s, nvmtl_table_ubo() ? 2 : 0, c->dyn_out); bound = 1; }
+        if (args) {
+            uint32_t pc[12] = { threads[0], threads[1], threads[2], tbase[0], tbase[1], tbase[2], gbase[0], gbase[1], gbase[2], groups[0], groups[1], groups[2] };
+            pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES, pc);
+            nvmtl_fx_note_dispatch(c, p);
+            nvmtl_igw_note(c, args[mask], off, local);
+            pvkCmdDispatchIndirect(c->cb, (VkBuffer)args[mask]->buf, off);
+            nvmtl_order_barrier(c);
+            nvmtl_dwit_mark(c, c->fx.total);
+            continue;
+        }
         // Metal allows any group count per axis; Vulkan caps it (NVK: 0x7fffffff x 65535 x 65535, the width of the QMD
         // grid fields). Geekbench's OpenCL Face Detection dispatched past 65535 on y and NAK's nak_fill_qmd aborted the
         // process. Split into chunks and advance thread_base/threadgroup_base, which the translated kernel adds to
@@ -7284,11 +7298,11 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
         for (uint32_t z = 0; z < gc[2]; z += cap[2])
         for (uint32_t y = 0; y < gc[1]; y += cap[1])
         for (uint32_t x = 0; x < gc[0]; x += cap[0]) {
-            uint32_t off[3] = { x, y, z }, n[3];
-            for (int d = 0; d < 3; d++) n[d] = gc[d] - off[d] < cap[d] ? gc[d] - off[d] : cap[d];
+            uint32_t at[3] = { x, y, z }, n[3];
+            for (int d = 0; d < 3; d++) n[d] = gc[d] - at[d] < cap[d] ? gc[d] - at[d] : cap[d];
             uint32_t pc[12] = { threads[0], threads[1], threads[2],
-                                tbase[0] + off[0] * local[0], tbase[1] + off[1] * local[1], tbase[2] + off[2] * local[2],
-                                gbase[0] + off[0], gbase[1] + off[1], gbase[2] + off[2], groups[0], groups[1], groups[2] };
+                                tbase[0] + at[0] * local[0], tbase[1] + at[1] * local[1], tbase[2] + at[2] * local[2],
+                                gbase[0] + at[0], gbase[1] + at[1], gbase[2] + at[2], groups[0], groups[1], groups[2] };
             pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES, pc);
             nvmtl_fx_note_dispatch(c, p);
             pvkCmdDispatch(c->cb, n[0], n[1], n[2]);
@@ -7298,6 +7312,8 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
     }
     nvmtl_dt_end(c, dt_slot);
 }
+void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3]) { nvmtl_dispatch_threads(c, p, threads, tg, NULL, 0); }
+void nvmtl_vk_cmd_dispatch_threads_masked(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3], nvk_buffer *const args[8], size_t off) { nvmtl_dispatch_threads(c, p, threads, tg, args, off); }
 // Indirect grid witness (diagnostic builds; NVMTL_INDIRECT_WITNESS=0/1 overrides): before every indirect compute dispatch
 // the 12-byte grid it is about to read is copied ON THE GPU into a host-visible ring, so a device loss can print the grid
 // the hardware actually dispatched - not what the host thinks the buffer holds. A grid the game's own kernel wrote can be
@@ -8049,11 +8065,11 @@ static void *nvmtl_rp_shape_variant(nvk_pipeline *p, uint32_t load, uint32_t prm
     pthread_mutex_unlock(&g_rpv_lock);
     return rp;
 }
-int nvmtl_vk_image_view_create_range_swz(nvk_image *img, uint32_t vkfmt, int a8, uint32_t baseLevel, uint32_t levelCount, uint32_t baseLayer,
+int nvmtl_vk_image_view_create_range_swz(nvk_image *img, uint32_t vkfmt, int a8, uint32_t aspect, uint32_t baseLevel, uint32_t levelCount, uint32_t baseLayer,
                                          uint32_t layerCount, uint32_t mtl_view_type, const uint8_t mtl_swz[4], void **out_view)
 {
     void *v = NULL;
-    if (nvmtl_vk_image_view_create_range(img, vkfmt, a8, baseLevel, levelCount, baseLayer, layerCount, mtl_view_type, &v)) return -1;
+    if (nvmtl_vk_image_view_create_range_aspect(img, vkfmt, a8, aspect, baseLevel, levelCount, baseLayer, layerCount, mtl_view_type, &v)) return -1;
     pvkDestroyImageView(g_dev, (VkImageView)v, NULL);
     static const VkComponentSwizzle a8map[6] = { VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ZERO,
                                                  VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R };
@@ -8071,7 +8087,7 @@ int nvmtl_vk_image_view_create_range_swz(nvk_image *img, uint32_t vkfmt, int a8,
                        : mtl_view_type == 5 ? VK_IMAGE_VIEW_TYPE_CUBE : mtl_view_type == 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : mtl_view_type == 7 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
     if (mtl_view_type == 7) layerCount = 1;
     VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, (VkImage)img->img, vt, (VkFormat)vkfmt, { m[0], m[1], m[2], m[3] },
-        { VK_IMAGE_ASPECT_COLOR_BIT, baseLevel, levelCount, baseLayer, layerCount } };
+        { (VkImageAspectFlags)aspect, baseLevel, levelCount, baseLayer, layerCount } };
     VkImageViewUsageCreateInfo uci;
     int vg = nvmtl_vk_view_guard(img, vkfmt, a8, vci.viewType, vci.subresourceRange.levelCount, &uci, "image_view_create(swizzle)");
     if (vg < 0) return -1;
@@ -11349,17 +11365,19 @@ static uint32_t heap_memtype_bits(void)
     nvlog("vk: placement-heap memory types: 0x%x", bits);
     return bits;
 }
-static int nvmtl_vk_heap_create_body(size_t size, int host_visible, nvk_heap *out);
-int nvmtl_vk_heap_create(size_t size, int host_visible, nvk_heap *out)
+static int nvmtl_vk_heap_create_body(size_t size, int host_visible, int sparse, nvk_heap *out);
+static int nvmtl_vk_heap_create_kind(size_t size, int host_visible, int sparse, nvk_heap *out)
 {
     const uint64_t t0 = nvmtl_perf_now();
     nvk_heap pending = {0};
-    const int r = nvmtl_vk_heap_create_body(size, host_visible, &pending);
+    const int r = nvmtl_vk_heap_create_body(size, host_visible, sparse, &pending);
     if (r) memset(out, 0, sizeof *out);
     else *out = pending;
     nvmtl_perf_note(NVP_HEAP, t0, size);
     return r;
 }
+int nvmtl_vk_heap_create(size_t size, int host_visible, nvk_heap *out) { return nvmtl_vk_heap_create_kind(size, host_visible, 0, out); }
+int nvmtl_vk_heap_create_sparse(size_t size, nvk_heap *out) { return nvmtl_vk_heap_create_kind(size, 0, 1, out); }
 // A fresh MTLHeap reads as zero on Apple's stack (the kernel scrubs pages at allocation; a re-placement inside a live
 // heap is NOT zeroed, and aliasing relies on that), so an argument-buffer item the app never wrote holds NULL pointers
 // its kernels null-check. A fresh VkDeviceMemory holds whatever VRAM held - this process's earlier allocations - and
@@ -11407,11 +11425,23 @@ int nvmtl_vk_heap_zero(nvk_heap *h, const char *what)
           what, (void *)h, h->mem, (unsigned long long)h->size, dt / 1e6, how, (unsigned long long)g_heap_zero_n, (unsigned long long)(g_heap_zero_bytes >> 20), g_heap_zero_ns / 1e6);
     return 0;
 }
-static int nvmtl_vk_heap_create_body(size_t size, int host_visible, nvk_heap *out)
+// Sparse blocks may have memory types of their own (on Pascal the usual one has 2 MB pages, which cannot be split).
+static uint32_t heap_sparse_memtype_bits(void)
+{
+    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT, VK_IMAGE_TYPE_2D,
+        VK_FORMAT_R8G8B8A8_UNORM, { 256, 256, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
+    VkImage im = VK_NULL_HANDLE;
+    if (pvkCreateImage(g_dev, &ici, NULL, &im) != VK_SUCCESS) return 0;
+    VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, im, &mr);
+    pvkDestroyImage(g_dev, im, NULL);
+    return mr.memoryTypeBits;
+}
+static int nvmtl_vk_heap_create_body(size_t size, int host_visible, int sparse, nvk_heap *out)
 {
     if (nvmtl_vk_init()) return -1;
     memset(out, 0, sizeof *out); out->size = size; out->host_visible = host_visible;
-    uint32_t bits = heap_memtype_bits();
+    uint32_t bits = sparse ? heap_sparse_memtype_bits() : heap_memtype_bits();
     int mt = memtype(bits, host_visible ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt < 0) { nvlog("vk: no memory type serves a %s placement heap (bits 0x%x)", host_visible ? "shared" : "private", bits); return -1; }
     VkMemoryAllocateFlagsInfo mafi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };

@@ -1,0 +1,106 @@
+--- a/src/nouveau/vulkan/nvk_cmd_meta.c
++++ b/src/nouveau/vulkan/nvk_cmd_meta.c
+@@ -419,8 +419,72 @@
+    vk_meta_copy_image_to_memory(&cmd->vk, &dev->meta, pCopyMemoryInfo,
+                                 &src_img_props);
+    nvk_meta_end_compute(cmd, &save);
++}
++
++/* Pascal: whether a copy of `size` bytes between these addresses (0 = none) reads or writes main memory. The copy shader
++ * runs on every core at once, and beside a large one the card's other engines wait 80 us instead of 10 for each access: a
++ * video picture took 81 ms to encode instead of 4, and the decoder stopped for good. The copy engine moves main memory just
++ * as fast and leaves them alone. Inside the card's own memory the shader is ten times faster and in nobody's way. Small
++ * copies keep it too: they are over before it matters.
++ * NVK_COPY_CE=0 keeps the shader for all, 1 takes the copy engine for all. */
++static bool
++nvk_copy_leaves_card(struct nvk_cmd_buffer *cmd, uint64_t size,
++                     VkDeviceAddress a, VkDeviceAddress b)
++{
++   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
++   static int mode = -1;
++   if (mode < 0) {
++      const char *e = getenv("NVK_COPY_CE");
++      mode = e && *e == '0' ? 0 : e && *e == '1' ? 1 : 2;
++   }
++   if (mode != 2)
++      return mode;
++   const struct nv_device_info *card = &nvk_device_physical(dev)->info;
++   if (card->cls_eng3d < 0xc097 || card->cls_eng3d >= 0xc397 || size < 32 * 1024)
++      return false;
++
++   const VkDeviceAddress addr[2] = { a, b };
++   bool host = false;
++   for (unsigned i = 0; i < 2 && !host; i++) {
++      struct nvkmd_mem *mem = addr[i] ? nvkmd_dev_lookup_mem_by_va(dev->nvkmd, addr[i], NULL) : NULL;
++      if (mem) {
++         host = mem->flags & NVKMD_MEM_GART;
++         nvkmd_mem_unref(mem);
++      }
++   }
++   return host;
++}
++
++/* A buffer copy has one source and one destination buffer: the first region answers for all of them. */
++static bool
++nvk_buffer_copy_leaves_card(struct nvk_cmd_buffer *cmd,
++                            const VkCopyDeviceMemoryInfoKHR *info)
++{
++   uint64_t size = 0;
++   for (unsigned r = 0; r < info->regionCount; r++)
++      size += info->pRegions[r].srcRange.size;
++   return info->regionCount &&
++          nvk_copy_leaves_card(cmd, size, info->pRegions[0].srcRange.address,
++                               info->pRegions[0].dstRange.address);
+ }
+ 
++/* Colour only: depth and stencil keep the way they had. (addressRange is the rest of the buffer, not the copy's size.) */
++static bool
++nvk_image_copy_leaves_card(struct nvk_cmd_buffer *cmd,
++                           const struct nvk_image *image,
++                           const VkCopyDeviceMemoryImageInfoKHR *info)
++{
++   if (vk_format_is_depth_or_stencil(image->vk.format))
++      return false;
++   uint64_t size = 0;
++   for (unsigned r = 0; r < info->regionCount; r++)
++      size += (uint64_t)info->pRegions[r].imageExtent.width * info->pRegions[r].imageExtent.height *
++              info->pRegions[r].imageExtent.depth * vk_format_get_blocksize(image->vk.format) *
++              vk_image_subresource_layer_count(&image->vk, &info->pRegions[r].imageSubresource);
++   return info->regionCount &&
++          nvk_copy_leaves_card(cmd, size, info->pRegions[0].addressRange.address, 0);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ nvk_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer,
+                             const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
+@@ -430,7 +494,8 @@
+ 
+    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+    if ((queue_flags & VK_QUEUE_COMPUTE_BIT) &&
+-       nvk_meta_image_copy_compute_supported(src)) {
++       nvk_meta_image_copy_compute_supported(src) &&
++       !nvk_image_copy_leaves_card(cmd, src, pCopyMemoryInfo)) {
+       nvk_cmd_copy_image_to_memory_meta(cmd, pCopyMemoryInfo);
+    } else {
+       nvk_cmd_copy_image_to_memory_ce(cmd, pCopyMemoryInfo);
+@@ -463,6 +528,10 @@
+    VK_FROM_HANDLE(nvk_image, dst, pCopyMemoryInfo->image);
+ 
+    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
++   if (nvk_image_copy_leaves_card(cmd, dst, pCopyMemoryInfo)) {
++      nvk_cmd_copy_memory_to_image_ce(cmd, pCopyMemoryInfo);
++      return;
++   }
+    if ((queue_flags & VK_QUEUE_GRAPHICS_BIT) &&
+        nvk_meta_image_copy_gfx_supported(dst)) {
+       nvk_cmd_copy_memory_to_image_meta(cmd, pCopyMemoryInfo,
+@@ -554,7 +623,8 @@
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+ 
+    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+-   if (queue_flags & VK_QUEUE_COMPUTE_BIT) {
++   if ((queue_flags & VK_QUEUE_COMPUTE_BIT) &&
++       !nvk_buffer_copy_leaves_card(cmd, pCopyMemoryInfo)) {
+       nvk_cmd_copy_memory_meta(cmd, pCopyMemoryInfo);
+    } else {
+       nvk_cmd_copy_memory_ce(cmd, pCopyMemoryInfo);

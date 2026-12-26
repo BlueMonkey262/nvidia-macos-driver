@@ -1,0 +1,147 @@
+diff -u -r a/src/nouveau/vulkan/nvk_cmd_copy.c b/src/nouveau/vulkan/nvk_cmd_copy.c
+--- a/src/nouveau/vulkan/nvk_cmd_copy.c
++++ b/src/nouveau/vulkan/nvk_cmd_copy.c
+@@ -185,6 +185,32 @@
+ #undef NVCAB5_GOB_KIND
+ }
+ 
++/* Pascal: how many bytes one job of the copy engine may write, or UINT64_MAX for no limit. While a long job writes to main
++ * memory, the card's other engines hardly get through: beside endless 64 MB copies a video picture took 12 ms to encode, with
++ * jobs of 32 KB 4 ms, and the copies were as fast. The way into the card's own memory gains nothing from it. */
++static uint64_t
++nvk_ce_job_size(struct nvk_cmd_buffer *cmd, uint64_t dst_addr, uint64_t size)
++{
++   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
++   const struct nv_device_info *card = &nvk_device_physical(dev)->info;
++   uint64_t job = 32 * 1024;
++   if (card->cls_eng3d < 0xc097 || card->cls_eng3d >= 0xc397 || size <= job)
++      return UINT64_MAX;
++
++   struct nvkmd_mem *mem = nvkmd_dev_lookup_mem_by_va(dev->nvkmd, dst_addr, NULL);
++   if (!mem)
++      return UINT64_MAX;
++   const bool host = mem->flags & NVKMD_MEM_GART;
++   nvkmd_mem_unref(mem);
++   if (!host)
++      return UINT64_MAX;
++
++   /* keeps the command buffer small for the very large ones */
++   while (size / job > 8192)
++      job *= 2;
++   return job;
++}
++
+ static void
+ nouveau_copy_rect(struct nvk_cmd_buffer *cmd,
+                   struct nouveau_copy *copy,
+@@ -224,7 +250,18 @@
+ 
+    assert(copy->extent_el.depth == 1 || copy->extent_el.array_len == 1);
+    uint32_t layers = MAX2(copy->extent_el.depth, copy->extent_el.array_len);
+-   for (unsigned z = 0; z < layers; z++) {
++
++   uint32_t job_lines = copy->extent_el.height;
++   if (copy->dst.tiling.gob_type == NIL_GOB_TYPE_LINEAR) {
++      const uint64_t line = (uint64_t)copy->extent_el.width * copy->dst.bpp;
++      const uint64_t job = nvk_ce_job_size(cmd, copy->dst.base_addr,
++                                           line * copy->extent_el.height * layers);
++      if (job != UINT64_MAX)
++         job_lines = CLAMP(job / MAX2(line, 1), 1, copy->extent_el.height);
++   }
++
++   for (unsigned z = 0; z < layers; z++)
++   for (uint32_t y = 0; y < copy->extent_el.height; y += job_lines) {
+       VkDeviceSize src_addr = copy->src.base_addr;
+       VkDeviceSize dst_addr = copy->dst.base_addr;
+ 
+@@ -236,12 +273,12 @@
+ 
+       if (copy->src.tiling.gob_type == NIL_GOB_TYPE_LINEAR) {
+          src_addr += copy->src.offset_el.x * copy->src.bpp +
+-                     copy->src.offset_el.y * copy->src.row_stride;
++                     (copy->src.offset_el.y + y) * copy->src.row_stride;
+       }
+ 
+       if (copy->dst.tiling.gob_type == NIL_GOB_TYPE_LINEAR) {
+          dst_addr += copy->dst.offset_el.x * copy->dst.bpp +
+-                     copy->dst.offset_el.y * copy->dst.row_stride;
++                     (copy->dst.offset_el.y + y) * copy->dst.row_stride;
+       }
+ 
+       struct nv_push *p = nvk_cmd_buffer_push(cmd, 31);
+@@ -254,7 +291,7 @@
+       P_NV90B5_PITCH_IN(p, copy->src.row_stride);
+       P_NV90B5_PITCH_OUT(p, copy->dst.row_stride);
+       P_NV90B5_LINE_LENGTH_IN(p, copy->extent_el.width * src_bw);
+-      P_NV90B5_LINE_COUNT(p, copy->extent_el.height);
++      P_NV90B5_LINE_COUNT(p, MIN2(job_lines, copy->extent_el.height - y));
+ 
+       uint32_t src_layout = 0, dst_layout = 0;
+       if (copy->src.tiling.gob_type != NIL_GOB_TYPE_LINEAR) {
+@@ -293,12 +330,12 @@
+          if (nvk_cmd_buffer_copy_cls(cmd) >= PASCAL_DMA_COPY_B) {
+             P_MTHD(p, NVC1B5, SRC_ORIGIN_X);
+             P_NVC1B5_SRC_ORIGIN_X(p, copy->src.offset_el.x * src_bw);
+-            P_NVC1B5_SRC_ORIGIN_Y(p, copy->src.offset_el.y);
++            P_NVC1B5_SRC_ORIGIN_Y(p, copy->src.offset_el.y + y);
+          } else {
+             P_MTHD(p, NV90B5, SET_SRC_ORIGIN);
+             P_NV90B5_SET_SRC_ORIGIN(p, {
+                .x = copy->src.offset_el.x * src_bw,
+-               .y = copy->src.offset_el.y
++               .y = copy->src.offset_el.y + y
+             });
+          }
+ 
+@@ -343,12 +380,12 @@
+          if (nvk_cmd_buffer_copy_cls(cmd) >= PASCAL_DMA_COPY_B) {
+             P_MTHD(p, NVC1B5, DST_ORIGIN_X);
+             P_NVC1B5_DST_ORIGIN_X(p, copy->dst.offset_el.x * dst_bw);
+-            P_NVC1B5_DST_ORIGIN_Y(p, copy->dst.offset_el.y);
++            P_NVC1B5_DST_ORIGIN_Y(p, copy->dst.offset_el.y + y);
+          } else {
+             P_MTHD(p, NV90B5, SET_DST_ORIGIN);
+             P_NV90B5_SET_DST_ORIGIN(p, {
+                .x = copy->dst.offset_el.x * dst_bw,
+-               .y = copy->dst.offset_el.y
++               .y = copy->dst.offset_el.y + y
+             });
+          }
+ 
+@@ -379,6 +416,7 @@
+       uint64_t src_addr = region->srcRange.address;
+       uint64_t dst_addr = region->dstRange.address;
+       uint64_t size = region->srcRange.size;
++      const uint64_t job = MIN2(nvk_ce_job_size(cmd, dst_addr, size), 1 << 17);
+ 
+       while (size) {
+          struct nv_push *p = nvk_cmd_buffer_push(cmd, 10);
+@@ -389,7 +427,7 @@
+          P_NV90B5_OFFSET_OUT_UPPER(p, dst_addr >> 32);
+          P_NV90B5_OFFSET_OUT_LOWER(p, dst_addr & 0xffffffff);
+ 
+-         unsigned bytes = MIN2(size, 1 << 17);
++         unsigned bytes = MIN2(size, job);
+ 
+          P_MTHD(p, NV90B5, LINE_LENGTH_IN);
+          P_NV90B5_LINE_LENGTH_IN(p, bytes);
+@@ -892,6 +930,7 @@
+                        uint32_t data)
+ {
+    uint32_t max_dim = 1 << 15;
++   const uint64_t job = nvk_ce_job_size(cmd, dst_addr, size);
+ 
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
+ 
+@@ -918,7 +957,10 @@
+       P_NV90B5_OFFSET_OUT_LOWER(p, dst_addr & 0xffffffff);
+ 
+       uint64_t width, height;
+-      if (size >= (uint64_t)max_dim * (uint64_t)max_dim * 4) {
++      if (job != UINT64_MAX) {
++         width = MIN3(size / 4, job / 4, max_dim);
++         height = MIN2(size, job) / (width * 4);
++      } else if (size >= (uint64_t)max_dim * (uint64_t)max_dim * 4) {
+          width = height = max_dim;
+       } else if (size >= max_dim * 4) {
+          width = max_dim;

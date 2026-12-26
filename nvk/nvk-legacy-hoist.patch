@@ -1,0 +1,198 @@
+diff -u -r a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -564,6 +564,14 @@
+     // so a compute shader is built both ways and keeps the order without the prepass only when it costs no occupancy
+     // and no spills and has fewer static cycles. NVMTL_NAK_PREPASS_PICK=0 = always the prepass (upstream behaviour);
+     // NVMTL_NAK_NO_PREPASS=1 = never.
++    // Whether loads from constant memory start before the writes to shared memory, and whether a build had such loads
++    let hoist = std::cell::Cell::new(
++        nak.sm >= 50
++            && nak.sm < 70
++            && nir.info.stage() == MESA_SHADER_COMPUTE
++            && nir.info.shared_size > 0,
++    );
++    let hoisted = std::cell::Cell::new(false);
+     let build = |prepass: bool, split: u8| {
+         let mut s = nak_shader_from_nir(nak, nir, &sm, has_task_shader);
+ 
+@@ -584,6 +592,9 @@
+         }
+         pass!(s, legalize);
+         pass!(s, opt_dce);
++        if hoist.get() && s.hoist_constant_loads() {
++            hoisted.set(true);
++        }
+         if split != 0 {
+             s.split_shared_loads(split);
+         }
+@@ -620,7 +631,7 @@
+     };
+     let never = std::env::var("NVMTL_NAK_NO_PREPASS").map_or(false, |v| v == "1");
+     let pick = std::env::var("NVMTL_NAK_PREPASS_PICK").map_or(true, |v| v != "0");
+-    let s = if never {
++    let choose = || if never {
+         build(false, 0)
+     } else {
+         let mut a = build(true, 0);
+@@ -689,6 +700,16 @@
+             a
+         }
+     };
++    let mut s = choose();
++    if hoisted.get() {
++        // Earlier loads keep their registers for longer
++        hoist.set(false);
++        let late = choose();
++        let spills = |x: &ShaderInfo| x.num_spills_to_mem + x.num_fills_from_mem + x.num_spills_to_reg;
++        if spills(&late.info) < spills(&s.info) || late.info.max_warps_per_sm > s.info.max_warps_per_sm {
++            s = late;
++        }
++    }
+ 
+     let mut asm = String::new();
+     if dump_asm {
+diff -u -r a/src/nouveau/compiler/nak/ir.rs b/src/nouveau/compiler/nak/ir.rs
+--- a/src/nouveau/compiler/nak/ir.rs
++++ b/src/nouveau/compiler/nak/ir.rs
+@@ -10186,6 +10186,122 @@
+     }
+ }
+ 
++/// Starts loads from constant memory, with the math for their addresses, before
++/// the first write to shared memory instead of between the writes.
++///
++/// A kernel that copies a block of its input to shared memory often does it in
++/// steps: load, convert, store, next load.  Each step then waits for the full
++/// latency of global memory.
++fn hoist_constant_loads(b: &mut BasicBlock) -> bool {
++    let is_load = |i: &Instr| match &i.op {
++        Op::Ld(ld) => {
++            matches!(ld.access.space, MemSpace::Global(_))
++                && ld.access.order == MemOrder::Constant
++                && i.pred.is_true()
++        }
++        _ => false,
++    };
++    let is_store = |i: &Instr| match &i.op {
++        Op::St(st) => st.access.space == MemSpace::Shared,
++        _ => false,
++    };
++
++    let mut hoisted = false;
++    let mut start = 0;
++    while start < b.instrs.len() {
++        // Stay between barriers
++        let len = b.instrs[start..]
++            .iter()
++            .position(|i| {
++                matches!(&i.op, Op::Bar(_) | Op::MemBar(_)) || i.is_branch()
++            })
++            .unwrap_or(b.instrs.len() - start);
++        let end = start + len;
++        let Some(first) = b.instrs[start..end].iter().position(is_store) else {
++            start = end + 1;
++            continue;
++        };
++        let first = start + first;
++
++        let mut def: FxHashMap<SSAValue, usize> = FxHashMap::default();
++        for ip in first..end {
++            b.instrs[ip].for_each_ssa_def(|ssa| {
++                def.insert(*ssa, ip);
++            });
++        }
++
++        let mut moves = vec![false; end - first];
++        for ip in first..end {
++            if !is_load(&b.instrs[ip]) {
++                continue;
++            }
++            // Everything this load needs that is not there yet
++            let mut needs = vec![ip];
++            let mut next = 0;
++            let mut possible = true;
++            while next < needs.len() && possible {
++                let at = needs[next];
++                next += 1;
++                let i = &b.instrs[at];
++                let pure = matches!(
++                    &i.op,
++                    Op::Copy(_)
++                        | Op::Undef(_)
++                        | Op::Mov(_)
++                        | Op::Sel(_)
++                        | Op::Prmt(_)
++                        | Op::IAdd2(_)
++                        | Op::IAdd2X(_)
++                        | Op::IAdd3(_)
++                        | Op::IAdd3X(_)
++                        | Op::IMad(_)
++                        | Op::IMul(_)
++                        | Op::IMnMx(_)
++                        | Op::ISetP(_)
++                        | Op::PSetP(_)
++                        | Op::Lop2(_)
++                        | Op::Lop3(_)
++                        | Op::Shl(_)
++                        | Op::Shr(_)
++                        | Op::Shf(_)
++                        | Op::Bfe(_)
++                        | Op::Lea(_)
++                        | Op::LeaX(_)
++                        | Op::XMad(_)
++                        | Op::PLop3(_)
++                        | Op::Ldc(_)
++                );
++                if at != ip && !pure && !moves[at - first] {
++                    possible = false;
++                }
++                i.for_each_ssa_use(|ssa| {
++                    if let Some(d) = def.get(ssa) {
++                        if !needs.contains(d) {
++                            needs.push(*d);
++                        }
++                    }
++                });
++            }
++            if possible {
++                for at in needs {
++                    moves[at - first] = true;
++                }
++                hoisted = true;
++            }
++        }
++        // The order among those that move and those that stay is the same
++        let part: Vec<Instr> = b.instrs.splice(first..end, []).collect();
++        let (mut now, mut later) = (Vec::new(), Vec::new());
++        for (i, m) in part.into_iter().zip(moves) {
++            if m { now.push(i) } else { later.push(i) }
++        }
++        now.append(&mut later);
++        b.instrs.splice(first..first, now);
++        start = end + 1;
++    }
++    hoisted
++}
++
+ impl Shader<'_> {
+     pub fn for_each_instr(&self, f: &mut impl FnMut(&Instr)) {
+         for func in &self.functions {
+@@ -10195,6 +10311,17 @@
+                 }
+             }
+         }
++    }
++
++    /// Returns whether any load was moved
++    pub fn hoist_constant_loads(&mut self) -> bool {
++        let mut hoisted = false;
++        for f in &mut self.functions {
++            for b in &mut f.blocks {
++                hoisted |= hoist_constant_loads(b);
++            }
++        }
++        hoisted
+     }
+ 
+     /// Splits loads from shared memory into parts of at most max_comps

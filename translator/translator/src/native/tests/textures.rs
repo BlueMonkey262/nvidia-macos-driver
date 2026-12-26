@@ -756,9 +756,10 @@ attributes #1 = { convergent nounwind memory(argmem: write) }
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("OpTypeArray"), "{asm}");
-    assert!(asm.contains("Binding 480"), "{asm}");
-    assert!(asm.contains("Rgba16f"), "{asm}");
+    // The plugin binds one texture per member, so an array's elements come from the heap, by the slot in each one's handle.
+    assert!(asm.contains("OpTypeRuntimeArray"), "{asm}");
+    assert!(asm.contains("DescriptorSet 2"), "{asm}");
+    assert!(!asm.contains("Binding 480"), "{asm}");
     assert!(asm.contains("OpAccessChain"), "{asm}");
     assert_eq!(asm.matches("OpImageWrite").count(), 1, "{asm}");
     if std::process::Command::new("spirv-val")
@@ -768,31 +769,26 @@ attributes #1 = { convergent nounwind memory(argmem: write) }
     {
         tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
     }
-    let specialized = crate::translate_sanitized_native_with_options(
-        ll,
-        Stage::Kernel,
-        &tmp,
-        passes::TransformOptions::default()
-            .with_runtime_storage_image(
-                0,
-                runtime_storage_image_state(
-                    crate::reflect::RuntimeStorageImageFormat::R16Float,
-                    false,
-                    false,
-                ),
-            )
-            .unwrap(),
-    )
-    .expect("specialize embedded storage texture array");
-    let specialized_asm = disassemble(&specialized).expect("disassemble specialized array");
-    assert!(specialized_asm.contains("R16f"), "{specialized_asm}");
-    assert!(!specialized_asm.contains("Rgba16f"), "{specialized_asm}");
-    assert_eq!(
-        specialized_asm.matches("OpImageWrite").count(),
-        1,
-        "{specialized_asm}"
-    );
-    tools::spirv_val_bytes(&specialized, &tmp).expect("specialized array spirv-val");
+    let read = ll
+        .replace("write>, 2>", "read>, 2>")
+        .replace("i32 2, !\"air.write\"", "i32 2, !\"air.read\"")
+        .replace(
+            "tail call void @air.write_texture_2d.i16.v4f16(ptr addrspace(1) %tex, <2 x i16> zeroinitializer, <4 x half> zeroinitializer, i16 0, i32 2) #1",
+            "%r = tail call { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1) %tex, ptr addrspace(2) null, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 0) #1",
+        )
+        .replace(
+            "declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x half>, i16, i32)",
+            "declare { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)",
+        );
+    for index in ["i32 %index", "i32 1"] {
+        let one = read.replace("i32 1, i32 %index, i32 0", &format!("i32 1, {index}, i32 0"));
+        let spv = crate::translate_sanitized_native(&one, Stage::Kernel, &tmp).expect("translate");
+        let asm = disassemble(&spv).expect("disassemble");
+        assert!(asm.contains("OpTypeRuntimeArray"), "{asm}");
+        assert!(asm.contains("DescriptorSet 2"), "{asm}");
+        assert!(!asm.contains("Binding 32"), "{asm}");
+        assert_eq!(asm.matches("OpImageFetch").count(), 1, "{asm}");
+    }
     let _ = std::fs::remove_dir_all(tmp);
 }
 
@@ -8855,4 +8851,88 @@ fn native_null_resource_id_reads_the_typed_dummy_slot_only_when_the_plugin_reser
         tools::spirv_val_bytes(&typed, &tmp).expect("spirv-val");
     }
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn native_texture_atomics_take_the_value_after_the_offset() {
+    let ll = r#"
+define void @k(ptr addrspace(1) %t, ptr addrspace(1) %o, i32 %i) local_unnamed_addr #0 {
+entry:
+  %c1 = insertelement <2 x i32> zeroinitializer, i32 %i, i64 0
+  %v = insertelement <4 x i32> <i32 undef, i32 7, i32 7, i32 7>, i32 %i, i64 0
+  %r = tail call <4 x i32> @air.atomic_fetch_add_explicit_texture_2d_array.u.v4i32(ptr addrspace(1) %t, <2 x i32> %c1, i32 1, <2 x i32> <i32 3, i32 0>, <4 x i32> %v, i32 0, i32 3) #1
+  store <4 x i32> %r, ptr addrspace(1) %o, align 16
+  ret void
+}
+
+declare <4 x i32> @air.atomic_fetch_add_explicit_texture_2d_array.u.v4i32(ptr addrspace(1), <2 x i32>, i32, <2 x i32>, <4 x i32>, i32, i32) local_unnamed_addr #1
+
+attributes #0 = { convergent nounwind }
+attributes #1 = { convergent nounwind }
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d_array<uint, read_write>", !"air.arg_name", !"t"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"o"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_texture_atomic_offset_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("OpImageTexelPointer"), "{asm}");
+    assert_eq!(asm.matches("OpAtomicIAdd").count(), 1, "{asm}");
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn native_texture_in_an_array_of_structs_reads_the_heap() {
+    let ll = r#"
+%Args = type { [3 x %Material] }
+%Material = type { %"struct.metal::texture2d", <4 x float> }
+%"struct.metal::texture2d" = type { ptr addrspace(1) }
+
+define void @k(ptr addrspace(2) %a, ptr addrspace(1) %o, i32 %i) local_unnamed_addr #0 {
+entry:
+  %w = zext i32 %i to i64
+  %f = getelementptr inbounds %Args, ptr addrspace(2) %a, i64 0, i32 0, i64 %w, i32 0, i32 0
+  %t = load ptr addrspace(1), ptr addrspace(2) %f, align 16
+  %r = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) null, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 0) #1
+  %x = extractvalue { <4 x float>, i8 } %r, 0
+  store <4 x float> %x, ptr addrspace(1) %o, align 16
+  ret void
+}
+
+declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32) local_unnamed_addr #1
+
+attributes #0 = { convergent nounwind }
+attributes #1 = { convergent nounwind memory(argmem: read) }
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !8, !9}
+!3 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 96, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !4, !"air.arg_type_size", i32 96, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"Args", !"air.arg_name", !"a"}
+!4 = !{!"air.struct_type_info", !5, i32 0, i32 32, i32 3, !"Material", !"m", !"air.indirect_argument", i32 0}
+!5 = !{i32 0, i32 8, i32 0, !"texture2d<float, sample>", !"x", !"air.indirect_argument", !6, i32 16, i32 16, i32 0, !"float4", !"y", !"air.indirect_argument", !7}
+!6 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"x"}
+!7 = !{i32 1, !"air.indirect_constant", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"y"}
+!8 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"o"}
+!9 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_struct_array_texture_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("DescriptorSet 2"), "{asm}");
+    assert_eq!(asm.matches("OpImageFetch").count(), 1, "{asm}");
+    let _ = std::fs::remove_dir_all(tmp);
 }

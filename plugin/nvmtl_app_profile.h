@@ -24,7 +24,7 @@ typedef struct { const char *key, *value; } nvmtl_app_knob;
 
 typedef struct {
     const char *exe;                   /* the executable name, matched exactly (getprogname) */
-    const char *bundle_prefix;         /* the main bundle's identifier must start with this */
+    const char *bundle_prefix;         /* the main bundle's identifier must start with this; "" = any program of that name */
     const nvmtl_app_knob *knobs; unsigned nknobs;
     uint32_t shader_from, shader_to;   /* FNV-1a of the translated module before and after the edit; 0 = no edit */
     const uint32_t *patch; size_t npatch;
@@ -88,7 +88,15 @@ static const nvmtl_app_knob nvmtl_cp2077_knobs[] = {
     { "NVMTL_WS_RT_GATE_MB", "6200" },
 };
 
+/* Minecraft, whose program is plain "java" from any vendor, so it is known by the name of its thread. That thread moves the
+   world; macOS lowered it to 18, below the threads that build terrain and collect garbage, and on 3 cores it stood ready
+   without one for 83 % of the time while terrain was built. Held at its level: 31-39 %. */
+static const nvmtl_app_knob nvmtl_java_knobs[] = {
+    { "NVMTL_HOLD_THREADS", "Server thread" },
+};
+
 static const nvmtl_app_profile nvmtl_app_profiles[] = {
+    { "java", "", nvmtl_java_knobs, sizeof nvmtl_java_knobs / sizeof nvmtl_java_knobs[0], 0, 0, NULL, 0, NULL, NULL, 0 },
     /* Steam, GOG and App Store builds all carry an identifier under com.cdprojektred.cyberpunk. */
     { "Cyberpunk2077", "com.cdprojektred.cyberpunk", nvmtl_cp2077_knobs, sizeof nvmtl_cp2077_knobs / sizeof nvmtl_cp2077_knobs[0],
       NVMTL_CP2077_SHADER_FROM, NVMTL_CP2077_SHADER_TO, nvmtl_cp2077_shader_patch,
@@ -106,10 +114,10 @@ static const nvmtl_app_profile nvmtl_app_profiles[] = {
    "0" turns every profile off. */
 static inline const nvmtl_app_profile *nvmtl_app_profile_for(const char *exe, const char *bundle_id, const char *off)
 {
-    if (!exe || !*exe || !bundle_id || (off && !strcmp(off, "0"))) return NULL;
+    if (!exe || !*exe || (off && !strcmp(off, "0"))) return NULL;
     for (size_t i = 0; i < sizeof nvmtl_app_profiles / sizeof nvmtl_app_profiles[0]; i++) {
         const nvmtl_app_profile *p = &nvmtl_app_profiles[i];
-        if (!strcmp(p->exe, exe) && !strncmp(bundle_id, p->bundle_prefix, strlen(p->bundle_prefix))) return p;
+        if (!strcmp(p->exe, exe) && (!*p->bundle_prefix || (bundle_id && !strncmp(bundle_id, p->bundle_prefix, strlen(p->bundle_prefix))))) return p;
     }
     return NULL;
 }
