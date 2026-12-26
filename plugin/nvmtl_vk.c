@@ -5299,6 +5299,7 @@ static int nvmtl_spirv_ssbo_table(const void *spv, size_t n)
     return 0;
 }
 static _Atomic unsigned long long g_g1_refused;
+#define NVMTL_LOWER_EVERY 8u   // no buffer keeps its descriptor
 static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t flags, uint32_t *info);
 static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uint32_t flags, uint32_t *info);
 static NSData *nvmtl_address_shader_g(const void *data, size_t len, uint32_t flags, uint32_t *info) {
@@ -6310,18 +6311,20 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     if (!(flags & 1) && ag[2]) {
         const unsigned long long k = atomic_fetch_add(&g_ag_untraceable, 1) + 1;
         if (!(k & (k - 1))) nvlog("align guard: %llu compute module(s) built SAFE - a promised access could not be traced to a binding", k);
-        data = nvmtl_address_shader_g(cs, n, 1, NULL); if (!data) return -1;
+        data = nvmtl_address_shader_g(cs, n, flags | 1, NULL); if (!data) return -1;
         ag[0] = 0;
     }
     cs = data.bytes; n = data.length;
+    // Buffers this module still reads through descriptors: those start at a multiple of 16 bytes, Metal offsets need not.
+    uint64_t bound[4]; const uint32_t slots = nvmtl_spirv_bmask(cs, n, bound) ? (uint32_t)bound[0] : 0;
     if (nvmtl_vk_init()) return -1;
     if (ensure_descriptors()) return -1;
     if (!g_heapSet && nvmtl_spirv_uses_set(cs, n / 4, 2)) {
         nvlog("vk: compute pipeline REFUSED - the kernel indexes the bindless heap (set 2) and this device has none"); return -1; }
     memset(out, 0, sizeof *out);
-    if (!(flags & 1) && ag[0]) {
+    if (!(flags & 1) && (ag[0] || slots)) {
         if (!(out->ag_src = malloc(ag_srcn))) { nvlog("align guard: out of memory keeping a module's source - pipeline REFUSED"); return -1; }
-        memcpy(out->ag_src, ag_src, ag_srcn); out->ag_srcn = ag_srcn; out->ag_mask = ag[0]; out->ag_req = ag[1] >= 8 ? ag[1] : 8;
+        memcpy(out->ag_src, ag_src, ag_srcn); out->ag_srcn = ag_srcn; out->ag_mask = ag[0]; out->ag_req = ag[1] >= 8 ? ag[1] : 8; out->ag_slot = slots;
         atomic_fetch_add(&g_ag_guarded, 1);
     }
     if (!nvmtl_spirv_ok(cs, n, "compute module")) return -1;
@@ -6375,23 +6378,23 @@ static pthread_mutex_t g_var_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_ag_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvk_pipeline *nvmtl_align_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p)
 {
-    if (!p->ag_mask) return p;
+    if (!p->ag_mask && !p->ag_slot) return p;
     const nvmtl_bindtable *t = (const nvmtl_bindtable *)c->table;
     const uint64_t m = (uint64_t)p->ag_req - 1;
     int bad = -1; uint64_t at = 0;
-    for (uint32_t b = 0; b < 32 && b < NVMTL_NBUF; b++) {
-        if (!(p->ag_mask & (1u << b))) continue;
-        const nvmtl_slot *s = t ? &t->s[0][b] : NULL;
-        if (s && s->kind == NVMTL_SLOT_BUF && ((s->address + s->off) & m)) { bad = (int)b; at = s->address + s->off; break; }
+    for (uint32_t left = t ? p->ag_mask | p->ag_slot : 0; left; left &= left - 1) {
+        const uint32_t b = (uint32_t)__builtin_ctz(left); if (b >= NVMTL_NBUF) break;
+        const nvmtl_slot *s = &t->s[0][b];
+        if (s->kind == NVMTL_SLOT_BUF && (((p->ag_mask >> b) & 1 && ((s->address + s->off) & m)) || ((p->ag_slot >> b) & 1 && s->off % NVMTL_SSBO_ALIGN))) { bad = (int)b; at = s->address + s->off; break; }
     }
     if (bad < 0) return p;
     pthread_mutex_lock(&g_ag_lock);
     nvk_pipeline *sp = (nvk_pipeline *)p->ag_safe;
     if (!sp && p->ag_src) {
         sp = calloc(1, sizeof *sp);
-        if (sp && nvmtl_vk_compute_pipeline_create_g(p->ag_src, p->ag_srcn, 1, sp)) { free(sp); sp = NULL; }
+        if (sp && nvmtl_vk_compute_pipeline_create_g(p->ag_src, p->ag_srcn, 1 | NVMTL_LOWER_EVERY, sp)) { free(sp); sp = NULL; }
         p->ag_safe = sp;
-        nvlog("align guard: buffer %d bound at GPU address %#llx is not %u-aligned - %s", bad, (unsigned long long)at, p->ag_req,
+        nvlog("align guard: buffer %d bound at GPU address %#llx is not aligned for this kernel (%u by its accesses, %d by its descriptors) - %s", bad, (unsigned long long)at, p->ag_req, NVMTL_SSBO_ALIGN,
               sp ? "this kernel now runs its SAFE module on such bindings (Apple runs a broken alignment promise exactly)" : "SAFE module FAILED - such dispatches are SKIPPED");
     }
     pthread_mutex_unlock(&g_ag_lock);
