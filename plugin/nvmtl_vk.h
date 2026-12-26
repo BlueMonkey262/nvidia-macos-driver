@@ -58,7 +58,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint64_t gmask[2][4]; uint32_t gmask_ok;
     uint64_t gmask2[2][4], bmask2[4]; uint32_t gmask2_ok, bmask2_ok;   /* the same with the framebuffer-fetch set (3) left out like the heap (NVMTL_DESC_MASK) */
     uint32_t ag_mask, ag_req, ag_slot; void *ag_src; size_t ag_srcn; void *ag_safe;
-    uint32_t ag_draw[2], ag_drawreq[2];   /* a draw: the buffers of its two stages that shaders promise to be aligned, and to what; ag_src is then an nvmtl_draw_src */
+    uint32_t ag_draw[2], ag_drawreq[2], ag_drawslot[2];   /* a draw: the buffers of its two stages that shaders promise to be aligned, and to what, and those still read through descriptors; ag_src is then an nvmtl_draw_src */
     uint64_t shape_identity;
     uint32_t lin;
     uint64_t tbm[2][4]; uint32_t tbany;
