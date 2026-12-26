@@ -2324,6 +2324,13 @@ static NSArray *nvmtl_ci_refs(NSString *body) {
     }
     return out;
 }
+// The type of what a Core Image kernel takes or returns. For a struct Core Image asks it for its name (CIDepthBlurEffect).
+static NVMTLType *nvmtl_ci_type_named(NSString *name) {
+    MTLDataType dt = name ? nvmtl_datatype_for_air_name(name) : MTLDataTypeFloat4;
+    if (name && (dt == MTLDataTypeNone || dt == MTLDataTypeStruct) && ![name isEqualToString:@"void"]) {
+        NVMTLCIStructType *t = [NVMTLCIStructType new]; t->_dataType = MTLDataTypeStruct; t->_typeName = name; return t; }
+    NVMTLType *t = [NVMTLType new]; t->_dataType = dt; return t;
+}
 static NSDictionary *nvmtl_ci_entry(NVMTLFunction *fn)
 {
     if (!fn || ![fn->_stage isEqualToString:@"visible"]) return nil;
@@ -2348,9 +2355,8 @@ static NSDictionary *nvmtl_ci_entry(NVMTLFunction *fn)
                 if (parts.count < 2) break;
                 NSString *retBody = nvmtl_ci_body(nodes, parts[0]);
                 if (retBody && !nvmtl_ci_quoted(retBody, @"air.arg_type_name")) retBody = nvmtl_ci_body(nodes, nvmtl_ci_refs(retBody).firstObject);
-                NVMTLType *ret = [NVMTLType new];
                 NSString *rtn = retBody ? nvmtl_ci_quoted(retBody, @"air.arg_type_name") : nil;
-                ret->_dataType = rtn ? nvmtl_datatype_for_air_name(rtn) : MTLDataTypeFloat4;
+                NVMTLType *ret = nvmtl_ci_type_named(rtn);
                 NSMutableArray *args = [NSMutableArray new]; NSMutableString *say = [NSMutableString new];
                 for (NSString *aref in nvmtl_ci_refs(nvmtl_ci_body(nodes, parts[1]) ?: @"")) {
                     NSString *ab = nodes[aref]; if (!ab) continue;
@@ -2410,9 +2416,8 @@ static NSDictionary *nvmtl_ci_stitch_entry(NVMTLFunction *fn)
                 NSString *outs = nvmtl_ci_body(nodes, parts[0]), *ins = nvmtl_ci_body(nodes, parts[1]), *si = nvmtl_ci_body(nodes, parts[2]);
                 if (![si hasPrefix:@"!\"air.stitching_info\""]) break;
                 NSString *ob = nvmtl_ci_body(nodes, nvmtl_ci_refs(outs ?: @"").firstObject);
-                NVMTLType *ret = [NVMTLType new];
                 NSString *rtn = ob ? nvmtl_ci_quoted(ob, @"air.arg_type_name") : nil;
-                ret->_dataType = rtn ? nvmtl_datatype_for_air_name(rtn) : MTLDataTypeFloat4;
+                NVMTLType *ret = nvmtl_ci_type_named(rtn);
                 NSArray *inRefs = nvmtl_ci_refs(ins ?: @""), *siRefs = nvmtl_ci_refs(si);
                 NSMutableArray *args = [NSMutableArray new]; NSMutableString *say = [NSMutableString new];
                 for (NSUInteger k = 1; k < siRefs.count; k++) {
@@ -2446,7 +2451,7 @@ static NSDictionary *nvmtl_ci_stitch_entry(NVMTLFunction *fn)
                         NSUInteger pos = args.count;
                         NSString *ib = pos < inRefs.count ? nvmtl_ci_body(nodes, inRefs[pos]) : nil;
                         NSString *tn = ib ? nvmtl_ci_quoted(ib, @"air.arg_type_name") : nil;
-                        b->_bt = 18; b->_t->_dataType = tn ? nvmtl_datatype_for_air_name(tn) : MTLDataTypeNone;
+                        b->_bt = 18; b->_t = nvmtl_ci_type_named(tn ?: @"void");
                     }
                     [args addObject:b]; [say appendFormat:@" %@:%lu/%lu", b->_name, (unsigned long)b->_bt, (unsigned long)b->_t->_dataType];
                 }
