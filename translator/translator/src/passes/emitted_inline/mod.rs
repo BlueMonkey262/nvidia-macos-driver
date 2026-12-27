@@ -883,23 +883,25 @@ fn byte_view_splice(
 }
 
 pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
+    // One chain is rewritten per round. The tables are kept from round to round: with them collected again each time a
+    // big kernel spent a third of its translation here, and stopped after 256 rounds with chains left over.
+    let mut defs = type_defs_with_new_globals(ctx);
+    let mut result_types = collect_result_types(ctx);
+    let mut chains: HashMap<Word, Instruction> = HashMap::default();
+    for blk in &ctx.module.functions[entry_idx].blocks {
+        for inst in &blk.instructions {
+            if is_member_access_chain(inst.class.opcode) {
+                if let Some(rid) = inst.result_id {
+                    chains.insert(rid, inst.clone());
+                }
+            }
+        }
+    }
     let mut guard = 0;
     loop {
         guard += 1;
-        if guard > 256 {
+        if guard > 1 << 16 {
             break;
-        }
-        let defs = type_defs_with_new_globals(ctx);
-        let result_types = collect_result_types(ctx);
-        let mut chains: HashMap<Word, Instruction> = HashMap::default();
-        for blk in &ctx.module.functions[entry_idx].blocks {
-            for inst in &blk.instructions {
-                if is_member_access_chain(inst.class.opcode) {
-                    if let Some(rid) = inst.result_id {
-                        chains.insert(rid, inst.clone());
-                    }
-                }
-            }
         }
 
         let mut found: Option<(usize, usize, Word, Vec<Operand>, MergePatch)> = None;
@@ -1040,7 +1042,13 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
         match patch {
             MergePatch::None => {}
             MergePatch::Const { slot, ty, val } => {
+                let known = (ctx.module.types_global_values.len(), ctx.new_globals.len());
                 let cid = get_or_create_int_const(ctx, ty, val);
+                let added = ctx.module.types_global_values[known.0..].iter().chain(&ctx.new_globals[known.1..]);
+                for inst in added {
+                    record_result_type(&mut result_types, inst);
+                    defs.extend(inst.result_id.map(|id| (id, inst.clone())));
+                }
                 merged[slot] = Operand::IdRef(cid);
             }
             MergePatch::Add { slot, ty, lhs, rhs } => {
@@ -1054,6 +1062,7 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
                 ctx.module.functions[entry_idx].blocks[bi]
                     .instructions
                     .insert(ii, add);
+                result_types.insert(add_id, ty);
                 insert_at = ii + 1;
                 merged[slot] = Operand::IdRef(add_id);
             }
@@ -1062,6 +1071,7 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
         new_ops.extend(merged);
         let inst = &mut ctx.module.functions[entry_idx].blocks[bi].instructions[insert_at];
         inst.operands = new_ops;
+        chains.extend(inst.result_id.map(|id| (id, inst.clone())));
     }
 }
 

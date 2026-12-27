@@ -198,6 +198,10 @@ impl OwnedCfg {
                     .to_string(),
             );
         }
+        let mut headed_by: HashMap<usize, Vec<_>> = HashMap::default();
+        for construct in &self.constructs {
+            headed_by.entry(construct.header).or_default().push(construct);
+        }
         for construct in &self.constructs {
             if !self.reachable[construct.header] {
                 continue;
@@ -246,8 +250,8 @@ impl OwnedCfg {
                             .to_string(),
                     );
                 }
-                for nested in &self.constructs {
-                    if nested.header != block || nested.header == construct.header {
+                for nested in headed_by.get(&block).into_iter().flatten() {
+                    if nested.header == construct.header {
                         continue;
                     }
                     if self.reachable[nested.merge] && !members.contains(&nested.merge) {
