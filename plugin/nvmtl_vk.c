@@ -7350,7 +7350,7 @@ static void nvmtl_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
     if (!s[0] || !s[1]) { c->nobind = 1; return; }
     c->nobind = 0;
     if (p->grid64 && !args && threads[1] == 1 && threads[2] == 1 &&
-        tg[1] == 1 && tg[2] == 1 && threads[0] <= UINT32_MAX - 63 &&
+        tg[1] == 1 && tg[2] == 1 && tg[0] <= g_lim.maxComputeWorkGroupSize[0] && threads[0] <= UINT32_MAX - 63 &&
         (threads[0] + 63) / 64 <= g_lim.maxComputeWorkGroupCount[0]) {
         uint32_t pc[12] = { threads[0], 1, 1, 0, 0, 0, 0, 0, 0, groups[0], 1, 1 };
         pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p->pipe);
