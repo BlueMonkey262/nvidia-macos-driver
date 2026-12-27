@@ -1,0 +1,14 @@
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.c
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.c
+@@ -44,6 +44,11 @@
+       if (offset < mem->va->size_B) {
+          if (offset_out != NULL)
+             *offset_out = offset;
++         /* Found memory goes to the front: a program copies to the same few
++          * places again and again, and may have thousands of others. The walk
++          * ends here, so the list may change.
++          */
++         list_move_to(&mem->link, &dev->mems);
+          return nvkmd_mem_ref(mem);
+       }
+    }
