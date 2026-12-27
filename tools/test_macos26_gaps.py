@@ -64,7 +64,7 @@ base = len(re.findall(r'VK_DYNAMIC_STATE_\w+', m.group(2))) if m else 0
 # fixed list + bias enable + 3 dynamic-state3 + bounds 2 + stride + line width + sample locations
 worst = base + 1 + 3 + 2 + 1 + 1 + 1
 arm('the dynamic state array holds the worst case', m is not None and int(m.group(1)) >= worst, f'{m.group(1) if m else "?"} slots, worst {worst}')
-bp = body(vk, 'void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {') or ''
+bp = body(vk, 'static void nvmtl_vk_cmd_bind_pipeline_exact(nvk_cmdbuf *c, nvk_pipeline *p) {') or ''
 arm('binding a pipeline re-emits the encoder bounds', 'if (p->db_dyn)' in bp and 'pvkCmdSetDepthBounds(' in bp)
 arm('both Vulkan entry points are loaded', 'X(vkCmdSetDepthBoundsTestEnable) X(vkCmdSetDepthBounds)' in vk)
 arm('the setter refuses without the feature instead of recording an invalid command',
