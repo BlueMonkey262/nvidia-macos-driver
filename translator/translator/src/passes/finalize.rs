@@ -2,7 +2,7 @@ use super::*;
 use module_cleanup::{
     add_needed_capabilities, drop_dead_unreferenced_variables, drop_unrequired_capabilities,
     drop_unused_scalar_width_capabilities, drop_unused_variable_pointer_capabilities,
-    function_referenced_ids, gc_dead_globals,
+    function_referenced_ids, gc_dead_globals, unmark_nested_blocks,
 };
 
 pub(in crate::passes) fn finalize(
@@ -271,6 +271,7 @@ pub(in crate::passes) fn finalize(
 
     drop_dead_unreferenced_variables(ctx, &referenced_from_functions, &interface_ids);
     gc_dead_globals(ctx);
+    unmark_nested_blocks(ctx);
     drop_unused_scalar_width_capabilities(&mut ctx.module);
     drop_unrequired_capabilities(&mut ctx.module);
     let variable_pointer_requirements = drop_unused_variable_pointer_capabilities(ctx);

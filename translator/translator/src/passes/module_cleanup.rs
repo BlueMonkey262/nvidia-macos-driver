@@ -157,6 +157,67 @@ const LAYOUT_DECORATIONS: &[spirv::Decoration] = &[
     spirv::Decoration::RowMajor,
 ];
 
+/// A structure read through its own device address is marked `Block`; one inside another marked structure may not be.
+/// The outer mark covers it, and a pointer into physical storage needs none. A structure that is also a descriptor's or
+/// push constant's own block keeps its mark.
+pub(super) fn unmark_nested_blocks(ctx: &mut Ctx) {
+    let is_block = |inst: &Instruction| {
+        inst.class.opcode == Op::Decorate
+            && inst.operands.get(1) == Some(&Operand::Decoration(spirv::Decoration::Block))
+    };
+    let mut marked: HashSet<Word> = HashSet::default();
+    for inst in ctx.module.annotations.iter().filter(|inst| is_block(inst)) {
+        if let Some(Operand::IdRef(id)) = inst.operands.first() {
+            marked.insert(*id);
+        }
+    }
+    if marked.len() < 2 {
+        return;
+    }
+    let globals = || ctx.new_globals.iter().chain(&ctx.module.types_global_values);
+    let mut members: HashMap<Word, Vec<Word>> = HashMap::default();
+    let mut pointees: HashMap<Word, Word> = HashMap::default();
+    let mut own_blocks: Vec<Word> = Vec::new();
+    for inst in globals() {
+        let Some(id) = inst.result_id else { continue };
+        let ids = || inst.operands.iter().filter_map(|o| if let Operand::IdRef(id) = o { Some(*id) } else { None });
+        match inst.class.opcode {
+            Op::TypeStruct => {
+                members.insert(id, ids().collect());
+            }
+            Op::TypeArray | Op::TypeRuntimeArray => {
+                members.insert(id, ids().take(1).collect());
+            }
+            Op::TypePointer => pointees.extend(ids().next().map(|pointee| (id, pointee))),
+            Op::Variable => own_blocks.extend(inst.result_type),
+            _ => {}
+        }
+    }
+    // the block of a variable, or the elements of its array of blocks
+    let mut kept: HashSet<Word> = HashSet::default();
+    for pointer in own_blocks {
+        let mut at = pointees.get(&pointer).copied();
+        while let Some(ty) = at {
+            if marked.contains(&ty) {
+                kept.insert(ty);
+                break;
+            }
+            at = members.get(&ty).filter(|inside| inside.len() == 1).map(|inside| inside[0]);
+        }
+    }
+    let mut nested: HashSet<Word> = HashSet::default();
+    let mut work: Vec<Word> = marked.iter().flat_map(|id| members.get(id).into_iter().flatten().copied()).collect();
+    while let Some(ty) = work.pop() {
+        if nested.insert(ty) {
+            work.extend(members.get(&ty).into_iter().flatten().copied());
+        }
+    }
+    ctx.module.annotations.retain(|inst| {
+        !(is_block(inst)
+            && matches!(inst.operands.first(), Some(Operand::IdRef(id)) if nested.contains(id) && !kept.contains(id)))
+    });
+}
+
 pub(super) fn gc_dead_globals(ctx: &mut Ctx) {
     let collect = |inst: &Instruction, live: &mut HashSet<Word>| {
         if let Some(ty) = inst.result_type {
@@ -1465,6 +1526,40 @@ mod tests {
 
         assert!(ctx.module.types_global_values.is_empty());
         assert!(ctx.module.debug_names.is_empty());
+    }
+
+    #[test]
+    fn a_block_inside_a_block_loses_its_mark_unless_a_variable_is_one() {
+        let run = |with_variable: bool| {
+            let ty = |op, id, operands| Instruction::new(op, None, Some(id), operands);
+            let mut module = Module::new();
+            module.header = Some(ModuleHeader::new(9));
+            module.types_global_values = vec![
+                ty(Op::TypeInt, 1, vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)]),
+                ty(Op::TypeStruct, 2, vec![Operand::IdRef(1)]),
+                ty(Op::TypeStruct, 3, vec![Operand::IdRef(1), Operand::IdRef(2)]),
+                ty(Op::TypePointer, 4, vec![Operand::StorageClass(StorageClass::StorageBuffer), Operand::IdRef(2)]),
+            ];
+            if with_variable {
+                module.types_global_values.push(Instruction::new(
+                    Op::Variable,
+                    Some(4),
+                    Some(5),
+                    vec![Operand::StorageClass(StorageClass::StorageBuffer)],
+                ));
+            }
+            let mark = |id| {
+                let block = Operand::Decoration(spirv::Decoration::Block);
+                Instruction::new(Op::Decorate, None, None, vec![Operand::IdRef(id), block])
+            };
+            module.annotations = vec![mark(2), mark(3)];
+            let mut ctx = Ctx::new(module);
+            unmark_nested_blocks(&mut ctx);
+            ctx.module.annotations
+        };
+        assert_eq!(run(false).len(), 1);
+        assert_eq!(run(false)[0].operands[0], Operand::IdRef(3));
+        assert_eq!(run(true).len(), 2);
     }
 
     #[test]
