@@ -60,7 +60,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t ag_mask, ag_req, ag_slot; void *ag_src; size_t ag_srcn; void *ag_safe;
     uint32_t ag_draw[2], ag_drawreq[2], ag_drawslot[2];   /* a draw: the buffers of its two stages that shaders promise to be aligned, and to what, and those still read through descriptors; ag_src is then an nvmtl_draw_src */
     uint64_t shape_identity;
-    uint32_t lin;
+    uint32_t lin, grid64;
     uint64_t tbm[2][4]; uint32_t tbany;
     uint32_t fetch_mask;   /* colour attachments the fragment shader reads ([[color(n)]], set 3 binding 192+n) */
     uint32_t fetch_zero;   /* framebuffer fetch is off but the fragment shader reads [[color(n)]]: set 3 holds the dummy image */

@@ -6293,6 +6293,7 @@ void nvmtl_vk_sampler_destroy(nvk_sampler *s)
     nvmtl_sampler_release(handle);
 }
 
+#include "nvmtl_grid_module.h"
 static int nvmtl_vk_compute_pipeline_create_g(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out);
 int nvmtl_vk_compute_pipeline_create(const void *cs, size_t n, nvk_pipeline *out) { return nvmtl_vk_compute_pipeline_create_g(cs, n, 0, out); }
 static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size_t n, uint32_t flags, nvk_pipeline *out);
@@ -6373,6 +6374,31 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", NULL },
         out->layout, VK_NULL_HANDLE, -1 };
+    // Normally this first pipeline only validates the module. For large
+    // independent kernels use it for all direct 1D dispatches. Keep mod
+    // unchanged for multidimensional, masked and indirect dispatches.
+    if (n >= 128 * 1024 && !getenv("NVMTL_NO_GRID64")) {
+        size_t words;
+        uint32_t *code = nvmtl_grid_module(cs, n / 4, &words);
+        if (code) {
+            VkShaderModule guarded = VK_NULL_HANDLE;
+            smi.pCode = code;
+            smi.codeSize = words * 4;
+            VkResult r = pvkCreateShaderModule(g_dev, &smi, NULL, &guarded);
+            free(code);
+            if (r == VK_SUCCESS) {
+                cpi.stage.module = guarded;
+                r = nvmtl_opaque_CreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &out->pipe);
+                pvkDestroyShaderModule(g_dev, guarded, NULL);
+                if (r == VK_SUCCESS) {
+                    out->grid64 = 1;
+                    nvlog("compute: guarded 64x1x1 pipeline for %zu bytes of SPIR-V", n);
+                    return 0;
+                }
+                cpi.stage.module = mod;
+            }
+        }
+    }
     VKCK(nvmtl_opaque_CreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &out->pipe), "vkCreateComputePipelines");
     out->mod = mod;
     return 0;
@@ -7293,6 +7319,21 @@ static void nvmtl_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
     VkDescriptorSet s[3] = { nvmtl_snapshot_set_c(c, 0, p), nvmtl_snapshot_set_c(c, 1, p), g_heapSet };
     if (!s[0] || !s[1]) { c->nobind = 1; return; }
     c->nobind = 0;
+    if (p->grid64 && !args && threads[1] == 1 && threads[2] == 1 &&
+        tg[1] == 1 && tg[2] == 1 && threads[0] <= UINT32_MAX - 63 &&
+        (threads[0] + 63) / 64 <= g_lim.maxComputeWorkGroupCount[0]) {
+        uint32_t pc[12] = { threads[0], 1, 1, 0, 0, 0, 0, 0, 0, groups[0], 1, 1 };
+        pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p->pipe);
+        pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipelineLayout)p->layout,
+                                0, g_heapSet ? 3 : 2, s, nvmtl_table_ubo() ? 2 : 0, c->dyn_out);
+        pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+        nvmtl_fx_note_dispatch(c, p);
+        pvkCmdDispatch(c->cb, (threads[0] + 63) / 64, 1, 1);
+        nvmtl_order_barrier(c);
+        nvmtl_dwit_mark(c, c->fx.total);
+        nvmtl_dt_end(c, dt_slot);
+        return;
+    }
     int bound = 0;
     for (uint32_t mask = 0; mask < 8; mask++) {
         uint32_t local[3], gc[3], tbase[3] = { 0, 0, 0 }, gbase[3] = { 0, 0, 0 };

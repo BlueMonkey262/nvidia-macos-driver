@@ -1,0 +1,174 @@
+--- a/src/nouveau/compiler/nak/liveness.rs
++++ b/src/nouveau/compiler/nak/liveness.rs
+@@ -234,7 +234,14 @@
+ }
+ 
+ #[derive(Default)]
++struct SparseLiveness {
++    live_in: FxHashSet<SSAValue>,
++    live_out: FxHashSet<SSAValue>,
++}
++
++#[derive(Default)]
+ pub struct SimpleBlockLiveness {
++    sparse: Option<Box<SparseLiveness>>,
+     defs: BitSet<SSAValue>,
+     uses: BitSet<SSAValue>,
+     last_use: FxHashMap<SSAValue, usize>,
+@@ -259,7 +266,7 @@
+ 
+ impl BlockLiveness for SimpleBlockLiveness {
+     fn is_live_after_ip(&self, val: &SSAValue, ip: usize) -> bool {
+-        if self.live_out.contains(*val) {
++        if self.is_live_out(val) {
+             true
+         } else if let Some(last_use_ip) = self.last_use.get(val) {
+             *last_use_ip > ip
+@@ -269,11 +276,17 @@
+     }
+ 
+     fn is_live_in(&self, val: &SSAValue) -> bool {
+-        self.live_in.contains(*val)
++        match &self.sparse {
++            Some(s) => s.live_in.contains(val),
++            None => self.live_in.contains(*val),
++        }
+     }
+ 
+     fn is_live_out(&self, val: &SSAValue) -> bool {
+-        self.live_out.contains(*val)
++        match &self.sparse {
++            Some(s) => s.live_out.contains(val),
++            None => self.live_out.contains(*val),
++        }
+     }
+ }
+ 
+@@ -289,16 +302,32 @@
+             blocks: Vec::new(),
+         };
+ 
++        // Dense sets grow to the largest SSA index in each block. For
++        // large CFGs the four sets together can occupy several GiB.
++        let sparse = func.blocks.len() >= 512;
++        let mut defs = Vec::new();
+         for (bi, b) in func.blocks.iter().enumerate() {
+             let mut bl = SimpleBlockLiveness::new();
++            if sparse {
++                bl.sparse = Some(Box::default());
++                defs.push(FxHashSet::default());
++            }
+ 
+             for (ip, instr) in b.instrs.iter().enumerate() {
+                 instr.for_each_ssa_use(|ssa| {
+-                    bl.add_use(*ssa, ip);
++                    if sparse {
++                        bl.last_use.insert(*ssa, ip);
++                    } else {
++                        bl.add_use(*ssa, ip);
++                    }
+                 });
+                 instr.for_each_ssa_def(|ssa| {
+                     l.ssa_block_ip.insert(*ssa, (bi, ip));
+-                    bl.add_def(*ssa);
++                    if sparse {
++                        defs[bi].insert(*ssa);
++                    } else {
++                        bl.add_def(*ssa);
++                    }
+                 });
+             }
+ 
+@@ -306,6 +335,34 @@
+         }
+         assert!(l.blocks.len() == func.blocks.len());
+ 
++        if sparse {
++            // Solve in = (uses | out) - defs, out = union(successor in).
++            // Propagate each new live-in once, stopping at definitions.
++            // Keep per-block defs because SSA repair may still be pending.
++            let mut work = Vec::new();
++            for bi in (0..l.blocks.len()).rev() {
++                let bl = &mut l.blocks[bi];
++                let sets = bl.sparse.as_mut().unwrap();
++                for &ssa in bl.last_use.keys() {
++                    if !defs[bi].contains(&ssa) && sets.live_in.insert(ssa) {
++                        work.push((bi, ssa));
++                    }
++                }
++                while let Some((block, ssa)) = work.pop() {
++                    for &pred in func.blocks.pred_indices(block) {
++                        let sets = l.blocks[pred].sparse.as_mut().unwrap();
++                        if sets.live_out.insert(ssa)
++                            && !defs[pred].contains(&ssa)
++                            && sets.live_in.insert(ssa)
++                        {
++                            work.push((pred, ssa));
++                        }
++                    }
++                }
++            }
++            return l;
++        }
++
+         let mut live_in: Vec<BitSet<SSAValue>> =
+             (0..func.blocks.len()).map(|_| Default::default()).collect();
+         let mut live_out: Vec<BitSet<SSAValue>> =
+@@ -365,9 +422,47 @@
+     }
+ }
+ 
++// Most entries are live through the block and only record the closest
++// successor use. Don't allocate a Vec for every such (block, SSA) pair.
++enum UseIPs {
++    Empty,
++    Single(usize),
++    Multiple(Vec<usize>),
++}
++
++impl UseIPs {
++    fn push(&mut self, ip: usize) {
++        match self {
++            Self::Empty => *self = Self::Single(ip),
++            Self::Single(first) => *self = Self::Multiple(vec![*first, ip]),
++            Self::Multiple(ips) => ips.push(ip),
++        }
++    }
++
++    fn last_mut(&mut self) -> Option<&mut usize> {
++        match self {
++            Self::Empty => None,
++            Self::Single(ip) => Some(ip),
++            Self::Multiple(ips) => ips.last_mut(),
++        }
++    }
++}
++
++impl std::ops::Deref for UseIPs {
++    type Target = [usize];
++
++    fn deref(&self) -> &[usize] {
++        match self {
++            Self::Empty => &[],
++            Self::Single(ip) => std::slice::from_ref(ip),
++            Self::Multiple(ips) => ips,
++        }
++    }
++}
++
+ struct SSAUseDef {
+     defined: bool,
+-    uses: Vec<usize>,
++    uses: UseIPs,
+ }
+ 
+ impl SSAUseDef {
+@@ -422,7 +517,7 @@
+     fn entry_mut(&mut self, ssa: SSAValue) -> &mut SSAUseDef {
+         self.ssa_map.entry(ssa).or_insert_with(|| SSAUseDef {
+             defined: false,
+-            uses: Vec::new(),
++            uses: UseIPs::Empty,
+         })
+     }
+ 
