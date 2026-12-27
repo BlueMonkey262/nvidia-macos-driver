@@ -67,7 +67,16 @@ impl Emitter {
                 let elem = self.resolve_type(elem)?;
                 let (elem_size, _) = self.raw_type_size_align(&elem)?;
                 let elem_ty = self.type_id(&elem)?;
-                for lane in 0..*lanes {
+                let packed = self.emit_raw_packed_words_store(
+                    &elem,
+                    elem_size,
+                    *lanes,
+                    value,
+                    raw,
+                    access_align,
+                    instructions,
+                )?;
+                for lane in packed..*lanes {
                     let lane_id = self.fresh();
                     instructions.push(Self::inst(
                         Op::CompositeExtract,
@@ -88,6 +97,79 @@ impl Emitter {
             }
             scalar => self.emit_raw_scalar_store(scalar, value, raw, 0, access_align, instructions),
         }
+    }
+
+    /// Writes the lanes of a word-aligned vector of 8 or 16 bit values that fill whole words with plain word stores, and
+    /// returns how many lanes that were.
+    ///
+    /// Lane by lane, each byte is cleared and then set in the word around it. That is several times as slow, and wrong
+    /// when two threads write the same element without a barrier between them: Metal leaves one of the two values, the
+    /// steps mixed together leave a third (MetalFX's temporal scaler does this in each tile's first 4x4 pixels).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_raw_packed_words_store(
+        &mut self,
+        elem: &LlType,
+        elem_size: u64,
+        lanes: u32,
+        value: Word,
+        raw: &RawBufferOffset,
+        access_align: Option<u64>,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<u32, String> {
+        let small = matches!(
+            elem,
+            LlType::Half | LlType::BFloat | LlType::Int(16) | LlType::Int(8)
+        );
+        if !small || access_align.is_none_or(|align| align < 4) {
+            return Ok(0);
+        }
+        let elem_ty = self.type_id(elem)?;
+        let uint_ty = self.type_id(&LlType::Int(32))?;
+        let per_word = 4 / elem_size as u32;
+        for word in 0..lanes / per_word {
+            let mut bits = None;
+            for part in 0..per_word {
+                let lane = self.fresh();
+                instructions.push(Self::inst(
+                    Op::CompositeExtract,
+                    Some(elem_ty),
+                    Some(lane),
+                    vec![
+                        Operand::IdRef(value),
+                        Operand::LiteralBit32(word * per_word + part),
+                    ],
+                ));
+                let mut part_bits =
+                    self.emit_raw_subword_store_bits(elem, lane, elem_size as u32, instructions)?;
+                if let Some(low) = bits {
+                    let shift = self.const_uint(part * 8 * elem_size as u32)?;
+                    let shifted = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::ShiftLeftLogical,
+                        Some(uint_ty),
+                        Some(shifted),
+                        vec![Operand::IdRef(part_bits), Operand::IdRef(shift)],
+                    ));
+                    part_bits = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::BitwiseOr,
+                        Some(uint_ty),
+                        Some(part_bits),
+                        vec![Operand::IdRef(low), Operand::IdRef(shifted)],
+                    ));
+                }
+                bits = Some(part_bits);
+            }
+            let Some(bits) = bits else { continue };
+            self.emit_raw_word_store_for_access(
+                raw,
+                u64::from(word) * 4,
+                bits,
+                access_align,
+                instructions,
+            )?;
+        }
+        Ok(lanes / per_word * per_word)
     }
 
     pub(in crate::native::emitter) fn emit_raw_u32_addressable(
