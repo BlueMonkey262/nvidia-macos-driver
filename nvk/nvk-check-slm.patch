@@ -1,0 +1,14 @@
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
+@@ -1018,4 +1018,9 @@
+       if (shader != NULL) {
+-         nvk_device_ensure_slm(dev, shader->info.slm_size,
+-                                    shader->info.crs_size);
++         /* Large compute shaders may need hundreds of MiB of local
++          * memory. A failed resize leaves the old allocation in place.
++          * Keep tracking binds, but never submit this command buffer. */
++         VkResult result = nvk_device_ensure_slm(dev, shader->info.slm_size,
++                                                shader->info.crs_size);
++         if (result != VK_SUCCESS)
++            vk_command_buffer_set_error(&cmd->vk, result);
+       }
