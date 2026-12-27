@@ -107,28 +107,92 @@ pub(super) fn complete_inlined_access_chain_descent(ctx: &mut Ctx, entry_idx: us
     }
 }
 
-fn clone_inlined_value_decorations(ctx: &mut Ctx, cloned_results: &[(Word, Word)]) {
-    if cloned_results.is_empty() {
-        return;
+/// What is known about the module, kept from call to call. A big kernel (Blender's Cycles) has thousands of calls, and
+/// walking all of it again for each of them was most of its translation time.
+struct Known {
+    pointer_types: HashMap<Word, (StorageClass, Word)>,
+    result_types: HashMap<Word, Word>,
+    type_defs: HashMap<Word, Instruction>,
+    /// The CompositeInsert and CopyObject instructions of every function.
+    values: HashMap<Word, Instruction>,
+    /// The Decorate annotations of each id, by position.
+    decorations: HashMap<Word, Vec<usize>>,
+    /// Results of spliced calls and the values that take their place. The uses are renamed once, at the end.
+    renamed: HashMap<Word, Word>,
+    globals: (usize, usize),
+}
+
+impl Known {
+    fn new(ctx: &Ctx) -> Self {
+        let mut known = Self {
+            pointer_types: collect_pointer_types(ctx),
+            result_types: collect_result_types(ctx),
+            type_defs: type_defs_with_new_globals(ctx),
+            values: HashMap::default(),
+            decorations: HashMap::default(),
+            renamed: HashMap::default(),
+            globals: (ctx.module.types_global_values.len(), ctx.new_globals.len()),
+        };
+        for function in &ctx.module.functions {
+            for inst in function.blocks.iter().flat_map(|block| &block.instructions) {
+                known.record_value(inst);
+            }
+        }
+        for (at, annotation) in ctx.module.annotations.iter().enumerate() {
+            known.record_decoration(at, annotation);
+        }
+        known
     }
-    let carried = cloned_results
-        .iter()
-        .flat_map(|&(old, fresh)| {
-            ctx.module
-                .annotations
-                .iter()
-                .filter(move |annotation| {
-                    annotation.class.opcode == Op::Decorate
-                        && annotation.operands.first() == Some(&Operand::IdRef(old))
-                })
-                .map(move |annotation| {
-                    let mut cloned = annotation.clone();
-                    cloned.operands[0] = Operand::IdRef(fresh);
-                    cloned
-                })
-        })
-        .collect::<Vec<_>>();
-    ctx.module.annotations.extend(carried);
+
+    fn record(&mut self, inst: &Instruction) {
+        record_result_type(&mut self.result_types, inst);
+        self.record_value(inst);
+    }
+
+    fn record_value(&mut self, inst: &Instruction) {
+        if matches!(inst.class.opcode, Op::CompositeInsert | Op::CopyObject) {
+            self.values.extend(inst.result_id.map(|id| (id, inst.clone())));
+        }
+    }
+
+    fn record_decoration(&mut self, at: usize, annotation: &Instruction) {
+        if let (Op::Decorate, Some(Operand::IdRef(id))) = (annotation.class.opcode, annotation.operands.first()) {
+            self.decorations.entry(*id).or_default().push(at);
+        }
+    }
+
+    fn record_new_globals(&mut self, ctx: &Ctx) {
+        let now = (ctx.module.types_global_values.len(), ctx.new_globals.len());
+        if self.globals.0 > now.0 || self.globals.1 > now.1 {
+            self.result_types = collect_result_types(ctx);
+            self.type_defs = type_defs_with_new_globals(ctx);
+        } else {
+            let (types, globals) = self.globals;
+            for inst in ctx.module.types_global_values[types..].iter().chain(&ctx.new_globals[globals..]) {
+                record_result_type(&mut self.result_types, inst);
+                self.type_defs.extend(inst.result_id.map(|id| (id, inst.clone())));
+            }
+        }
+        self.globals = now;
+    }
+
+    fn name(&self, mut id: Word) -> Word {
+        while let Some(by) = self.renamed.get(&id) {
+            id = *by;
+        }
+        id
+    }
+}
+
+fn clone_inlined_value_decorations(ctx: &mut Ctx, known: &mut Known, cloned_results: &[(Word, Word)]) {
+    for &(old, fresh) in cloned_results {
+        for at in known.decorations.get(&old).cloned().unwrap_or_default() {
+            let mut cloned = ctx.module.annotations[at].clone();
+            cloned.operands[0] = Operand::IdRef(fresh);
+            known.record_decoration(ctx.module.annotations.len(), &cloned);
+            ctx.module.annotations.push(cloned);
+        }
+    }
 }
 
 pub(super) fn inline_selected_helpers(
@@ -139,10 +203,10 @@ pub(super) fn inline_selected_helpers(
     let air_ids: HashSet<Word> = air_names(&ctx.module).keys().copied().collect();
     let mut stats = InlineStats::default();
     let mut processed_helpers = HashSet::default();
-    let mut pointer_types = collect_pointer_types(ctx);
-    // Kept from call to call: collecting it again for each of a big kernel's calls was most of its translation time.
-    let mut result_types = collect_result_types(ctx);
-    let mut known = (ctx.module.types_global_values.len(), ctx.new_globals.len());
+    let mut known = Known::new(ctx);
+    // Everything before this place is without calls to splice: a splice adds only blocks and instructions after it, or a
+    // block of merges before it.
+    let mut from = (0, 0);
     let mut guard = 0;
     loop {
         guard += 1;
@@ -154,8 +218,9 @@ pub(super) fn inline_selected_helpers(
             .as_ref()
             .and_then(|d| d.result_id);
         let mut target: Option<(usize, usize, Word)> = None;
-        'scan: for (bi, blk) in ctx.module.functions[entry_idx].blocks.iter().enumerate() {
-            for (ii, inst) in blk.instructions.iter().enumerate() {
+        'scan: for (bi, blk) in ctx.module.functions[entry_idx].blocks.iter().enumerate().skip(from.0) {
+            let start = if bi == from.0 { from.1 } else { 0 };
+            for (ii, inst) in blk.instructions.iter().enumerate().skip(start) {
                 if inst.class.opcode == Op::FunctionCall {
                     if let Some(Operand::IdRef(callee)) = inst.operands.first() {
                         if !selected.contains(callee) {
@@ -192,24 +257,26 @@ pub(super) fn inline_selected_helpers(
         }) {
             return Err(format!("inliner: helper %{callee_id} calls itself, so it cannot be inlined"));
         }
-        if known.0 > ctx.module.types_global_values.len() || known.1 > ctx.new_globals.len() {
-            result_types = collect_result_types(ctx);
-        } else {
-            let added = ctx.module.types_global_values[known.0..].iter().chain(&ctx.new_globals[known.1..]);
-            for inst in added {
-                record_result_type(&mut result_types, inst);
-            }
-        }
-        known = (ctx.module.types_global_values.len(), ctx.new_globals.len());
+        from = (bi, ii);
+        known.record_new_globals(ctx);
         #[cfg(debug_assertions)]
         for (id, ty) in collect_result_types(ctx) {
-            debug_assert_eq!(result_types.get(&id), Some(&ty), "type of %{id} went stale while inlining");
+            debug_assert_eq!(known.result_types.get(&id), Some(&ty), "type of %{id} went stale while inlining");
         }
-        inline_one_call(ctx, entry_idx, bi, ii, callee_id, &mut pointer_types, &mut result_types)?;
+        inline_one_call(ctx, entry_idx, bi, ii, callee_id, &mut known)?;
         stats.splices += 1;
         processed_helpers.insert(callee_id);
     }
 
+    if !known.renamed.is_empty() {
+        for inst in ctx.module.functions[entry_idx].blocks.iter_mut().flat_map(|block| &mut block.instructions) {
+            for operand in &mut inst.operands {
+                if let Operand::IdRef(id) = operand {
+                    *id = known.name(*id);
+                }
+            }
+        }
+    }
     stats.helper_instances = processed_helpers.len();
     Ok(stats)
 }
@@ -519,10 +586,10 @@ fn plan_byte_view_reinterprets(
     ctx: &Ctx,
     callee: &Function,
     remap: &HashMap<Word, Word>,
-    result_types: &HashMap<Word, Word>,
+    known: &Known,
 ) -> HashMap<Word, ByteViewPlan> {
     let mut plan = HashMap::default();
-    let defs = type_defs_with_new_globals(ctx);
+    let (defs, result_types) = (&known.type_defs, &known.result_types);
     for blk in &callee.blocks {
         for inst in &blk.instructions {
             if !is_member_access_chain(inst.class.opcode) {
@@ -541,7 +608,7 @@ fn plan_byte_view_reinterprets(
             let Some(base_ty) = result_types.get(base).copied() else {
                 continue;
             };
-            let Some(callee_pointee) = ptr_pointee(&defs, base_ty) else {
+            let Some(callee_pointee) = ptr_pointee(defs, base_ty) else {
                 continue;
             };
             if defs.get(&callee_pointee).map(|d| d.class.opcode) != Some(Op::TypeStruct) {
@@ -553,23 +620,23 @@ fn plan_byte_view_reinterprets(
             let Some(arg_ty) = result_types.get(&arg).copied() else {
                 continue;
             };
-            let Some(storage) = ptr_storage(&defs, arg_ty) else {
+            let Some(storage) = ptr_storage(defs, arg_ty) else {
                 continue;
             };
             if !matches!(storage, StorageClass::Function | StorageClass::Private) {
                 continue;
             }
-            let Some(arg_pointee) = ptr_pointee(&defs, arg_ty) else {
+            let Some(arg_pointee) = ptr_pointee(defs, arg_ty) else {
                 continue;
             };
             let (elem_uchar_ty, scalar_backing_ty, backing_size) =
-                if let Some((elem_uchar_ty, array_len)) = uchar_array_info(&defs, arg_pointee) {
+                if let Some((elem_uchar_ty, array_len)) = uchar_array_info(defs, arg_pointee) {
                     (Some(elem_uchar_ty), None, array_len)
-                } else if let Some(width) = scalar_byte_width(&defs, arg_pointee) {
+                } else if let Some(width) = scalar_byte_width(defs, arg_pointee) {
                     let (callee_size, _) = crate::passes::stage_input::layout_ty_size_align(
                         ctx,
                         callee_pointee,
-                        &defs,
+                        defs,
                     );
                     if width != callee_size || !callee_chain_uses_all_loads(callee, chain_id) {
                         continue;
@@ -579,18 +646,18 @@ fn plan_byte_view_reinterprets(
                     continue;
                 };
             let Some((offset, reached)) =
-                const_member_byte_offset(ctx, &defs, callee_pointee, indices)
+                const_member_byte_offset(ctx, defs, callee_pointee, indices)
             else {
                 continue;
             };
-            let Some(width) = scalar_byte_width(&defs, reached) else {
+            let Some(width) = scalar_byte_width(defs, reached) else {
                 continue;
             };
             if width == 0 || (elem_uchar_ty.is_some() && width < 2) || offset + width > backing_size
             {
                 continue;
             }
-            if inst.result_type.and_then(|rt| ptr_pointee(&defs, rt)) != Some(reached) {
+            if inst.result_type.and_then(|rt| ptr_pointee(defs, rt)) != Some(reached) {
                 continue;
             }
             if !callee_chain_uses_all_mem(callee, chain_id) {
@@ -898,6 +965,8 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
         }
     }
     let mut guard = 0;
+    // The search carries on where the last chain was rewritten, and ends after a whole walk that finds none.
+    let (mut from, mut changed) = ((0, 0), false);
     loop {
         guard += 1;
         if guard > 1 << 16 {
@@ -905,8 +974,9 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
         }
 
         let mut found: Option<(usize, usize, Word, Vec<Operand>, MergePatch)> = None;
-        'scan: for (bi, blk) in ctx.module.functions[entry_idx].blocks.iter().enumerate() {
-            for (ii, o) in blk.instructions.iter().enumerate() {
+        'scan: for (bi, blk) in ctx.module.functions[entry_idx].blocks.iter().enumerate().skip(from.0) {
+            let start = if bi == from.0 { from.1 } else { 0 };
+            for (ii, o) in blk.instructions.iter().enumerate().skip(start) {
                 if !is_member_access_chain(o.class.opcode) {
                     continue;
                 }
@@ -1036,8 +1106,13 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
         }
 
         let Some((bi, ii, d_root, mut merged, patch)) = found else {
-            break;
+            if !std::mem::take(&mut changed) {
+                break;
+            }
+            from = (0, 0);
+            continue;
         };
+        (from, changed) = ((bi, ii), true);
         let mut insert_at = ii;
         match patch {
             MergePatch::None => {}
@@ -1081,8 +1156,7 @@ fn inline_one_call(
     bi: usize,
     ii: usize,
     callee_id: Word,
-    pointer_types: &mut HashMap<Word, (StorageClass, Word)>,
-    result_types: &mut HashMap<Word, Word>,
+    known: &mut Known,
 ) -> Result<(), String> {
     let callee = ctx
         .module
@@ -1099,7 +1173,7 @@ fn inline_one_call(
         let args = inst.operands[1..]
             .iter()
             .filter_map(|o| match o {
-                Operand::IdRef(r) => Some(*r),
+                Operand::IdRef(r) => Some(known.name(*r)),
                 _ => None,
             })
             .collect();
@@ -1112,38 +1186,6 @@ fn inline_one_call(
             remap.insert(pid, *a);
         }
     }
-    // Only a callee that takes an argument apart needs every definition in the module, and few do.
-    let takes_apart_an_argument = callee.blocks.iter().flat_map(|block| &block.instructions).any(|inst| {
-        inst.class.opcode == Op::CompositeExtract
-            && matches!(inst.operands.first(), Some(Operand::IdRef(composite)) if remap.contains_key(composite))
-    });
-    let definitions = ctx
-        .module
-        .types_global_values
-        .iter()
-        .chain(ctx.module.functions.iter().flat_map(|function| {
-            function
-                .parameters
-                .iter()
-                .chain(function.blocks.iter().flat_map(|block| &block.instructions))
-        }))
-        .take_while(|_| takes_apart_an_argument)
-        .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction)))
-        .collect::<HashMap<_, _>>();
-    let copies = ctx
-        .module
-        .functions
-        .iter()
-        .flat_map(|function| &function.blocks)
-        .flat_map(|block| &block.instructions)
-        .take_while(|_| !ctx.emit_sidecar.local_pointer_field_stores.is_empty())
-        .filter(|instruction| instruction.class.opcode == Op::CopyObject)
-        .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction)))
-        .collect::<HashMap<_, _>>();
-    let copy_aliases = copies
-        .keys()
-        .map(|&result| (result, resolve_copy_object_source(result, &copies)))
-        .collect::<HashMap<_, _>>();
     let mut elided_aggregate_extracts = HashSet::default();
     for instruction in callee.blocks.iter().flat_map(|block| &block.instructions) {
         if instruction.class.opcode != Op::CompositeExtract {
@@ -1182,12 +1224,12 @@ fn inline_one_call(
         }
         let result_is_pointer = instruction
             .result_type
-            .and_then(|ty| definitions.get(&ty))
+            .and_then(|ty| known.type_defs.get(&ty))
             .is_some_and(|definition| definition.class.opcode == Op::TypePointer);
         if result_is_pointer
-            || aggregate_path_type(root, &path, &definitions) == instruction.result_type
+            || aggregate_path_type(root, &path, known) == instruction.result_type
         {
-            if let Some(object) = resolve_inserted_object(root, &path, &definitions) {
+            if let Some(object) = resolve_inserted_object(root, &path, known) {
                 remap.insert(result, object);
                 elided_aggregate_extracts.insert(result);
             }
@@ -1254,12 +1296,15 @@ fn inline_one_call(
             }
         }
     }
-    clone_inlined_value_decorations(ctx, &cloned_results);
+    clone_inlined_value_decorations(ctx, known, &cloned_results);
     ctx.emit_sidecar.clone_inlined_facts(&remap);
     ctx.emit_sidecar
         .remap_instantiated_local_pointer_field_store_sources(&remap);
-    ctx.emit_sidecar
-        .remap_local_pointer_field_store_sources(&copy_aliases);
+    for fact in &mut ctx.emit_sidecar.local_pointer_field_stores {
+        if known.values.get(&fact.source).is_some_and(|value| value.class.opcode == Op::CopyObject) {
+            fact.source = resolve_copy_object_source(fact.source, known);
+        }
+    }
 
     let map_op = |op: &Operand, remap: &HashMap<Word, Word>| -> Operand {
         if let Operand::IdRef(r) = op {
@@ -1269,7 +1314,7 @@ fn inline_one_call(
         }
         op.clone()
     };
-    let byte_view_plan = plan_byte_view_reinterprets(ctx, &callee, &remap, result_types);
+    let byte_view_plan = plan_byte_view_reinterprets(ctx, &callee, &remap, known);
 
     if callee.blocks.len() == 1 {
         let blk = &callee.blocks[0];
@@ -1293,7 +1338,7 @@ fn inline_one_call(
                 _ => {
                     if let Some(repl) = byte_view_splice(ctx, inst, &byte_view_plan, &remap) {
                         for r in &repl {
-                            record_result_type(result_types, r);
+                            known.record(r);
                         }
                         spliced.extend(repl);
                         continue;
@@ -1302,20 +1347,16 @@ fn inline_one_call(
                     ni.result_id = inst.result_id.and_then(|r| remap.get(&r).copied());
                     ni.result_type = inst.result_type;
                     ni.operands = inst.operands.iter().map(|o| map_op(o, &remap)).collect();
-                    retarget_inlined_pointer_result(ctx, &mut ni, result_types, pointer_types);
-                    record_result_type(result_types, &ni);
+                    retarget_inlined_pointer_result(ctx, &mut ni, &known.result_types, &mut known.pointer_types);
+                    known.record(&ni);
                     spliced.push(ni);
                 }
             }
         }
         let block = &mut ctx.module.functions[entry_idx].blocks[bi];
-        block.instructions.remove(ii);
-        for (at, s) in (ii..).zip(spliced) {
-            block.instructions.insert(at, s);
-        }
+        block.instructions.splice(ii..=ii, spliced);
         if let (Some(cr), Some(rv)) = (call_res, ret_val) {
-            let func = &mut ctx.module.functions[entry_idx];
-            replace_id_in_function(func, cr, rv);
+            known.renamed.insert(cr, rv);
         }
         return Ok(());
     }
@@ -1329,8 +1370,7 @@ fn inline_one_call(
         call_res,
         &remap,
         &map_op,
-        result_types,
-        pointer_types,
+        known,
         &byte_view_plan,
         &elided_aggregate_extracts,
     )
@@ -1339,11 +1379,11 @@ fn inline_one_call(
 fn resolve_inserted_object(
     mut aggregate: Word,
     mut path: &[u32],
-    definitions: &HashMap<Word, &Instruction>,
+    known: &Known,
 ) -> Option<Word> {
     let mut visited = HashSet::default();
     while visited.insert(aggregate) {
-        let definition = definitions.get(&aggregate)?;
+        let definition = known.values.get(&aggregate)?;
         match definition.class.opcode {
             Op::CompositeInsert => {
                 let [Operand::IdRef(object), Operand::IdRef(composite), indices @ ..] =
@@ -1359,20 +1399,20 @@ fn resolve_inserted_object(
                     })
                     .collect::<Option<Vec<_>>>()?;
                 if path == insert_path {
-                    return Some(*object);
+                    return Some(known.name(*object));
                 }
                 if let Some(suffix) = path.strip_prefix(insert_path.as_slice()) {
-                    aggregate = *object;
+                    aggregate = known.name(*object);
                     path = suffix;
                 } else {
-                    aggregate = *composite;
+                    aggregate = known.name(*composite);
                 }
             }
             Op::CopyObject => {
                 let Some(Operand::IdRef(source)) = definition.operands.first() else {
                     return None;
                 };
-                aggregate = *source;
+                aggregate = known.name(*source);
             }
             _ => return None,
         }
@@ -1380,10 +1420,10 @@ fn resolve_inserted_object(
     None
 }
 
-fn resolve_copy_object_source(mut value: Word, definitions: &HashMap<Word, &Instruction>) -> Word {
+fn resolve_copy_object_source(mut value: Word, known: &Known) -> Word {
     let mut visited = HashSet::default();
     while visited.insert(value) {
-        let Some(definition) = definitions.get(&value) else {
+        let Some(definition) = known.values.get(&value) else {
             break;
         };
         if definition.class.opcode != Op::CopyObject {
@@ -1392,7 +1432,7 @@ fn resolve_copy_object_source(mut value: Word, definitions: &HashMap<Word, &Inst
         let Some(Operand::IdRef(source)) = definition.operands.first() else {
             break;
         };
-        value = *source;
+        value = known.name(*source);
     }
     value
 }
@@ -1400,11 +1440,11 @@ fn resolve_copy_object_source(mut value: Word, definitions: &HashMap<Word, &Inst
 fn aggregate_path_type(
     aggregate: Word,
     path: &[u32],
-    definitions: &HashMap<Word, &Instruction>,
+    known: &Known,
 ) -> Option<Word> {
-    let mut ty = definitions.get(&aggregate)?.result_type?;
+    let mut ty = *known.result_types.get(&aggregate)?;
     for index in path {
-        let definition = definitions.get(&ty)?;
+        let definition = known.type_defs.get(&ty)?;
         ty = match definition.class.opcode {
             Op::TypeStruct => match definition.operands.get(*index as usize)? {
                 Operand::IdRef(member) => *member,
@@ -1432,8 +1472,7 @@ fn inline_multiblock(
     call_res: Option<Word>,
     remap: &HashMap<Word, Word>,
     map_op: &dyn Fn(&Operand, &HashMap<Word, Word>) -> Operand,
-    result_types: &mut HashMap<Word, Word>,
-    pointer_types: &mut HashMap<Word, (StorageClass, Word)>,
+    known: &mut Known,
     byte_view_plan: &HashMap<Word, ByteViewPlan>,
     elided_aggregate_extracts: &HashSet<Word>,
 ) -> Result<(), String> {
@@ -1528,7 +1567,7 @@ fn inline_multiblock(
                 _ => {
                     if let Some(repl) = byte_view_splice(ctx, inst, byte_view_plan, remap) {
                         for r in &repl {
-                            record_result_type(result_types, r);
+                            known.record(r);
                         }
                         insts.extend(repl);
                         continue;
@@ -1541,8 +1580,8 @@ fn inline_multiblock(
                         .iter()
                         .map(|o| mapped_operand(o, remap))
                         .collect();
-                    retarget_inlined_pointer_result(ctx, &mut ni, result_types, pointer_types);
-                    record_result_type(result_types, &ni);
+                    retarget_inlined_pointer_result(ctx, &mut ni, &known.result_types, &mut known.pointer_types);
+                    known.record(&ni);
                     insts.push(ni);
                 }
             }
@@ -1606,10 +1645,10 @@ fn inline_multiblock(
     let insert_at = bi + 1;
     {
         let func = &mut ctx.module.functions[entry_idx];
-        let caller_blocks = func
-            .blocks
+        let own_blocks = new_blocks
             .iter()
             .filter_map(|block| block.label.as_ref()?.result_id)
+            .chain([cont_id])
             .collect::<HashSet<_>>();
         let mut tail: Vec<Block> = func.blocks.split_off(insert_at);
         func.blocks.extend(new_blocks);
@@ -1621,18 +1660,16 @@ fn inline_multiblock(
                 let Some(label) = blk.label.as_ref().and_then(|label| label.result_id) else {
                     continue;
                 };
-                if !caller_blocks.contains(&label) {
+                if own_blocks.contains(&label) {
                     continue;
                 }
-                for inst in &mut blk.instructions {
-                    if inst.class.opcode == Op::Phi {
-                        let mut k = 1;
-                        while k < inst.operands.len() {
-                            if inst.operands[k] == Operand::IdRef(l) {
-                                inst.operands[k] = Operand::IdRef(cont_id);
-                            }
-                            k += 2;
+                for inst in blk.instructions.iter_mut().take_while(|inst| inst.class.opcode == Op::Phi) {
+                    let mut k = 1;
+                    while k < inst.operands.len() {
+                        if inst.operands[k] == Operand::IdRef(l) {
+                            inst.operands[k] = Operand::IdRef(cont_id);
                         }
+                        k += 2;
                     }
                 }
             }

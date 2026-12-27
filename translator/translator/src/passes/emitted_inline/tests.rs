@@ -1568,7 +1568,7 @@ fn byte_view_reinterpret_recognized_and_reassembled_little_endian() {
     let mut remap: HashMap<Word, Word> = HashMap::default();
     remap.insert(helper_param, arr);
     let callee = ctx.module.functions[1].clone();
-    let plan = plan_byte_view_reinterprets(&ctx, &callee, &remap, &result_types);
+    let plan = plan_byte_view_reinterprets(&ctx, &callee, &remap, &Known::new(&ctx));
     let bv = plan.get(&chain).expect("byte-view reinterpret recognized");
     assert_eq!(bv.arg, arr, "byte reassembly roots at the caller array");
     assert_eq!(bv.offset, 4, "second nested uint sits at byte offset 4");
