@@ -140,6 +140,9 @@ pub(super) fn inline_selected_helpers(
     let mut stats = InlineStats::default();
     let mut processed_helpers = HashSet::default();
     let mut pointer_types = collect_pointer_types(ctx);
+    // Kept from call to call: collecting it again for each of a big kernel's calls was most of its translation time.
+    let mut result_types = collect_result_types(ctx);
+    let mut known = (ctx.module.types_global_values.len(), ctx.new_globals.len());
     let mut guard = 0;
     loop {
         guard += 1;
@@ -189,7 +192,20 @@ pub(super) fn inline_selected_helpers(
         }) {
             return Err(format!("inliner: helper %{callee_id} calls itself, so it cannot be inlined"));
         }
-        inline_one_call(ctx, entry_idx, bi, ii, callee_id, &mut pointer_types)?;
+        if known.0 > ctx.module.types_global_values.len() || known.1 > ctx.new_globals.len() {
+            result_types = collect_result_types(ctx);
+        } else {
+            let added = ctx.module.types_global_values[known.0..].iter().chain(&ctx.new_globals[known.1..]);
+            for inst in added {
+                record_result_type(&mut result_types, inst);
+            }
+        }
+        known = (ctx.module.types_global_values.len(), ctx.new_globals.len());
+        #[cfg(debug_assertions)]
+        for (id, ty) in collect_result_types(ctx) {
+            debug_assert_eq!(result_types.get(&id), Some(&ty), "type of %{id} went stale while inlining");
+        }
+        inline_one_call(ctx, entry_idx, bi, ii, callee_id, &mut pointer_types, &mut result_types)?;
         stats.splices += 1;
         processed_helpers.insert(callee_id);
     }
@@ -1056,6 +1072,7 @@ fn inline_one_call(
     ii: usize,
     callee_id: Word,
     pointer_types: &mut HashMap<Word, (StorageClass, Word)>,
+    result_types: &mut HashMap<Word, Word>,
 ) -> Result<(), String> {
     let callee = ctx
         .module
@@ -1085,6 +1102,11 @@ fn inline_one_call(
             remap.insert(pid, *a);
         }
     }
+    // Only a callee that takes an argument apart needs every definition in the module, and few do.
+    let takes_apart_an_argument = callee.blocks.iter().flat_map(|block| &block.instructions).any(|inst| {
+        inst.class.opcode == Op::CompositeExtract
+            && matches!(inst.operands.first(), Some(Operand::IdRef(composite)) if remap.contains_key(composite))
+    });
     let definitions = ctx
         .module
         .types_global_values
@@ -1095,19 +1117,22 @@ fn inline_one_call(
                 .iter()
                 .chain(function.blocks.iter().flat_map(|block| &block.instructions))
         }))
+        .take_while(|_| takes_apart_an_argument)
         .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction)))
         .collect::<HashMap<_, _>>();
-    let copy_aliases = definitions
+    let copies = ctx
+        .module
+        .functions
         .iter()
-        .filter_map(|(&result, instruction)| {
-            if instruction.class.opcode != Op::CopyObject {
-                return None;
-            }
-            let Some(Operand::IdRef(source)) = instruction.operands.first() else {
-                return None;
-            };
-            Some((result, resolve_copy_object_source(*source, &definitions)))
-        })
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instructions)
+        .take_while(|_| !ctx.emit_sidecar.local_pointer_field_stores.is_empty())
+        .filter(|instruction| instruction.class.opcode == Op::CopyObject)
+        .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction)))
+        .collect::<HashMap<_, _>>();
+    let copy_aliases = copies
+        .keys()
+        .map(|&result| (result, resolve_copy_object_source(result, &copies)))
         .collect::<HashMap<_, _>>();
     let mut elided_aggregate_extracts = HashSet::default();
     for instruction in callee.blocks.iter().flat_map(|block| &block.instructions) {
@@ -1234,8 +1259,7 @@ fn inline_one_call(
         }
         op.clone()
     };
-    let mut result_types = collect_result_types(ctx);
-    let byte_view_plan = plan_byte_view_reinterprets(ctx, &callee, &remap, &result_types);
+    let byte_view_plan = plan_byte_view_reinterprets(ctx, &callee, &remap, result_types);
 
     if callee.blocks.len() == 1 {
         let blk = &callee.blocks[0];
@@ -1259,7 +1283,7 @@ fn inline_one_call(
                 _ => {
                     if let Some(repl) = byte_view_splice(ctx, inst, &byte_view_plan, &remap) {
                         for r in &repl {
-                            record_result_type(&mut result_types, r);
+                            record_result_type(result_types, r);
                         }
                         spliced.extend(repl);
                         continue;
@@ -1268,8 +1292,8 @@ fn inline_one_call(
                     ni.result_id = inst.result_id.and_then(|r| remap.get(&r).copied());
                     ni.result_type = inst.result_type;
                     ni.operands = inst.operands.iter().map(|o| map_op(o, &remap)).collect();
-                    retarget_inlined_pointer_result(ctx, &mut ni, &result_types, pointer_types);
-                    record_result_type(&mut result_types, &ni);
+                    retarget_inlined_pointer_result(ctx, &mut ni, result_types, pointer_types);
+                    record_result_type(result_types, &ni);
                     spliced.push(ni);
                 }
             }
@@ -1295,7 +1319,7 @@ fn inline_one_call(
         call_res,
         &remap,
         &map_op,
-        &mut result_types,
+        result_types,
         pointer_types,
         &byte_view_plan,
         &elided_aggregate_extracts,

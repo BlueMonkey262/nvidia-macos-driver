@@ -41,50 +41,54 @@ pub(in crate::native) fn canonicalize_single_predecessor_phis(
             }
         }
     }
+    // Every identity phi there is goes in one pass over the function; replacing them can make identities of others, so
+    // the search runs again until it finds none. One pass per phi took minutes on Blender's Cycles kernels.
     loop {
-        let identity = blocks.iter().enumerate().find_map(|(block_index, block)| {
-            let actual = predecessors.get(&block.name)?;
-            if actual.len() != 1 {
-                return None;
+        let mut identities: HashMap<String, TypedValue> = HashMap::default();
+        for block in blocks.iter() {
+            let Some(actual) = predecessors.get(&block.name).filter(|actual| actual.len() == 1) else {
+                continue;
+            };
+            let (Some(predecessor), Some(typed)) = (actual.iter().next(), block.typed.as_ref()) else {
+                continue;
+            };
+            for inst in &typed.insts {
+                let (Some(result), Some((ty, incoming))) = (inst.result.as_ref(), inst.phi_incoming().as_ref())
+                else {
+                    continue;
+                };
+                let Some((value, _)) = incoming.first() else { continue };
+                let is_identity = incoming
+                    .iter()
+                    .all(|(candidate, parent)| parent == predecessor && candidate == value);
+                if is_identity && !matches!(value, LlValue::Local(name) if name == result) {
+                    identities.insert(result.clone(), TypedValue { ty: ty.clone(), value: value.clone() });
+                }
             }
-            let predecessor = actual.iter().next()?;
-            let typed = block.typed.as_ref()?;
-            typed
-                .insts
-                .iter()
-                .enumerate()
-                .find_map(|(inst_index, inst)| {
-                    let result = inst.result.as_ref()?;
-                    let (ty, incoming) = inst.phi_incoming().as_ref()?;
-                    let (value, _) = incoming.first()?;
-                    let is_identity = incoming
-                        .iter()
-                        .all(|(candidate, parent)| parent == predecessor && candidate == value);
-                    let is_self_reference = matches!(value, LlValue::Local(name) if name == result);
-                    (is_identity && !is_self_reference).then(|| {
-                        (
-                            block_index,
-                            inst_index,
-                            result.clone(),
-                            TypedValue {
-                                ty: ty.clone(),
-                                value: value.clone(),
-                            },
-                        )
-                    })
-                })
-        });
-        let Some((block_index, inst_index, result, replacement)) = identity else {
+        }
+        // a phi of a phi stands for what the last one stands for; phis that only name each other stay
+        let mut substitutions: HashMap<String, TypedValue> = HashMap::default();
+        for result in identities.keys() {
+            let mut last = &identities[result];
+            let mut left = identities.len();
+            while let LlValue::Local(name) = &last.value {
+                let Some(next) = identities.get(name).filter(|_| left > 0) else { break };
+                last = next;
+                left -= 1;
+            }
+            if left > 0 {
+                substitutions.insert(result.clone(), last.clone());
+            }
+        }
+        if substitutions.is_empty() {
             break;
-        };
-        blocks[block_index]
-            .typed_mut()
-            .expect("identity phi came from a typed carrier")
-            .insts
-            .remove(inst_index);
-        let substitutions = crate::fxhash::map_from([(result, replacement)]);
+        }
         for block in blocks.iter_mut() {
             if let Some(typed) = block.typed_mut() {
+                typed.insts.retain(|inst| {
+                    !(inst.phi_incoming().is_some()
+                        && inst.result.as_ref().is_some_and(|result| substitutions.contains_key(result)))
+                });
                 typed.substitute_values(&substitutions);
             }
         }

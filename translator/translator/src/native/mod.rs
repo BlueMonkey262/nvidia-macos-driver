@@ -30,6 +30,7 @@ pub(crate) fn inline_all_internal_calls_for_retry(san_ll: &str) -> Option<String
 mod inline_sampler;
 mod sampler_array_index;
 mod sampler_table;
+mod fixed_pointers;
 mod stack_memory;
 pub(crate) mod ir;
 mod lex;
@@ -301,7 +302,10 @@ pub(crate) fn requires_device_address_model_for_source(
 
 /// See stack_memory: the retry form of a module whose local objects' addresses Vulkan cannot carry.
 pub(crate) fn keep_objects_in_stack_memory(san_ll: &str) -> Option<String> {
-    stack_memory::keep_objects_in_stack_memory(san_ll)
+    let named = fixed_pointers::name_whole_objects(san_ll);
+    let again = fixed_pointers::read_fixed_pointers_again(named.as_deref().unwrap_or(san_ll)).or(named);
+    let kept = stack_memory::keep_objects_in_stack_memory(again.as_deref().unwrap_or(san_ll));
+    kept.or(again)
 }
 
 /// See inline::inline_and_forward_object_fields: the retry form of a module that failed as written.

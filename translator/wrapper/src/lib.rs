@@ -268,7 +268,34 @@ fn translate_one_here(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
 fn translate_with_pointer_retry(
     ll: &str, translate: impl Fn(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
-    match translate(ll) {
+    let first = translate(ll);
+    if first.is_ok() {
+        return first;
+    }
+    // Local objects whose addresses Vulkan cannot carry (merged with null, compared, looked at as another type) go to
+    // one block of words. Inlining a kernel of megabytes (Blender's Cycles) takes minutes and ends in the same refusal,
+    // so there this comes first; everywhere else what worked before is tried before it.
+    const BIG: usize = 1 << 20;
+    let in_stack_memory = || {
+        let kept = metal2vulkan::keep_objects_in_stack_memory(ll)?;
+        dump_retry_ll(&kept);
+        translate(&kept).map_err(|e| eprintln!("nvmtl_translate: with local objects in stack memory: {e}")).ok()
+    };
+    if ll.len() > BIG {
+        if let Some(v) = in_stack_memory() {
+            return Ok(v);
+        }
+    }
+    retry_inlined(ll, first, &translate).or_else(|e| match ll.len() > BIG {
+        true => Err(e),
+        false => in_stack_memory().ok_or(e),
+    })
+}
+
+fn retry_inlined(
+    ll: &str, first: Result<Vec<u8>, String>, translate: &impl Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    match first {
         Ok(v) => Ok(v),
         // A future loop-edge pointer load can refer to the same immutable local
         // object field as an earlier load. Before scalar replacement its source
