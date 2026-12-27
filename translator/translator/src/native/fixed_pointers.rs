@@ -258,6 +258,87 @@ pub(crate) fn name_whole_objects(san_ll: &str) -> Option<String> {
     changed.then(|| render(&items, san_ll.ends_with('\n')))
 }
 
+/// Threadgroup memory declared as atomics but walked as plain numbers (`threadgroup atomic_int *a` cast to `int *`):
+/// the cast is a pointer to the first member of a structure of one number, and a step from there leaves that member.
+/// When the argument is used for nothing else, its own address serves as the array of numbers it is walked as, and the
+/// argument's description says so too.
+pub(crate) fn name_threadgroup_arrays(san_ll: &str) -> Option<String> {
+    if !san_ll.contains("getelementptr") || !san_ll.contains("ptr addrspace(3)") {
+        return None;
+    }
+    let one_number = |ty: &str| {
+        san_ll.lines().any(|line| {
+            line.strip_prefix(ty).is_some_and(|rest| matches!(rest, " = type { i32 }" | " = type { float }"))
+        })
+    };
+    let mut items = parse_items(san_ll)?;
+    let mut arguments = Vec::new();
+    for item in &mut items {
+        let Item::Func(f) = item else { continue };
+        let found = f.body.iter().enumerate().find_map(|(at, line)| {
+            let (name, rest) = strip_comment(line).trim().split_once(" = ")?;
+            let rest = rest.strip_prefix("getelementptr ")?;
+            let (ty, place) = rest.strip_prefix("inbounds ").unwrap_or(rest).split_once(", ptr addrspace(3) ")?;
+            let (base, indices) = place.split_once(", ")?;
+            let argument = f.header.contains(&format!(" {base},")) || f.header.contains(&format!(" {base})"));
+            let uses: usize = f.body.iter().map(|line| uses_of(line, base)).sum();
+            (argument && uses == 1 && indices == "i64 0, i32 0" && one_number(ty) && described(san_ll, base) == 1)
+                .then(|| (at, name.to_string(), base.to_string()))
+        });
+        let Some((at, name, base)) = found else { continue };
+        f.body.remove(at);
+        for line in &mut f.body {
+            if uses_of(line, &name) != 0 {
+                *line = put_name(line, &name, &base);
+            }
+        }
+        arguments.push(base);
+    }
+    for line in items.iter_mut().filter_map(|item| if let Item::Raw(lines) = item { Some(lines) } else { None }).flatten() {
+        if arguments.iter().any(|argument| describes(line, argument)) {
+            if let Some((before, (_, after))) =
+                line.split_once("!\"air.struct_type_info\", ").and_then(|(before, rest)| Some((before, rest.split_once(", ")?)))
+            {
+                *line = format!("{before}{after}");
+            }
+        }
+    }
+    (!arguments.is_empty()).then(|| render(&items, san_ll.ends_with('\n')))
+}
+
+/// Whether the metadata line describes the threadgroup argument `%name` as a structure.
+fn describes(line: &str, argument: &str) -> bool {
+    line.starts_with('!')
+        && line.contains("!\"air.address_space\", i32 3, !\"air.struct_type_info\", ")
+        && line.contains(&format!("!\"air.arg_name\", !\"{}\"", argument.trim_start_matches('%')))
+}
+
+fn described(san_ll: &str, argument: &str) -> usize {
+    san_ll.lines().filter(|line| describes(line, argument)).count()
+}
+
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'$' | b'-')
+}
+
+fn uses_of(line: &str, name: &str) -> usize {
+    line.match_indices(name).filter(|(at, _)| !line.as_bytes().get(at + name.len()).is_some_and(|b| is_name_byte(*b))).count()
+}
+
+fn put_name(line: &str, name: &str, by: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut from = 0;
+    for (at, _) in line.match_indices(name) {
+        if !line.as_bytes().get(at + name.len()).is_some_and(|b| is_name_byte(*b)) {
+            out.push_str(&line[from..at]);
+            out.push_str(by);
+            from = at + name.len();
+        }
+    }
+    out.push_str(&line[from..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +408,25 @@ done:
         };
         assert_eq!(name_whole_objects(&module("%m")).as_deref(), Some(module("%o").as_str()));
         assert!(name_whole_objects(&module("%n")).is_none());
+    }
+
+    #[test]
+    fn threadgroup_atomics_walked_as_numbers_are_named_themselves() {
+        let module = |ty: &str, more: &str| {
+            format!(
+                "%struct.A = type {{ {ty} }}\ndefine void @k(ptr addrspace(3) noundef %a, i32 %i) {{\n  \
+                 %5 = getelementptr %struct.A, ptr addrspace(3) %a, i64 0, i32 0\n  \
+                 %50 = getelementptr i32, ptr addrspace(3) %5, i32 %i\n{more}  \
+                 store i32 1, ptr addrspace(3) %50, align 4\n  ret void\n}}\n\
+                 !5 = !{{i32 3, !\"air.buffer\", !\"air.address_space\", i32 3, !\"air.struct_type_info\", !6, \
+                 !\"air.arg_type_size\", i32 4, !\"air.arg_name\", !\"a\"}}\n"
+            )
+        };
+        let out = name_threadgroup_arrays(&module("i32", "")).expect("changed");
+        assert!(out.contains("%50 = getelementptr i32, ptr addrspace(3) %a, i32 %i"));
+        assert!(out.contains("ptr addrspace(3) %50, align 4") && !out.contains("%5 "));
+        assert!(out.contains("i32 3, !\"air.arg_type_size\", i32 4"));
+        assert!(name_threadgroup_arrays(&module("i32, i32", "")).is_none());
+        assert!(name_threadgroup_arrays(&module("i32", "  store i32 2, ptr addrspace(3) %a, align 4\n")).is_none());
     }
 }
