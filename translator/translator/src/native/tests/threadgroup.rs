@@ -3388,6 +3388,46 @@ entry:
     assert!(asm.contains("OpAtomicAnd") && asm.contains("OpAtomicOr"), "{asm}");
 }
 
+/// Two threads may write the same half4 into threadgroup memory without a barrier; byte by byte they made a third value.
+#[test]
+fn a_half4_in_threadgroup_memory_is_written_in_whole_words() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+define void @k(ptr addrspace(3) %tile, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %wide = sext i32 %i to i64
+  %slot = getelementptr inbounds <4 x half>, ptr addrspace(3) %tile, i64 %wide
+  %f = uitofp i32 %i to half
+  %v = insertelement <4 x half> zeroinitializer, half %f, i64 1
+  store <4 x half> %v, ptr addrspace(3) %slot, align 8
+  %next = getelementptr inbounds <4 x half>, ptr addrspace(3) %slot, i64 1
+  %back = load <4 x half>, ptr addrspace(3) %next, align 8
+  %y = extractelement <4 x half> %back, i64 1
+  %r = fptoui half %y to i32
+  %o = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %wide
+  store i32 %r, ptr addrspace(1) %o, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"half4", !"air.arg_name", !"tile"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+    let spv = crate::translate_native_no_retry_constructed_with_options(
+        ll,
+        Stage::Kernel,
+        crate::passes::TransformOptions::default(),
+    )
+    .expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(!asm.contains("OpAtomic"), "{asm}");
+}
+
 /// `atomic_fetch_add(L + i + j)`: a threadgroup pointer moved twice before the field is taken. The first step was added
 /// twice, so every histogram that clears or counts through a moved pointer was wrong (MPSImageHistogram among them).
 #[test]
