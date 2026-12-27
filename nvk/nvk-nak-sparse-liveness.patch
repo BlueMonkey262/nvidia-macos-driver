@@ -114,3 +114,61 @@
          let mut live_in: Vec<BitSet<SSAValue>> =
              (0..func.blocks.len()).map(|_| Default::default()).collect();
          let mut live_out: Vec<BitSet<SSAValue>> =
+@@ -365,9 +422,47 @@
+     }
+ }
+ 
++// Most entries are live through the block and only record the closest
++// successor use. Don't allocate a Vec for every such (block, SSA) pair.
++enum UseIPs {
++    Empty,
++    Single(usize),
++    Multiple(Vec<usize>),
++}
++
++impl UseIPs {
++    fn push(&mut self, ip: usize) {
++        match self {
++            Self::Empty => *self = Self::Single(ip),
++            Self::Single(first) => *self = Self::Multiple(vec![*first, ip]),
++            Self::Multiple(ips) => ips.push(ip),
++        }
++    }
++
++    fn last_mut(&mut self) -> Option<&mut usize> {
++        match self {
++            Self::Empty => None,
++            Self::Single(ip) => Some(ip),
++            Self::Multiple(ips) => ips.last_mut(),
++        }
++    }
++}
++
++impl std::ops::Deref for UseIPs {
++    type Target = [usize];
++
++    fn deref(&self) -> &[usize] {
++        match self {
++            Self::Empty => &[],
++            Self::Single(ip) => std::slice::from_ref(ip),
++            Self::Multiple(ips) => ips,
++        }
++    }
++}
++
+ struct SSAUseDef {
+     defined: bool,
+-    uses: Vec<usize>,
++    uses: UseIPs,
+ }
+ 
+ impl SSAUseDef {
+@@ -422,7 +517,7 @@
+     fn entry_mut(&mut self, ssa: SSAValue) -> &mut SSAUseDef {
+         self.ssa_map.entry(ssa).or_insert_with(|| SSAUseDef {
+             defined: false,
+-            uses: Vec::new(),
++            uses: UseIPs::Empty,
+         })
+     }
+ 
