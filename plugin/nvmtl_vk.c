@@ -5362,13 +5362,43 @@ static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t fl
     uint8_t *out = NULL; size_t n = 0; char err[512] = {0};
     const int ubo = nvmtl_table_ubo();
     const int ex = xlate_lower_ex && (nvmtl_align_guard_on() || ubo);
-    if (ex ? xlate_lower_ex(data, len, flags | (ubo ? 2u : 0u), &out, &n, info, err, sizeof err) : xlate_lower(data, len, &out, &n, err, sizeof err)) {
+    // A warm pipeline still parses and rewrites megabytes of SPIR-V several
+    // times before reaching the Vulkan cache. Persist successful compute
+    // lowerings with their four alignment words in one checksummed record.
+    // Key the exact input to the translator and replay physical bounds checks.
+    const uint32_t mode = flags | (ubo ? 2u : 0u);
+    NSString *path = nil;
+    const size_t report = 4 * sizeof(uint32_t);
+    if (ex && info && !(flags & NVMTL_LOWER_DRAW) && len >= 128 * 1024 && len <= UINT32_MAX &&
+        !getenv("NVMTL_SPVCACHE_OFF") && !getenv("NVMTL_NO_AIR_ALIGN") &&
+        !getenv("NVMTL_NO_WIDE_WORD_LOAD") && !getenv("NVMTL_NO_TG_LINEARIZE")) {
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(data, (CC_LONG)len, digest);
+        path = nvmtl_spvcache_path_digest(digest, [NSString stringWithFormat:@"lower1-%x", mode]);
+        NSData *hit = nvmtl_cache_read(path);
+        if (hit.length >= report + 20 && !(hit.length % 4) && nvmtl_is_spirv(hit)) {
+            size_t size = hit.length - report;
+            NSData *checked = nvmtl_safe_physical_shader(hit.bytes, size);
+            if (checked) {
+                if (nvmtl_align_guard_on()) memcpy(info, (const uint8_t *)hit.bytes + size, report);
+                return checked;
+            }
+        }
+    }
+    if (ex ? xlate_lower_ex(data, len, mode, &out, &n, info, err, sizeof err) : xlate_lower(data, len, &out, &n, err, sizeof err)) {
         if (info) memset(info, 0, 4 * sizeof *info);
         if (said++ < 40) nvlog("address lowering REFUSED, shader kept as-is: %s", err);
         return nvmtl_safe_physical_shader(data, len);
     }
+    NSData *result = nvmtl_safe_physical_shader(out, n);
+    if (path && result) {
+        NSMutableData *entry = [NSMutableData dataWithBytes:out length:n];
+        [entry appendBytes:info length:report];
+        nvmtl_cache_io(^{ (void)nvmtl_cache_write(path, entry); });
+    }
+    xlate_free(out, n);
     if (info && !nvmtl_align_guard_on()) memset(info, 0, 4 * sizeof *info);
-    NSData *result = nvmtl_safe_physical_shader(out, n); xlate_free(out, n); return result;
+    return result;
 }
 // mask, req: the buffers that have to start at a multiple of req for this module; NULL builds for any address at once.
 // every: no buffer keeps its descriptor either.
