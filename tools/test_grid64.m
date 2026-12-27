@@ -1,5 +1,6 @@
 // cc -fobjc-arc -framework Foundation -framework Metal test_grid64.m -o test_grid64
-// Run with the trial Metal device and check for the guarded pipeline in its log.\n// Run again with "local" to check the fallback when the local ID matters.
+// Run with the trial Metal device and check for the guarded pipeline in its log.
+// Run again with "local" to check the fallback when the local ID matters.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -11,13 +12,11 @@ int main(int argc, const char **argv) {
         NSMutableString *src = [NSMutableString stringWithString:
             @"#include <metal_stdlib>\nusing namespace metal;\n"
              "kernel void grid(device uint *out [[buffer(0)]], constant uint *a [[buffer(1)]],"
-             " uint i [[thread_position_in_grid]], uint n [[threads_per_grid]]) { uint x=i+n;\n"];
+             " uint i [[thread_position_in_grid]], uint n [[thread_position_in_threadgroup]]) { uint x=i+n;\n"];
         if (!local) {
             [src replaceOccurrencesOfString:@"i+n" withString:@"i+7"
                                     options:0 range:NSMakeRange(0,src.length)];
         }
-        [src replaceOccurrencesOfString:@"threads_per_grid" withString:@"thread_position_in_threadgroup"
-                                options:0 range:NSMakeRange(0,src.length)];
         // Keep enough independent loads to exercise large-module compilation.
         for (unsigned j = 0; j < 1200; j++)
             [src appendFormat:@"x=(x ^ a[%u])*16777619u;\n", j];
@@ -30,6 +29,7 @@ int main(int argc, const char **argv) {
         if (!ps) { NSLog(@"%@",err); return 1; }
         id<MTLBuffer> out = [device newBufferWithLength:512*4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> a = [device newBufferWithLength:1200*4 options:MTLResourceStorageModeShared];
+        if (!out || !a || !queue) return 1;
         uint32_t *data = a.contents, *got = out.contents;
         for (unsigned j = 0; j < 1200; j++) data[j] = j*13u;
         const unsigned widths[] = {1, 31, 32, 63, 64, 65, 127, 128, 129, 257};
