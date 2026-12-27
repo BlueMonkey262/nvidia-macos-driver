@@ -6272,7 +6272,9 @@ int nvmtl_vk_sampler_create_desc(const nvmtl_sampler_desc *desc, nvk_sampler *ou
     nvmtl_sampler_desc d = {0}; if (desc) d = *desc;
     memset(out, 0, sizeof *out);
     if (!desc || nvmtl_vk_init()) return -1;
-    const nvmtl_sampler_caps caps = { g_sampler_anisotropy, g_sampler_mirror_clamp, g_lim.maxSamplerAnisotropy };
+    static int free_cmp = -1;
+    if (free_cmp < 0) { VkPhysicalDeviceProperties pp = {0}; pvkGetPhysicalDeviceProperties(g_pdev, &pp); free_cmp = pp.deviceID >= 0x1d80; /* GV100 is the first */ }
+    const nvmtl_sampler_caps caps = { g_sampler_anisotropy, g_sampler_mirror_clamp, g_lim.maxSamplerAnisotropy, free_cmp };
     VkSamplerCreateInfo sci;
     if (nvmtl_sampler_info(&d, &caps, &sci)) { nvlog("sampler descriptor unsupported or invalid - refused, not substituted"); return -1; }
     VkSampler h = VK_NULL_HANDLE;

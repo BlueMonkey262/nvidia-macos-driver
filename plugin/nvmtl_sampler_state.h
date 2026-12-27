@@ -9,7 +9,7 @@
 #include <math.h>
 #include <string.h>
 #include "nvmtl_sampler_desc.h"
-typedef struct { int anisotropy, mirror_clamp; float max_anisotropy; } nvmtl_sampler_caps;
+typedef struct { int anisotropy, mirror_clamp; float max_anisotropy; int compare_free; } nvmtl_sampler_caps;
 static inline int nvmtl_sampler_address(uint32_t mode, int mirror, VkSamplerAddressMode *out)
 {
     switch (mode) {
@@ -53,7 +53,11 @@ static inline int nvmtl_sampler_info(const nvmtl_sampler_desc *d,
 
         s.minLod = 0; s.maxLod = d->min_filter == d->mag_filter ? 0 : 0.25f;
     }
-    s.compareEnable = d->compare_function != 0;
+    /* Function 0 is both Metal's default and "never", and a shader that compares through such a sampler must read 0.
+       compare_free: from Volta on a read without a comparison ignores the setting, and a comparison with the setting off
+       gives the depth itself, so it is on for every sampler. Pascal compares on EVERY read while it is on, and answers a
+       comparison with 0 while it is off. */
+    s.compareEnable = caps->compare_free || d->compare_function != 0;
 
     s.compareOp = (VkCompareOp)d->compare_function;
     s.maxAnisotropy = 1.0f;
