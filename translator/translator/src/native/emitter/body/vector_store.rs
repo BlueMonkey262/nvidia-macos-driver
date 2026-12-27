@@ -1151,7 +1151,13 @@ impl Emitter {
                 (LlType::Vector(v_elem, v_lanes), LlType::Vector(r_elem, r_lanes))
                     if types_compatible(v_elem, r_elem) && r_lanes > v_lanes
             );
-        if !direct && !bitcast && !widen {
+        // the first lanes of a wider vector: a float3 read from a matrix of float4 rows (Blender's Cycles)
+        let narrow = matches!(
+            (&vector_ty, result_ty),
+            (LlType::Vector(v_elem, v_lanes), LlType::Vector(r_elem, r_lanes))
+                if types_compatible(v_elem, r_elem) && r_lanes < v_lanes
+        );
+        if !direct && !bitcast && !widen && !narrow {
             return Ok(false);
         }
 
@@ -1202,12 +1208,18 @@ impl Emitter {
                 Some(loaded),
                 vec![Operand::IdRef(vector_ptr)],
             ));
-            instructions.push(Self::inst(
-                Op::Bitcast,
-                Some(result_type),
-                Some(result),
-                vec![Operand::IdRef(loaded)],
-            ));
+            let (op, operands) = if narrow {
+                let lanes = match result_ty {
+                    LlType::Vector(_, lanes) => *lanes as u32,
+                    _ => 0,
+                };
+                let mut operands = vec![Operand::IdRef(loaded), Operand::IdRef(loaded)];
+                operands.extend((0..lanes).map(Operand::LiteralBit32));
+                (Op::VectorShuffle, operands)
+            } else {
+                (Op::Bitcast, vec![Operand::IdRef(loaded)])
+            };
+            instructions.push(Self::inst(op, Some(result_type), Some(result), operands));
         }
         Ok(true)
     }

@@ -196,25 +196,25 @@ pub(super) fn inline_cursor_call_sites(
 }
 
 #[derive(Clone)]
-struct FuncBlock {
-    header: String,
-    body: Vec<String>,
+pub(super) struct FuncBlock {
+    pub(super) header: String,
+    pub(super) body: Vec<String>,
 }
 
-enum Item {
+pub(super) enum Item {
     Func(FuncBlock),
     Raw(Vec<String>),
 }
 
-struct DefSig {
-    name: String,
+pub(super) struct DefSig {
+    pub(super) name: String,
     internal: bool,
     ret_ty: String,
     params: Vec<String>,
     static_initializer: bool,
 }
 
-fn parse_items(san_ll: &str) -> Option<Vec<Item>> {
+pub(super) fn parse_items(san_ll: &str) -> Option<Vec<Item>> {
     let lines: Vec<&str> = san_ll.lines().collect();
     let mut items: Vec<Item> = Vec::new();
     let mut raw_start = 0;
@@ -259,7 +259,7 @@ fn parse_items(san_ll: &str) -> Option<Vec<Item>> {
     Some(items)
 }
 
-fn parse_def_header(header: &str) -> Option<DefSig> {
+pub(super) fn parse_def_header(header: &str) -> Option<DefSig> {
     let h = header.trim();
     let rest = h.strip_prefix("define")?.trim_start();
     let at = rest.find('@')?;
@@ -343,14 +343,14 @@ fn parse_param_names(params_str: &str) -> Vec<String> {
     out
 }
 
-fn last_local_token(chunk: &str) -> Option<&str> {
+pub(super) fn last_local_token(chunk: &str) -> Option<&str> {
     let tok = super::lex::split_top_level_whitespace(chunk.trim())
         .last()
         .copied()?;
     tok.starts_with('%').then_some(tok)
 }
 
-fn matching_paren(s: &str, open: usize) -> Option<usize> {
+pub(super) fn matching_paren(s: &str, open: usize) -> Option<usize> {
     super::lex::matching_paren(s, open)
 }
 
@@ -934,7 +934,7 @@ fn lines_mention_symbol(lines: &[String], sym: &str) -> bool {
     })
 }
 
-fn render(items: &[Item], trailing_newline: bool) -> String {
+pub(super) fn render(items: &[Item], trailing_newline: bool) -> String {
     let mut lines: Vec<String> = Vec::new();
     for it in items {
         match it {
@@ -1017,14 +1017,85 @@ fn inline_body_to_fixpoint(
     selected_pointer: Option<&str>,
 ) -> Option<Vec<String>> {
     let mut budget = 100_000usize;
+    if selected_pointer.is_none() {
+        return inline_body_in_one_walk(body, internal, counter, budget);
+    }
     loop {
         let Some(idx) = find_inlinable_call(&body, internal, selected_pointer) else {
             return Some(body);
         };
-        body = inline_one(body, idx, internal, counter, selected_pointer.is_some())?;
+        body = inline_one(body, idx, internal, counter, true)?;
         budget -= 1;
         if budget == 0 {
             return None;
+        }
+    }
+}
+
+/// Inlines every call in one walk over the text. An inlined body goes back on top of the lines still to be read, so its
+/// own calls are met next, in the order a search from the top would find them. What a call changes elsewhere, the name
+/// that stands for its result and the block its old block now ends in, is collected and applied once at the end: doing
+/// it per call re-read the whole body for each one, and Blender's Cycles kernels (thousands of calls) took minutes.
+fn inline_body_in_one_walk(
+    body: Vec<String>,
+    internal: &HashMap<String, (DefSig, Vec<String>)>,
+    counter: &mut usize,
+    mut budget: usize,
+) -> Option<Vec<String>> {
+    let mut pending = vec![body.into_iter()];
+    let mut done: Vec<String> = Vec::new();
+    let mut block: Option<String> = None;
+    let mut results: HashMap<String, String> = HashMap::default();
+    let mut block_ends: HashMap<String, String> = HashMap::default();
+    while let Some(lines) = pending.last_mut() {
+        let Some(line) = lines.next() else {
+            pending.pop();
+            continue;
+        };
+        if let Some(call) = parse_call(&line) {
+            if let Some((sig, callee_body)) = internal.get(&call.callee) {
+                let expansion = expand_call(&line, &call, sig, callee_body, counter)?;
+                if let Some((result, value)) = expansion.result {
+                    results.insert(result, value);
+                }
+                if let Some(block) = &block {
+                    block_ends.insert(block.clone(), expansion.cont_label);
+                }
+                pending.push(expansion.lines.into_iter());
+                budget -= 1;
+                if budget == 0 {
+                    return None;
+                }
+                continue;
+            }
+        }
+        if let Some(label) = block_label_id(&line) {
+            block = Some(label.to_string());
+        }
+        done.push(line);
+    }
+    follow_chains(&mut results);
+    follow_chains(&mut block_ends);
+    let empty = HashMap::default();
+    for line in &mut done {
+        if !results.is_empty() && line.contains('%') {
+            *line = rename_line(line, &results, &empty);
+        }
+        if !block_ends.is_empty() && is_phi_line(line) {
+            *line = relabel_phi_preds_with(line, |label| block_ends.get(label).map(String::as_str));
+        }
+    }
+    Some(done)
+}
+
+/// Lets every name stand for what the last one of its chain stands for.
+fn follow_chains(map: &mut HashMap<String, String>) {
+    let step = map.clone();
+    for value in map.values_mut() {
+        let mut left = step.len();
+        while let Some(next) = step.get(value.as_str()).filter(|_| left > 0) {
+            value.clone_from(next);
+            left -= 1;
         }
     }
 }
@@ -1063,6 +1134,44 @@ fn inline_one(
         return inline_single_block_leaf(body, idx, &call, sig, callee_body, counter);
     }
 
+    let expansion = expand_call(&body[idx], &call, sig, callee_body, counter)?;
+    let bcall_label = enclosing_block_label(&body[..idx]);
+    // The call's block ends in the continuation block now, so every edge it had leaves from there: phis naming it as a
+    // predecessor are relabelled wherever they are, including loop headers above the call (a loop whose body was a
+    // call kept its back-edge value under the old label, the emitter dropped it, and the loop never advanced: Blender
+    // Eevee's light loop hung the GPU). The call's own block keeps its label for the lines before the call.
+    let relabel = |l: &String| relabel_phi_preds(l, bcall_label.as_deref(), &expansion.cont_label);
+    let mut new_body: Vec<String> = body[..idx].iter().map(relabel).collect();
+    let mut after: Vec<String> = body[idx + 1..].iter().map(relabel).collect();
+    if let Some(result) = expansion.result {
+        let return_value = crate::fxhash::map_from([result]);
+        for line in &mut after {
+            *line = rename_line(line, &return_value, &HashMap::default());
+        }
+    }
+    new_body.extend(expansion.lines);
+    new_body.extend(after);
+    Some(new_body)
+}
+
+struct Expansion {
+    /// what stands in the call's place, up to and with the label of the block that carries on after it
+    lines: Vec<String>,
+    cont_label: String,
+    /// the call's result and the value it stands for, when the callee returns in one place
+    result: Option<(String, String)>,
+}
+
+fn expand_call(
+    call_line: &str,
+    call: &CallSite,
+    sig: &DefSig,
+    callee_body: &[String],
+    counter: &mut usize,
+) -> Option<Expansion> {
+    if sig.params.len() != call.args.len() {
+        return None;
+    }
     let k = *counter;
     *counter += 1;
     let prefix = format!(".inl{k}");
@@ -1144,28 +1253,12 @@ fn inline_one(
         renamed.push(rename_line(line, &value_map, &label_map));
     }
 
-    let bcall_label = enclosing_block_label(&body[..idx]);
-    // The call's block ends in the continuation block now, so every edge it had leaves from there: phis naming it as a
-    // predecessor are relabelled wherever they are, including loop headers above the call (a loop whose body was a
-    // call kept its back-edge value under the old label, the emitter dropped it, and the loop never advanced: Blender
-    // Eevee's light loop hung the GPU). The call's own block keeps its label for the lines before the call.
-    let before: Vec<String> = body[..idx]
-        .iter()
-        .map(|l| relabel_phi_preds(l, bcall_label.as_deref(), &cont_label))
-        .collect();
-    let after: Vec<String> = body[idx + 1..].to_vec();
-
-    let mut after_relabeled: Vec<String> = after
-        .iter()
-        .map(|l| relabel_phi_preds(l, bcall_label.as_deref(), &cont_label))
-        .collect();
-
-    let mut new_body: Vec<String> = Vec::with_capacity(body.len() + renamed.len() + 4);
-    new_body.extend(before);
-    let call_indent = leading_ws(&body[idx]);
-    new_body.push(format!("{call_indent}br label %{entry_target}"));
-    new_body.extend(renamed);
-    new_body.push(format!("{cont_label}:"));
+    let call_indent = leading_ws(call_line);
+    let mut lines: Vec<String> = Vec::with_capacity(renamed.len() + 3);
+    lines.push(format!("{call_indent}br label %{entry_target}"));
+    lines.extend(renamed);
+    lines.push(format!("{cont_label}:"));
+    let mut single = None;
     if let Some(result) = &call.result {
         let non_void: Vec<&(String, String)> =
             returns.iter().filter(|(v, _)| !v.is_empty()).collect();
@@ -1173,11 +1266,7 @@ fn inline_one(
             return None;
         }
         if non_void.len() == 1 {
-            let mut return_value = HashMap::default();
-            return_value.insert(result.clone(), non_void[0].0.clone());
-            for line in &mut after_relabeled {
-                *line = rename_line(line, &return_value, &HashMap::default());
-            }
+            single = Some((result.clone(), non_void[0].0.clone()));
         } else {
             let ret_ty = if !call.ret_ty.is_empty() {
                 call.ret_ty.clone()
@@ -1191,15 +1280,13 @@ fn inline_one(
                 .iter()
                 .map(|(v, blk)| format!("[ {v}, %{blk} ]"))
                 .collect();
-            new_body.push(format!(
+            lines.push(format!(
                 "{call_indent}{result} = phi {ret_ty} {}",
                 arms.join(", ")
             ));
         }
     }
-    new_body.extend(after_relabeled);
-
-    Some(new_body)
+    Some(Expansion { lines, cont_label, result: single })
 }
 
 fn inline_single_block_leaf(
@@ -1308,7 +1395,7 @@ fn leading_ws(line: &str) -> &str {
     &line[..line.len() - line.trim_start().len()]
 }
 
-fn block_label_id(line: &str) -> Option<&str> {
+pub(super) fn block_label_id(line: &str) -> Option<&str> {
     let rest = line.trim_start();
     let colon = rest.find(':')?;
     let ident = &rest[..colon];
@@ -1395,6 +1482,10 @@ fn relabel_phi_preds(line: &str, bcall: Option<&str>, cont: &str) -> String {
     if !is_phi_line(line) {
         return line.to_string();
     }
+    relabel_phi_preds_with(line, |label| (label == bcall).then_some(cont))
+}
+
+fn relabel_phi_preds_with<'a>(line: &str, end_of: impl Fn(&str) -> Option<&'a str>) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     loop {
@@ -1414,7 +1505,7 @@ fn relabel_phi_preds(line: &str, bcall: Option<&str>, cont: &str) -> String {
             let val = parts[0].trim();
             let lbl = parts[1].trim();
             let lbl_bare = lbl.strip_prefix('%').unwrap_or(lbl);
-            if lbl_bare == bcall {
+            if let Some(cont) = end_of(lbl_bare) {
                 out.push_str(&format!(" {val}, %{cont} "));
             } else {
                 out.push_str(inner);
@@ -2584,9 +2675,11 @@ fn canonicalize_local_field_addresses_in(f: &mut FuncBlock, named: &HashMap<Stri
             .collect()
     }
     // used, and only as the address of a pointer load or store, never as the stored value
+    let lines_naming = LinesNaming::of(&f.body);
     let pointer_access_only = |body: &[String], name: &str| {
-        let mut uses = body
-            .iter()
+        let mut uses = lines_naming
+            .candidates(name, body.len())
+            .map(|i| &body[i])
             .map(|line| super::lex::strip_comment(line).trim())
             .filter(|t| mentions(t, name) && def_lhs(t) != Some(name))
             .peekable();
@@ -3097,8 +3190,43 @@ fn is_local_lifetime_call(line: &str) -> bool {
         | "@llvm.lifetime.start.p0i8" | "@llvm.lifetime.end.p0i8"))
 }
 
+/// Which lines of a body can name a value, so that asking once per value does not read the whole body once per value.
+struct LinesNaming(HashMap<String, Vec<usize>>);
+
+impl LinesNaming {
+    fn key_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '.' || c == '_'
+    }
+
+    fn of(body: &[String]) -> Self {
+        let mut lines: HashMap<String, Vec<usize>> = HashMap::default();
+        for (i, line) in body.iter().enumerate() {
+            for (at, _) in line.match_indices('%') {
+                let rest = &line[at + 1..];
+                let end = rest.find(|c| !Self::key_char(c)).unwrap_or(rest.len());
+                let name = &line[at..at + 1 + end];
+                match lines.get_mut(name) {
+                    Some(at) if at.last() == Some(&i) => {}
+                    Some(at) => at.push(i),
+                    None => {
+                        lines.insert(name.to_string(), vec![i]);
+                    }
+                }
+            }
+        }
+        Self(lines)
+    }
+
+    /// Every line `mentions` can find `name` in, in order; a name with characters the index does not know gets them all.
+    fn candidates(&self, name: &str, len: usize) -> impl Iterator<Item = usize> + '_ {
+        let indexed = name.strip_prefix('%').is_some_and(|rest| rest.chars().all(Self::key_char));
+        let listed = if indexed { self.0.get(name).map(Vec::as_slice).unwrap_or_default() } else { &[] };
+        listed.iter().copied().chain(if indexed { 0..0 } else { 0..len })
+    }
+}
+
 /// `text` names the value `name` (not just a longer name starting with it)
-fn mentions(text: &str, name: &str) -> bool {
+pub(super) fn mentions(text: &str, name: &str) -> bool {
     let mut from = 0;
     while let Some(p) = text[from..].find(name) {
         let end = from + p + name.len();

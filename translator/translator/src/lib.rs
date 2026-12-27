@@ -1873,6 +1873,12 @@ entry:
     }
 }
 
+/// The module with the local objects whose addresses Vulkan cannot carry kept in one block of private words; None when
+/// it has none.
+pub fn keep_objects_in_stack_memory(ll: &str) -> Option<String> {
+    native::keep_objects_in_stack_memory(ll)
+}
+
 /// The retry form of an AIR module that failed as written: every internal call inlined and pointer fields of local objects
 /// forwarded (see native::inline). None when it would not change the module.
 pub fn inline_and_forward_object_fields(ll: &str) -> Option<String> {

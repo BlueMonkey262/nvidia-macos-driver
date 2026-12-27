@@ -30,6 +30,7 @@ pub(crate) fn inline_all_internal_calls_for_retry(san_ll: &str) -> Option<String
 mod inline_sampler;
 mod sampler_array_index;
 mod sampler_table;
+mod stack_memory;
 pub(crate) mod ir;
 mod lex;
 mod opaque_image_select;
@@ -296,6 +297,11 @@ pub(crate) fn requires_device_address_model_for_source(
     let san_ll = inline::inline_pointer_select_consumers(&san_ll, entry).source;
     ir::LlModule::parse_with_stage_meta(&san_ll, kern, entry)
         .is_ok_and(|parsed| emit_tiers::requires_device_address_model(&parsed))
+}
+
+/// See stack_memory: the retry form of a module whose local objects' addresses Vulkan cannot carry.
+pub(crate) fn keep_objects_in_stack_memory(san_ll: &str) -> Option<String> {
+    stack_memory::keep_objects_in_stack_memory(san_ll)
 }
 
 /// See inline::inline_and_forward_object_fields: the retry form of a module that failed as written.

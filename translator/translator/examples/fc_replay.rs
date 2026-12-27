@@ -16,8 +16,17 @@ fn main() {
     println!("visible functions {:?}: {} bytes", t.elapsed(), s.as_str().len()); let t = Instant::now();
     std::fs::write(&a[3], s.as_str()).expect("write");
     let r = metal2vulkan::translate_native_no_retry_constructed_with_options(s.as_str(), st, TransformOptions::default());
+    if let Ok(v) = &r { std::fs::write(format!("{}.spv", a[3]), v).expect("write"); }
     println!("translation {:?}: {}", t.elapsed(), match &r { Ok(v) => format!("OK {} bytes", v.len()), Err(e) => e.clone() });
     if r.is_err() {
+        let t = Instant::now(); let kept = metal2vulkan::keep_objects_in_stack_memory(s.as_str());
+        println!("stack memory {:?}: {:?} bytes", t.elapsed(), kept.as_ref().map(String::len));
+        if let Some(kept) = kept {
+            std::fs::write(format!("{}.stack", a[3]), &kept).expect("write"); let t = Instant::now();
+            let r = metal2vulkan::translate_native_no_retry_constructed_with_options(&kept, st, TransformOptions::default());
+            println!("stack translation {:?}: {}", t.elapsed(), match &r { Ok(v) => format!("OK {} bytes", v.len()), Err(e) => e.clone() });
+            if let Ok(v) = r { std::fs::write(format!("{}.spv", a[3]), v).expect("write"); return; }
+        }
         let t = Instant::now(); let inlined = metal2vulkan::inline_and_forward_object_fields(s.as_str());
         println!("inlining {:?}: {:?} bytes", t.elapsed(), inlined.as_ref().map(String::len)); let t = Instant::now();
         let r = metal2vulkan::translate_native_no_retry_constructed_with_options(inlined.as_deref().unwrap_or(s.as_str()), st, TransformOptions::default());
