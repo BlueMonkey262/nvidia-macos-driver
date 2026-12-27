@@ -95,17 +95,19 @@ int main(int argc, char **argv)
     CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
 
     const VkShaderStageFlags cs = VK_SHADER_STAGE_COMPUTE_BIT;
-    VkDescriptorSetLayoutBinding args[10] = {
+    VkDescriptorSetLayoutBinding args[12] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, cs, NULL},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, cs, NULL},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, cs, NULL},
         {640, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, cs, NULL},
     };
     for (unsigned i = 0; i < 8; i++)
-        args[2+i] = (VkDescriptorSetLayoutBinding){160+i, VK_DESCRIPTOR_TYPE_SAMPLER, 1, cs, NULL};
+        args[4+i] = (VkDescriptorSetLayoutBinding){160+i, VK_DESCRIPTOR_TYPE_SAMPLER, 1, cs, NULL};
     VkDescriptorSetLayoutBinding images = {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 131072, cs, NULL};
     VkDescriptorSetLayout sets[3];
     VkDescriptorSetLayoutCreateInfo set = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 10, .pBindings = args,
+        .bindingCount = 12, .pBindings = args,
     };
     CHECK(vkCreateDescriptorSetLayout(dev, &set, NULL, &sets[0]));
     set.bindingCount = 0;
@@ -114,7 +116,7 @@ int main(int argc, char **argv)
     set.pBindings = &images;
     set.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
     CHECK(vkCreateDescriptorSetLayout(dev, &set, NULL, &sets[2]));
-    VkPushConstantRange push = {cs, 0, 128};
+    VkPushConstantRange push = {cs, 0, 48};
     VkPipelineLayoutCreateInfo layout = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 3, .pSetLayouts = sets,
